@@ -1,0 +1,186 @@
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -3397,11 +3397,12 @@
+         return _blank_spans(content, spans)
+ 
+     @staticmethod
+-    def extract_media(content: str) -> Tuple[List[Tuple[str, bool]], str]:
++    def extract_media(content: str, *, dropped: Optional[List[dict]] = None) -> Tuple[List[Tuple[str, bool]], str]:
+         """Extract ``MEDIA:<path>`` tags and strip ``[[audio_as_voice]]`` / ``[[as_document]]`` ->
+         ``([(path, is_voice), ...], cleaned)``. Both directives are message-global;
+         ``[[as_document]]`` (unmodified sendDocument for large images) is detected by dispatch sites
+-        on the ORIGINAL response and only stripped here."""
++        on the ORIGINAL response and only stripped here. ``dropped`` also reports
++        explicitly selected paths rejected before the transport path filter."""
+         media = []
+         has_voice_tag = "[[audio_as_voice]]" in content
+         cleaned = content.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "")
+@@ -3430,8 +3431,11 @@
+                         workspace_document(str(cap.home / 'workspace' / path[2:]))
+                         path = str(cap.home / 'workspace' / path[2:])
+                     _add(os.path.expanduser(path))
++                    continue
+                 except (OSError, RuntimeError, ValueError):
+-                    continue  # crafted ~\x00 path: skip it, keep the rest
++                    pass
++            if dropped is not None:
++                dropped.append({"kind": "MEDIA directive path", "reason": "unavailable"})
+         for _, safe_path, _ in _extensionless_media_matches(scan_content):
+             _add(safe_path)
+         # Locate tag spans on a masked copy, delete them from the unmasked text (protected spans
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -348,8 +348,10 @@
+ 
+     async def _deliver_media_from_response(
+         self, response: str, event: MessageEvent, adapter, thread_metadata: Optional[Dict[str, Any]] = None
+-    ) -> None:
+-        """Deliver explicit MEDIA: tags from an already-streamed response (text already delivered).
++    ) -> Optional[bool]:
++        """Deliver explicit MEDIA: tags from an already-streamed response.
++
++        None means no selection. True requires a fully acknowledged managed Telegram document batch.
+         EXPLICIT-ONLY, unlike the non-streaming path in ``gateway/platforms/base.py``: a bare local
+         path in a streamed reply is shown text or stale inspected content, and promoting it sent
+         files the model never asked for. MEDIA tags are NOT deduped against prior turns (a final-reply
+@@ -359,17 +361,39 @@
+         #20834.
+         """
+         from urllib.parse import quote as _quote
++        requested = True
+         with _log_suppressed(logging.WARNING, "Post-stream media extraction failed: %s"):
+             # Capture [[as_document]] before extract_media strips it: images then go via send_document.
+             force_document_attachments = "[[as_document]]" in response
+             from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
++            managed_telegram = (event.source.platform == Platform.TELEGRAM
++                                and getattr(event.source, "_friday_user_scope", None) is not None)
++            dropped = []
+             with adapter._media_delivery_scope(event.source):
+-                media_files, cleaned = adapter.extract_media(response)
+-                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
++                if managed_telegram:
++                    media_files, cleaned = adapter.extract_media(response, dropped=dropped)
++                else:
++                    media_files, cleaned = adapter.extract_media(response)
++                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=dropped)
++            requested = bool(media_files or dropped)
+             from gateway.run_plugin_delivery import deliver_ordinary_files
++            paths = list(dict.fromkeys(path for path, _ in media_files))
++            receipts = []
+             with adapter._media_delivery_scope(event.source):
+-                if await deliver_ordinary_files(adapter, event.source, [p for p, _ in media_files]):
+-                    return
++                if await deliver_ordinary_files(
++                    adapter, event.source, paths, record_delivery=receipts.append if managed_telegram else None,
++                ):
++                    if not requested:
++                        return None
++                    if not paths or dropped or len(receipts) != len(paths):
++                        return False
++                    return (
++                        all(item.success is True and item.message_id
++                            and isinstance(item.raw_response, dict)
++                            and item.raw_response.get("state") == "DELIVERED"
++                            for item in receipts)
++                        and len({item.message_id for item in receipts}) == len(paths)
++                    )
+             # Strip image URLs (parity with the non-streaming chain); no extract_local_files here.
+             # Do NOT deduplicate explicit MEDIA tags against prior turns here (#73771). This rescan is
+             # already EXPLICIT-ONLY (see docstring): a MEDIA: directive in the final streamed reply is the
+@@ -411,7 +435,7 @@
+                         await adapter.send_document(chat_id=chat_id, file_path=media_path, metadata=_thread_meta)
+                 except Exception as e:
+                     logger.warning("[%s] Post-stream media delivery failed: %s", adapter.name, e)
+-
++        return False if requested else None
+ 
+     async def _deliver_queued_first_response(
+         self, response: str, source: SessionSource, adapter,
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -21,6 +21,7 @@
+ from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
+ from contextlib import nullcontext, suppress
+ from contextvars import copy_context
++from hashlib import sha256
+ from gateway.config import Platform
+ from gateway.external_word_intent import is_external_word_request
+ from gateway.media_repair import repair_explicit_computer_use_media_paths
+@@ -1990,8 +1991,9 @@
+         if agent_result.get("already_sent") and not agent_result.get("failed"):
+             # The queued-follow-up lane uploads this response's attachments itself; re-scanning here
+             # would upload every file a second time.
++            documents_confirmed = None
+             if response and adapter and not agent_result.get("media_already_delivered"):
+-                await self._deliver_media_from_response(response, event, adapter)
++                documents_confirmed = await self._deliver_media_from_response(response, event, adapter)
+             # Streaming delivered the body, but the footer was held back (`not already_sent` gate).
+             if _footer_line and adapter:
+                 try:
+@@ -2002,11 +2004,24 @@
+             # /loop and /goal hooks that read the return value.
+             with suppress(Exception):
+                 event._streamed_final_response = str(response or "")
+-                # already_sent carries the stream consumer's final-text receipt.
+-                # Post-stream attachments/footer have their own delivery path;
+-                # absent those, the empty adapter response still confirms delivery.
+-                media_files, _ = adapter.extract_media(str(response or ""))
+-                event._status_streamed_final_confirmed = not media_files and not _footer_line
++                streamed = str(response or "").strip()
++                visible = BasePlatformAdapter.strip_media_directives_for_display(streamed).strip()
++                has_media = isinstance(documents_confirmed, bool)
++                if not has_media:
++                    dropped = []
++                    if source.platform == Platform.TELEGRAM and getattr(source, "_friday_user_scope", None) is not None:
++                        with adapter._media_delivery_scope(source):
++                            media_files, _ = adapter.extract_media(streamed, dropped=dropped)
++                    else:
++                        media_files, _ = adapter.extract_media(streamed)
++                    has_media = bool(media_files or dropped or visible != streamed)
++                # File acknowledgements cannot confirm ambiguous text or a trailing footer.
++                text_confirmed = not visible or (
++                    agent_result.get("_status_stream_text_sha256") == sha256(visible.encode()).hexdigest()
++                )
++                event._status_streamed_final_confirmed = not _footer_line and (
++                    not has_media or (documents_confirmed is True and text_confirmed)
++                )
+             return None
+ 
+         return response
+@@ -4295,14 +4310,17 @@
+         # covers payload-less multi-message split delivery (#78541). None (no record on a non-split legacy
+         # path) keeps legacy trust; the failed-finalize family (#51828 / #33793) is unaffected because those
+         # paths leave the flags False or record the complete fallback payload.
+-        _stale_finalized = False
+-        if _content_delivered and not _is_empty_sentinel:
++        _recorded_final_match = None
++        if _sc is not None and not _is_empty_sentinel and (
++            _content_delivered or source.platform == Platform.TELEGRAM
++        ):
+             _matcher = getattr(_sc, "delivered_final_matches", None)
+             if callable(_matcher):
+                 with suppress(Exception):
+-                    _stale_finalized = _matcher(_final) is False
+-            if _stale_finalized:
+-                _content_delivered = False
++                    _recorded_final_match = _matcher(_final)
++        _stale_finalized = _content_delivered and _recorded_final_match is False
++        if _stale_finalized:
++            _content_delivered = False
+         # Plugin hooks may append content after streaming finished — then send the final version.
+         _transformed = bool(response.get("response_transformed"))
+         # Suppress the normal send only when the actual final reply reached the user.
+@@ -4316,6 +4334,10 @@
+                 _sk, _streamed, _previewed, _content_delivered,
+             )
+             response["already_sent"] = True
++            if source.platform == Platform.TELEGRAM and _recorded_final_match is True:
++                with suppress(Exception):
++                    visible = BasePlatformAdapter.strip_media_directives_for_display(_final).strip()
++                    response["_status_stream_text_sha256"] = sha256(visible.encode()).hexdigest()
+         elif not _transformed and _stale_finalized and _sc is not None:
+             # Stale finalize: edit the streamed message up to the complete response (on failure the
+             # normal send delivers). Not for split delivery — message_id is only the LAST chunk.
