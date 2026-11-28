@@ -1,0 +1,486 @@
+diff --git a/hermes_cli/friday_prompt_scope.py b/hermes_cli/friday_prompt_scope.py
+--- a/hermes_cli/friday_prompt_scope.py
++++ b/hermes_cli/friday_prompt_scope.py
+@@ -374,7 +374,8 @@
+     'Для объединения двух XLSX используй write_file format=xlsx_merge с новым именем и JSON base/update/sheet/key/revision. Ключи сохраняются текстом; равные строки не дублируются; выбирается строго большая целая revision, равная revision с разным содержимым отклоняется. Сложные структуры отклоняются; кеши очищаются без пересчёта. '
+     'Для пересчёта XLSX используй write_file format=xlsx_recalculate, новое имя .xlsx и JSON {"source":"edited.xlsx"}; после правки пересчитывай уже возвращённый файл, не повторяй правку. '
+     'Для правки одной существующей ячейки XLSX используй spreadsheet_edit, новое имя .xlsx и строку JSON с точными source,sheet,cell,expected,value. '
+-    'expected и value — оба числа JSON для числовой ячейки или обе строки JSON для обычного текста. Сохраняй ведущие нули и пробелы. Текст, похожий на формулу, остаётся текстом. '
++    'Для замены числа передай два числа JSON. Для очистки передай прежнее число в expected и null в value. '
++    'Для обычного текста передай две строки JSON. Сохраняй ведущие нули и пробелы. Текст, похожий на формулу, остаётся текстом. '
+     'При отказе сохраняющего редактирования не подменяй его пересборкой из извлечённого текста; '
+     'сообщи ограничение или уточни нужный уникальный фрагмент. '
+     'Для фиксированного отчёта по XLSX/CSV используй pptx_create с точными source/data: {"source":"input.xlsx","data":{"sheet":"Orders","group":"sku","order":"order_id","amount":{"product":["qty","unit_price"]},"currency":"currency"}}. Имена полей — выбранные точные заголовки реального источника, не фиксированная схема. amount: {"column":"net"} либо {"product":["quantity","price"]}; currency — исходная текстовая колонка либо null; для UTF-8 comma CSV sheet=null. Инструмент сам строит пять редактируемых слайдов, таблицу, один график, числа строк/различных ключей, суммы и вывод; фактический текст не задаётся моделью. Этот режим не принимает пользовательские заголовки, план, шаблон или стиль; не подменяй им презентацию с такими требованиями. Формулы выбранных колонок и неподдержанные входы честно отказываются; кеши формул не используются. До 100 строк и восьми групп, плюс ограничения читаемого размещения. Проверяй source_facts и source_sha256 в результате. Для своего плана доступен авторский режим source/slides/series в пределах его схемы: пять слайдов, одна таблица и один график. Для сохранения оформления совместимого PPTX добавь необязательное поле template с путём своего исходного PPTX. Его свободный текст не проверен по таблице и не подтверждает числа или происхождение расчёта. '
+@@ -392,8 +393,9 @@
+     'через tool_describe. Для операций XLSX выбирай точный format и передавай content '
+     'строкой JSON по контракту операции. '
+     'Для правки одной существующей литеральной ячейки XLSX используй format=spreadsheet_edit и новое имя .xlsx. '
+-    'Передай строку JSON с точными source,sheet,cell,expected,value. expected и value — оба числа JSON для числовой ячейки '
+-    'или обе строки JSON для обычного текста. Сохраняй ведущие нули и пробелы, даже если текст похож на число или формулу. '
++    'Передай строку JSON с точными source,sheet,cell,expected,value. Для замены числа используй два числа JSON. '
++    'Для очистки числовой ячейки передай её прежнее число в expected и null в value. Адрес и стиль сохраняются. '
++    'Для обычного текста используй две строки JSON. Сохраняй ведущие нули и пробелы, даже если текст похож на число или формулу. '
+     'Правка сохраняет кэши формул. Для пересчёта используй format=xlsx_recalculate с source уже возвращённого файла. '
+     'Для рабочих файлов используй пути относительно своей рабочей папки; названия публичных программ, '
+     'людей, документов и пользовательский код сохраняй точно. Не обещай недоступные возможности.')
+@@ -619,8 +621,9 @@
+             'Export an existing own-workspace DOCX to a NEW PDF with format=docx_pdf and content JSON {"source":"report.docx"}. Uses a bounded local renderer, leaves the source untouched, refuses existing output names, unsafe packages and unavailable rendering. DOCX uses docx_pdf; presentations use pptx_pdf, odp_pptx, pptx_odp or the typed presentation_convert contract; no arbitrary conversion commands. ' 'For preserving edits to an existing DOCX, use format=docx_edit, path a NEW .docx name, and content JSON with source, old_text, new_text. Example: {"source":"draft.docx","old_text":"Old deadline","new_text":"New deadline"}. Replaces exactly one literal occurrence within one main-body/table paragraph, including equally formatted split runs; other package parts and XML structure remain unchanged. Missing/ambiguous matches, mixed formatting across runs, fields/anchor boundaries and unsupported packages refuse without creating a file. Use a longer unique old_text for context. No regex, paragraph-spanning edits, header/footer/note edits or overwrite. Never reconstruct an existing DOCX from extracted text to claim layout preservation. docx and docx_structured only CREATE new documents; they do not preserve an existing source. '
+             'Word titles/headings/tables require format=docx_structured. Content is JSON {"blocks":[...]}; blocks: title(text), heading(text,level=1..9), paragraph(text), table(rows of string cells). Plain format=docx keeps Markdown/tabs literal. '
+             'For one existing literal-cell XLSX edit, use format=spreadsheet_edit, a NEW .xlsx path and a serialized '
+-            'JSON string with exactly source,sheet,cell,expected,value. Use the exact sheet and cell address. expected and value must be '
+-            'both JSON numbers for a numeric cell or both JSON strings for a plain-text cell. Match text exactly, including leading zeros. '
++            'JSON string with exactly source,sheet,cell,expected,value. Use the exact sheet and cell address. For numeric replacement '
++            'use two JSON numbers. To clear a numeric cell, pass its old number as expected and null as value. The stored address and '
++            'style are preserved. For plain-text edits use two JSON strings. Match text exactly, including leading zeros. '
+             'Inline and shared plain strings support formula-like literal text. The edit preserves formula caches. '
+             'Merge two supported own-workspace XLSX sources with format=xlsx_merge, a NEW .xlsx path, and JSON {"base":"orders_base.xlsx","update":"orders_update.xlsx","sheet":"Orders","key":"order_id","revision":"revision"}. Text keys stay text. Equal rows deduplicate; strictly newer integer revision wins; equal-revision conflicts refuse. In result row_sources, source/source_row/revision identify only the selected row. Each observed item is [source, source_row, revision], with source base or update; complete lists retain every occurrence, including duplicates. provenance gives the observation field order, reason legend, complete flag, returned/total observation counts, omitted_rows for observation lists, and selected_rows_omitted for whole metadata records. Result metadata is bounded; missing records or observed lists mean unknown/omitted provenance, never absent input membership. For omitted details inspect both unchanged source rows. Never infer both-input membership from the selected source: say both only when that row has observed entries from base and update. selection_reason derives from numeric revision equality, not spelling. Only dense inline-text/numeric rows, row-local scalar formulas, identical styles and explicit SUM summaries are supported; tables/charts/names and other cross-row structures refuse. Base package parts are preserved; caches are cleared, not recomputed. Recalculate the merged copy separately if requested. '
+             'To recalculate an existing own-workspace XLSX, use format=xlsx_recalculate, a NEW .xlsx path, and content JSON with exactly source, e.g. {"source":"orders-edited.xlsx"}. A bounded local LibreOffice engine recomputes supported numeric formulas and ordinary chart reference caches; source, formulas, tables, names and other package content are preserved. Unsupported formulas, packages and chart caches refuse without publishing. '
+@@ -652,7 +655,8 @@
+             'XLSX content is a JSON string: xlsx_recalculate uses exactly {"source":"edited.xlsx"}; '
+             'xlsx_merge uses exactly {"base":"base.xlsx","update":"update.xlsx","sheet":"Orders","key":"order_id","revision":"revision"}; '
+             'spreadsheet_edit uses exactly {"source":"orders.xlsx","sheet":"Orders","cell":"A3","expected":"0001","value":"0002"} '
+-            'for a text cell. For a numeric cell, use JSON numbers for both values. Choose the corresponding format and a NEW .xlsx output path. '
++            'for a text cell. Use JSON numbers for a numeric replacement. To clear a numeric cell, use the old '
++            'number as expected and null as value. Choose the corresponding format and a NEW .xlsx output path. '
+             + content.get('description', ''))
+     if function['name'] == 'write_file':
+         function['description'] += LEGACY_OPENOFFICE_GUIDANCE + EPUB_NATIVE_GUIDANCE + ODG_EDIT_GUIDANCE
+diff --git a/hermes_cli/friday_workspace_spreadsheet.py b/hermes_cli/friday_workspace_spreadsheet.py
+--- a/hermes_cli/friday_workspace_spreadsheet.py
++++ b/hermes_cli/friday_workspace_spreadsheet.py
+@@ -1,4 +1,5 @@
+ """Native spreadsheet profiles through existing bounded workspace CAS publication."""
++from decimal import Decimal, InvalidOperation
+ import hashlib
+ import json
+ import os
+@@ -89,7 +90,15 @@
+             source,relative,data,identity = _read_source(source_name,cap,'.'+source_format)
+             if operation == 'spreadsheet_edit':
+                 if source_format != target: raise ODSError('edit_requires_same_native_profile')
+-                rendered = edit(data,source_format,spec,checkpoint=lambda:check(cap))
++                clear_numeric = source_format == 'xlsx' and spec['value'] is None
++                if clear_numeric:
++                    # The validated JSON string retains the exact expected decimal.
++                    try:
++                        spec['expected'] = json.loads(content, parse_float=Decimal)['expected']
++                    except InvalidOperation:
++                        raise ODSError('numeric_cell_edit_unsupported_or_expected_mismatch') from None
++                rendered = edit(data,source_format,spec,checkpoint=lambda:check(cap),
++                                allow_numeric_clear=clear_numeric)
+             elif operation == 'spreadsheet_convert':
+                 rendered = convert(data,source_format,target,checkpoint=lambda:check(cap))
+             else: raise ODSError('unsupported_spreadsheet_operation')
+diff --git a/hermes_cli/friday_workspace_xlsx.py b/hermes_cli/friday_workspace_xlsx.py
+--- a/hermes_cli/friday_workspace_xlsx.py
++++ b/hermes_cli/friday_workspace_xlsx.py
+@@ -27,10 +27,13 @@
+ _XML_OPEN_TAG = re.compile(rb'''<[^\s/>]+(?:[^<>"']|"[^"]*"|'[^']*')*>''')
+ _XML_ATTRIBUTE = re.compile(rb'''\s+([^\s=<>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')''')
+ 
+-def _number(value):
+-    if type(value) not in (int,float) or len(str(value))>64: raise ScopeDenied()
++def _number(value, *, exact=False):
++    types = (int, Decimal) if exact else (int, float)
++    if type(value) not in types or len(str(value)) > 64:
++        raise ScopeDenied()
+     number=Decimal(str(value))
+-    if not number.is_finite() or abs(number)>Decimal('1e100'): raise ScopeDenied()
++    if not number.is_finite() or number.copy_abs() > Decimal('1e100'):
++        raise ScopeDenied()
+     return number
+ 
+ 
+@@ -209,15 +212,45 @@
+     return rendered
+ 
+ 
+-def render_copy(data, sheet, cell, expected, value, *, literal_strings=False, shared_part=None):
++def _clear_numeric_value(raw, root, cell, selected, value_node, expected):
++    from tools.scoped_spreadsheet_profiles import _xlsx_edit_target_row
++
++    row, _ = _xlsx_edit_target_row(root, cell)
++    if (row is None or selected.attrib.keys() - {'r', 's', 't'}
++            or len(selected) != 1 or (selected.text or '').strip()
++            or value_node.attrib or len(value_node) or (value_node.tail or '').strip()):
++        raise ScopeDenied()
++    start, first, last = _literal_xml_span(raw, ('worksheet', 'sheetData', 'row', 'c', 'v'), cell=cell)
++    closing = re.match(rb'</[^\s/>]+\s*>', raw[last:])
++    stored = raw[first:last].decode('ascii').strip(' \t\r\n')
++    if (closing is None
++            or re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?', stored) is None
++            or Decimal(stored) != expected):
++        raise ScopeDenied()
++    cleared = raw[:start] + raw[last + closing.end():]
++    updated = ET.fromstring(cleared)
++    updated_row, _ = _xlsx_edit_target_row(updated, cell)
++    if updated_row is None:
++        raise ScopeDenied()
++    after = next(node for node in updated_row.findall(S+'c') if node.get('r') == cell)
++    if len(after) or after.attrib != selected.attrib:
++        raise ScopeDenied()
++    return cleared
++
++
++def render_copy(data, sheet, cell, expected, value, *, literal_strings=False, shared_part=None,
++                clear_numeric=False):
+     if not isinstance(data,bytes) or len(data)>MAX_BYTES: raise ScopeDenied()
+     if not isinstance(sheet,str) or not 1<=len(sheet)<=31: raise ScopeDenied()
+     if not isinstance(cell,str) or not re.fullmatch(r'[A-Z]{1,3}[1-9][0-9]{0,6}',cell): raise ScopeDenied()
+     col=0
+     for char in re.match('[A-Z]+',cell)[0]: col=col*26+ord(char)-64
+     if col>16384 or int(re.search('[0-9]+',cell)[0])>1048576: raise ScopeDenied()
++    if clear_numeric and (literal_strings or value is not None):
++        raise ScopeDenied()
+     if not literal_strings:
+-        old=_number(expected);new=_number(value)
++        old = _number(expected, exact=clear_numeric)
++        new = None if clear_numeric else _number(value)
+     try:
+         with ZipFile(BytesIO(data)) as source:
+             infos=source.infolist();names=[i.filename for i in infos]
+@@ -298,6 +331,9 @@
+             if len(cells)!=1 or cells[0].get('t','n')!='n' or cells[0].find(S+'f') is not None: raise ScopeDenied()
+             vals=cells[0].findall(S+'v')
+             if len(vals)!=1 or Decimal(vals[0].text)!=old: raise ScopeDenied()
++            if clear_numeric:
++                cleared = _clear_numeric_value(raw, root, cell, cells[0], vals[0], old)
++                return _pack_copy(source, parts, {target: cleared})
+             # Patch the single raw numeric <v> span, preserving namespace prefixes,
+             # formulas, extension markup, whitespace and every unrelated byte.
+             tag=rb'(?:[A-Za-z_][\w.-]*:)?'
+diff --git a/tools/file_tools.py b/tools/file_tools.py
+--- a/tools/file_tools.py
++++ b/tools/file_tools.py
+@@ -2444,7 +2444,9 @@
+ _XLSX_RECALCULATION_FINAL_GUIDANCE = (
+     'For an existing own-workspace XLSX literal-cell edit, use format=spreadsheet_edit, a NEW .xlsx path, '
+     'and content as a serialized JSON string with exactly source,sheet,cell,expected,value; '
+-    'expected and value must both be JSON numbers for a numeric cell or both JSON strings for a plain-text cell. '
++    'For a numeric replacement, expected and value are JSON numbers. For a numeric clear, expected is a JSON '
++    'number and value is null; the stored cell position and style are preserved. '
++    'For a plain-text edit, expected and value are JSON strings. '
+     'Compare text exactly, including leading zeros. Use the exact sheet and cell address. '
+     'Plain inline and shared strings are supported, including formula-like literal text. A successful edit preserves '
+     'formula caches without recalculating them. When recalculation is required, do not '
+diff --git a/tools/scoped_rtf.py b/tools/scoped_rtf.py
+--- a/tools/scoped_rtf.py
++++ b/tools/scoped_rtf.py
+@@ -13,6 +13,7 @@
+ 
+ MAX_INPUT = 1_000_000
+ MAX_TEXT = 100_000
++MAX_EXTRACTED_VIEW = 1_000_000
+ MAX_GROUPS = 16_384
+ MAX_DEPTH = 128
+ MAX_PARAGRAPHS = 8_192
+@@ -51,6 +52,14 @@
+     'highlight lang langfe langnp rtlch ltrch outl shad caps scaps expnd '
+     'expndtw kerning super sub nosupersub up dn anim protect'.split())
+ 
++MERGE_CONTROLS = {
++    'clmgf': ('horizontal_merge', 'start'),
++    'clmrg': ('horizontal_merge', 'continuation'),
++    'clvmgf': ('vertical_merge', 'start'),
++    'clvmrg': ('vertical_merge', 'continuation'),
++}
++TABLE_LAYOUT_LIMITATION = 'table_merge_layout_not_supported'
++
+ 
+ class RTFError(ValueError):
+     """Fixed public refusal code without input text or filesystem details."""
+@@ -139,6 +148,86 @@
+     column: int = 1
+     _high: object | None = None
+     excluded_reason: str | None = None
++
++
++@dataclass
++class _TableRow:
++    number: int
++    group: int
++    left: int = 0
++    cells: list = field(default_factory=list)
++    pending: dict = field(default_factory=dict)
++    terminated: int = 0
++    content_started: bool = False
++    saw_merges: bool = False
++    unsupported: bool = False
++    last: bool = False
++
++    def control(self, word, value, group):
++        merge = MERGE_CONTROLS.get(word)
++        self.saw_merges |= merge is not None
++        if word == 'lastrow' and value is None and group == self.group:
++            self.last = True
++            return
++        if self.content_started or group != self.group:
++            self.unsupported = True
++            return
++        if merge is not None:
++            axis, role = merge
++            if value is not None or axis in self.pending:
++                self.unsupported = True
++            self.pending[axis] = role
++        elif word == 'cellx':
++            left_edge = self.cells[-1][0] if self.cells else self.left
++            if value is None or value <= left_edge or len(self.cells) >= MAX_PARAGRAPHS:
++                self.unsupported = True
++            else:
++                self.cells.append((value, self.pending))
++            self.pending = {}
++        elif word == 'trleft' and value is not None and not self.cells:
++            self.left = value
++        else:
++            self.unsupported = True
++
++    def resolve(self, previous, checkpoint):
++        if self.unsupported or self.pending or self.terminated != len(self.cells):
++            return None
++        grids = {}
++        active = {}
++        horizontal_origin = None
++        left_edge = self.left
++        for index, (cellx, roles) in enumerate(self.cells):
++            if index % 256 == 0:
++                _tick(checkpoint)
++            physical = (self.number, index + 1)
++            interval = (left_edge, cellx)
++            left_edge = cellx
++            horizontal = roles.get('horizontal_merge')
++            vertical = roles.get('vertical_merge')
++            origins = {}
++            if horizontal == 'start':
++                next_roles = self.cells[index + 1][1] if index + 1 < len(self.cells) else {}
++                if next_roles.get('horizontal_merge') != 'continuation':
++                    return None
++                horizontal_origin = physical
++            elif horizontal is None:
++                horizontal_origin = None
++            if horizontal:
++                if horizontal_origin is None:
++                    return None
++                origins['horizontal_merge'] = horizontal_origin
++            if vertical:
++                # Only match identical raw cell intervals in the previous direct row.
++                origin = physical if vertical == 'start' else previous.get(interval)
++                if origin is None:
++                    return None
++                active[interval] = origins['vertical_merge'] = origin
++            if roles:
++                grids[physical] = dict(cellx=cellx, **{
++                    axis: {'role': role, 'origin': {'row': origins[axis][0], 'column': origins[axis][1]}}
++                    for axis, role in roles.items()
++                })
++        return grids, active
+ 
+ 
+ class Document:
+@@ -165,6 +254,10 @@
+         self.column = 1
+         self._pending = []
+         self._high = None
++        self._table_row = None
++        self._vertical_merges = {}
++        self.table_grids = {}
++        self.table_layout_unread = False
+         self._parse()
+ 
+     def _stream(self, state):
+@@ -177,6 +270,20 @@
+             state.story.glyphs.clear()
+             state.story._high = None
+             self.unsupported.add(reason)
++
++    def _end_layout(self, *, complete):
++        row, self._table_row = self._table_row, None
++        previous, self._vertical_merges = self._vertical_merges, {}
++        if row is None or not row.saw_merges:
++            return
++        resolved = row.resolve(previous, self.checkpoint) if complete else None
++        if resolved is None:
++            self.table_layout_unread = True
++            return
++        grids, active = resolved
++        if not row.last:
++            self._vertical_merges = active
++        self.table_grids.update(grids)
+ 
+     def _style(self, state):
+         return (state.font, tuple(sorted(state.formats.items())))
+@@ -189,6 +296,12 @@
+             return
+         if stream._high is not None:
+             fail('unpaired_unicode_surrogate')
++        if state.story is None and (self._table_row is not None or self._vertical_merges) and text.strip():
++            if self._table_row is None:
++                self._vertical_merges.clear()
++            else:
++                self._table_row.content_started = True
++                self._table_row.unsupported |= not state.table
+         self.text_bytes += len(text.encode('utf-8'))
+         if self.text_bytes > MAX_TEXT:
+             fail('text_limit')
+@@ -371,6 +484,8 @@
+                     # The text on either side of a note group is never one
+                     # editable run, even if the source omitted its marker.
+                     states[-1].formats['_opaque'] = self.tokens
++                if self._table_row is not None and self._table_row.group == state.group_begin:
++                    self._end_layout(complete=False)
+                 if len(states) == 1:
+                     self._finish(state, even_empty=not self.paragraphs)
+                     root_closed = True
+@@ -533,14 +648,34 @@
+                     stream = self._stream(state)
+                     stream.row += 1
+                     stream.column = 1
++                    if state.story is None:
++                        if self._table_row is not None or state.hidden:
++                            self._end_layout(complete=False)
++                        if not state.hidden:
++                            self._table_row = _TableRow(stream.row, state.group_begin,
++                                                        unsupported=bool(self.glyphs))
+             elif word == 'par':
+                 self._finish(state, even_empty=True)
++                if not state.ignored and not state.hidden and state.story is None:
++                    if self._table_row is None:
++                        self._vertical_merges.clear()
++                    elif not state.table or self._table_row.terminated >= len(self._table_row.cells):
++                        self._table_row.unsupported = True
+             elif word == 'cell':
+                 self._finish(state, even_empty=True)
+                 if not state.ignored:
+                     self._stream(state).column += 1
++                    if state.story is None and self._table_row is not None:
++                        self._table_row.terminated += 1
++                        self._table_row.content_started = True
++                        self._table_row.unsupported |= state.hidden or not state.table
+             elif word == 'row':
++                trailing_text = bool(self.glyphs)
+                 self._finish(state)
++                if not state.ignored and state.story is None:
++                    row = self._table_row
++                    self._end_layout(complete=row is not None and row.group == state.group_begin
++                                     and not state.hidden and not trailing_text)
+             elif word in ('nestcell', 'nestrow'):
+                 fail('nested_table_not_supported')
+             elif word in CHARS:
+@@ -578,6 +713,14 @@
+                 # positions as conservative edit boundaries even when they
+                 # are harmless layout settings in an existing document.
+                 state.formats['_opaque'] = self.tokens
++                if not state.ignored and not state.hidden and state.story is None:
++                    if word in MERGE_CONTROLS or word in ('cellx', 'trleft', 'rtlrow', 'lastrow'):
++                        if self._table_row is not None:
++                            self._table_row.control(word, number, state.group_begin)
++                        elif word in MERGE_CONTROLS:
++                            self.table_layout_unread = True
++                    elif word in ('sect', 'sectd'):
++                        self._end_layout(complete=False)
+             state.fresh = False
+             offset = end
+         if states or not root_closed or self._high is not None:
+@@ -606,7 +749,10 @@
+ 
+ def extract_rtf(data, *, checkpoint=None):
+     doc = Document(data, checkpoint)
++    if doc.table_layout_unread:
++        doc.unsupported.add(TABLE_LAYOUT_LIMITATION)
+     rows = []
++    grid_rows = {}
+     def reference_positions(paragraph):
+         return [{'character': position, 'type': 'static_note_reference'}
+                 for position, glyph in enumerate(paragraph.glyphs) if glyph.reference]
+@@ -618,7 +764,11 @@
+             value.update(row=paragraph.row, column=paragraph.column)
+         if paragraph.heading is not None:
+             value['level'] = paragraph.heading
+-        rows.append('[' + paragraph.kind.upper() + ' ' + str(number) + ' ' + _record_json(value) + ']')
++        prefix = '[' + paragraph.kind.upper() + ' ' + str(number) + ' '
++        grid = doc.table_grids.get((paragraph.row, paragraph.column))
++        if grid is not None:
++            grid_rows[len(rows)] = prefix + _record_json(dict(value, table_grid=grid)) + ']'
++        rows.append(prefix + _record_json(value) + ']')
+     story_rows = []
+     references = []
+     for number, paragraph in enumerate(doc.paragraphs, 1):
+@@ -640,6 +790,14 @@
+                 if glyph.reference:
+                     references.append({'story': number, 'paragraph': paragraph_number,
+                                        'character': position, 'type': glyph.reference})
++    output = '\n'.join(rows)
++    if grid_rows:
++        expanded = '\n'.join(grid_rows.get(index, line) for index, line in enumerate(rows))
++        # Optional topology must not consume the scoped reader's text budget.
++        if len(expanded.encode('utf-8')) <= MAX_EXTRACTED_VIEW:
++            output = expanded
++        else:
++            doc.unsupported.add('table_merge_output_limit')
+     # These fixed public codes survive the generic read_file redaction seam.
+     # Never put arbitrary destination/control names or source text in them.
+     limitations = ['rtf_images_and_layout_not_evaluated',
+@@ -650,7 +808,9 @@
+     for reason, code in (('endnote_not_supported', 'rtf_endnote_story_not_read'),
+                          ('nested_story_not_supported', 'rtf_nested_story_not_read'),
+                          ('complex_story_location_not_supported', 'rtf_complex_story_not_read'),
+-                         ('complex_story_table_not_supported', 'rtf_story_table_not_read')):
++                         ('complex_story_table_not_supported', 'rtf_story_table_not_read'),
++                         (TABLE_LAYOUT_LIMITATION, 'rtf_table_merge_layout_not_read'),
++                         ('table_merge_output_limit', 'rtf_table_merge_output_limit')):
+         if reason in doc.unsupported:
+             limitations.append(code)
+     metadata = {'native_container': True, 'format': 'rtf', 'paragraphs': len(doc.paragraphs),
+@@ -662,7 +822,7 @@
+                 'stories': story_rows, 'reference_placeholders': references,
+                 'reference_placeholder_character': 'U+FFFC; protected static note reference; numbering not evaluated',
+                 'coverage': 'native_body_text_and_table_cells; plain_header_footer_variants_and_footnotes; fixed_limits_for_excluded_content; annotation_endnote_nested_complex_stories_images_and_layout_not_covered'}
+-    return RTFText('\n'.join(rows), metadata)
++    return RTFText(output, metadata)
+ 
+ 
+ def _encode(value):
+diff --git a/tools/scoped_spreadsheet_profiles.py b/tools/scoped_spreadsheet_profiles.py
+--- a/tools/scoped_spreadsheet_profiles.py
++++ b/tools/scoped_spreadsheet_profiles.py
+@@ -601,7 +601,7 @@
+     return book, target, preserve_hidden
+ 
+ 
+-def edit(data, source, spec, *, checkpoint=None):
++def edit(data, source, spec, *, checkpoint=None, allow_numeric_clear=False):
+     if source in ('xlsm', 'xltm'):
+         if not isinstance(spec,dict) or set(spec) != {'source_sha256','sheet','cell','expected','value'}:
+             fail('spreadsheet_edit_schema')
+@@ -631,6 +631,7 @@
+     from hermes_cli.friday_workspace_xlsx import _macro_numeric_span, render_copy
+     from hermes_cli.friday_user_scope import ScopeDenied
+     literal_strings = source == 'xlsx' and all(isinstance(spec[key], str) for key in ('expected', 'value'))
++    clear_numeric = allow_numeric_clear and source == 'xlsx' and spec['value'] is None
+     shared_part = None
+     if source == 'xlsx':
+         before, target, preserve_hidden = _validate_xlsx_edit_package(data, spec, checkpoint)
+@@ -640,7 +641,8 @@
+         normalized = convert(data, source, 'xlsx', checkpoint=checkpoint)
+     tick(checkpoint)
+     try:
+-        result = render_copy(normalized, **spec, literal_strings=literal_strings, shared_part=shared_part)
++        result = render_copy(normalized, **spec, literal_strings=literal_strings, shared_part=shared_part,
++                             clear_numeric=clear_numeric)
+     except ScopeDenied:
+         fail('literal_string_edit_unsupported_or_expected_mismatch' if literal_strings
+              else 'numeric_cell_edit_unsupported_or_expected_mismatch')
+@@ -648,8 +650,12 @@
+         after, after_target, hidden_preserved = _validate_xlsx_edit_package(result, spec, checkpoint)
+         if preserve_hidden and not hidden_preserved:
+             fail('hidden_row_preservation_verification_failed')
+-        # The text editor validates its byte-level afterimage for every copy.
+-        if preserve_hidden and not literal_strings:
++        if clear_numeric:
++            if (target != after_target or tuple(before.parts) != tuple(after.parts)
++                    or any(before.parts[name] != after.parts[name] for name in before.parts if name != target)):
++                fail('clear_cell_preservation_verification_failed')
++        # The literal text editor verifies its own afterimage.
++        if preserve_hidden and not (literal_strings or clear_numeric):
+             raw = before.parts[target]
+             try:
+                 start, end = _macro_numeric_span(raw, spec['cell'])
