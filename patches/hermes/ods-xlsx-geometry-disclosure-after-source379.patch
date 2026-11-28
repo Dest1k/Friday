@@ -1,0 +1,51 @@
+diff --git a/hermes_cli/friday_workspace_spreadsheet_conversion.py b/hermes_cli/friday_workspace_spreadsheet_conversion.py
+--- a/hermes_cli/friday_workspace_spreadsheet_conversion.py
++++ b/hermes_cli/friday_workspace_spreadsheet_conversion.py
+@@ -136,6 +136,8 @@
+ _UNASSESSED = {
+     'column_width_physical_mapping_unassessed': ('physical column widths', 'физическая ширина столбцов'),
+     'chart_physical_size_unassessed': ('physical chart size', 'физический размер диаграмм'),
++    'chart_size_precision_finer_than_0.001cm_unassessed': ('chart size at precision finer than 0.001 cm',
++                                                           'размеры диаграмм с точностью выше 0,001 см'),
+     'physical_pagination_unassessed': ('physical pagination', 'разбиение на страницы'),
+     'hidden_row_provenance_and_filter_clear_behavior_unassessed': ('cause of hidden rows and behavior on filter clear',
+                                                                   'причина скрытия строк и поведение после сброса фильтра'),
+diff --git a/tools/scoped_spreadsheet_rich.py b/tools/scoped_spreadsheet_rich.py
+--- a/tools/scoped_spreadsheet_rich.py
++++ b/tools/scoped_spreadsheet_rich.py
+@@ -564,13 +564,16 @@
+     if source_kind and target_kind and source_kind!=target_kind:
+         if any(row[0]=='table' for row in source): losses.append('vendor_builtin_table_style_identifier')
+         native=destination is not None and getattr(destination,'native_calc_profile',False) is True and (source_kind,target_kind)==('xlsx','ods')
+-        if not native and any(row[0] in ('chart','column_width') for row in source): losses.append('physical_geometry_quantized_0.001cm')
++        reverse = ((source_kind, target_kind) == ('ods', 'xlsx')
++                   and getattr(source, 'native_calc_profile', False) is True)
++        if not (native or reverse) and any(row[0] in ('chart', 'column_width') for row in source):
++            losses.append('physical_geometry_quantized_0.001cm')
+         if destination is not None and _missing_first_row_views(source,destination,source_kind,target_kind):
+             losses.append('frozen_first_row_view_not_serialized_xlsx_to_ods')
+         if native:
+             _,_,extra,_=_native_directed_projection(source,destination)
+             losses.extend(extra)
+-        elif destination is not None and (source_kind,target_kind)==('ods','xlsx') and getattr(source,'native_calc_profile',False) is True:
++        elif destination is not None and reverse:
+             _,_,extra,_=_native_reverse_projection(source,destination)
+             losses.extend(loss for loss in extra if loss not in losses)
+     return tuple(losses)
+@@ -731,7 +734,7 @@
+             if payload[1]!='A4':
+                 if target:refuse('print_layout_unsupported')
+                 _a4_physical_paper(payload[1],payload[0])
+-                losses.extend(('physical_geometry_quantized_0.001cm','a4_page_dimension_serialization_discrepancy_ods_to_xlsx'))
++                losses.append('a4_page_dimension_serialization_discrepancy_ods_to_xlsx')
+             setups[scope]=('print_setup',scope,(payload[0],'A4',payload[2],payload[3]))
+         return setups
+     source_print=print_setups(source);target_print=print_setups(destination,True)
+@@ -745,5 +748,7 @@
+     unassessed=[]
+     if modes:unassessed.append('hidden_row_provenance_and_filter_clear_behavior_unassessed')
+     if source_columns:unassessed.append('column_width_physical_mapping_unassessed')
++    if any(row[0] == 'chart' for row in source):
++        unassessed.append('chart_size_precision_finer_than_0.001cm_unassessed')
+     if source_print:unassessed.append('physical_pagination_unassessed')
+     return projected(source),projected(destination),tuple(dict.fromkeys(losses)),tuple(unassessed)
