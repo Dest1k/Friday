@@ -1,0 +1,39 @@
+--- a/gateway/run_plugin_delivery.py
++++ b/gateway/run_plugin_delivery.py
+@@ -540,17 +540,19 @@
+         d05 = begin_d05_writer(adapter, source, paths)
+         if d05 is not None:
+             pair_kwargs['_d05_writer'] = d05
+-    for path in paths:
++    outcome_count = len(paths) if not pair_kwargs else 1
++    for index, path in enumerate(paths, 1):
+         result = await deliver_ordinary_document(adapter, source, path, caption=caption, **pair_kwargs)
+         if record_delivery is not None: record_delivery(result)
+         if not result.success and result.error != 'gateway_document_caption_rejected':
+             # A requested file's outcome is an ordinary reply, independently of
+             # optional diagnostic suppression. Its own uncertain effect is fenced.
+-            await _ordinary_document_outcome(adapter, source, path, record_delivery)
++            position = (index, outcome_count) if outcome_count > 1 else None
++            await _ordinary_document_outcome(adapter, source, path, record_delivery, position=position)
+     return True
+
+
+-async def _ordinary_document_outcome(adapter, source, path, record_delivery):
++async def _ordinary_document_outcome(adapter, source, path, record_delivery, *, position=None):
+     import copy
+     import os
+     from hermes_cli.plugins_state import PluginState
+@@ -587,8 +589,12 @@
+         metadata = _thread_metadata_for_source(source, source.message_id) or {}
+         metadata['_friday_document_outcome'] = (check, freeze_route(route))
+         check()
++        file_label = 'файла'
++        if position is not None:
++            index, total = position
++            file_label = f'файла {index} из {total}'
+         sent = await asyncio.wait_for(adapter.send(route['source']['chat_id'],
+-            'Доставка файла не подтверждена (UNKNOWN) или отклонена до отправки. '
++            f'Доставка {file_label} не подтверждена (UNKNOWN) или отклонена до отправки. '
+             'Не отправляю его повторно без проверки результата.',
+             reply_to=route['source']['message_id'], metadata=metadata), 30)
+         if isinstance(sent, SendResult):
