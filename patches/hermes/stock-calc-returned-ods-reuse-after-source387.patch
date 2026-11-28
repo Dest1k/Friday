@@ -1,0 +1,385 @@
+diff --git a/hermes_cli/friday_workspace_xlsx_recalculate.py b/hermes_cli/friday_workspace_xlsx_recalculate.py
+--- a/hermes_cli/friday_workspace_xlsx_recalculate.py
++++ b/hermes_cli/friday_workspace_xlsx_recalculate.py
+@@ -170,7 +170,8 @@
+                 self.checkpoint()
+                 name = info.filename
+-                engine_extra = engine and (name == CUSTOM_PART or re.fullmatch(
+-                    r'xl/charts/(?:_rels/chart[0-9]+\.xml\.rels|(?:style|colors)[0-9]+\.xml)', name))
+-                if (name in self.parts or not (PATH.fullmatch(name) or engine_extra) or info.flag_bits & 1
++                admitted_custom = name == CUSTOM_PART and (engine or calc_source)
++                engine_extra = engine and re.fullmatch(
++                    r'xl/charts/(?:_rels/chart[0-9]+\.xml\.rels|(?:style|colors)[0-9]+\.xml)', name)
++                if (name in self.parts or not (PATH.fullmatch(name) or admitted_custom or engine_extra) or info.flag_bits & 1
+                         or info.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
+                         or stat.S_ISLNK(info.external_attr >> 16)
+@@ -187,4 +188,9 @@
+                                    or len(custom) or (custom.text or '').strip()):
+             _deny()
++        if custom is not None and not engine:
++            # Source admission is the same closed width/default-style profile
++            # used for conversion. Recalculation must admit stale formula caches.
++            from tools.scoped_spreadsheet_conversion import _stock_calc_xlsx_inventory
++            _stock_calc_xlsx_inventory(data, self.checkpoint)
+         ct = '{http://schemas.openxmlformats.org/package/2006/content-types}'
+         types = self.roots['[Content_Types].xml']
+diff --git a/tools/scoped_spreadsheet_conversion.py b/tools/scoped_spreadsheet_conversion.py
+--- a/tools/scoped_spreadsheet_conversion.py
++++ b/tools/scoped_spreadsheet_conversion.py
+@@ -420,5 +420,20 @@
+ 
+ 
+-def _office_default_styles(book, *, retained_calc=False):
++_CALC_WIDTH_CUSTOM_PART = 'docProps/custom.xml'
++_CALC_WIDTH_CUSTOM_MIME = 'application/vnd.openxmlformats-officedocument.custom-properties+xml'
++_CALC_WIDTH_EMPTY_CUSTOM_SHA256 = '9b1afafd2d4a7132c3f88bb8c1a6976f0e722be9949d6e72eb441608283c4d01'
++
++
++def _calc_width_default_alias(book):
++    """Recognize the stock re-export marker within the closed width profile."""
++    if _CALC_WIDTH_CUSTOM_PART not in book.parts:
++        return False
++    if (len(book.sheet_parts) != 2 or
++            hashlib.sha256(book.parts[_CALC_WIDTH_CUSTOM_PART]).hexdigest() != _CALC_WIDTH_EMPTY_CUSTOM_SHA256):
++        refuse('conversion_office_default_unsupported')
++    return True
++
++
++def _office_default_styles(book, *, retained_calc=False, width_default_alias=False):
+     """Calc's passive baseline style bank, only for validating its destination.
+ 
+@@ -449,4 +464,10 @@
+     cellxf = {'numFmtId':'164','fontId':'0','fillId':'0','borderId':'0','xfId':'0',
+               'applyFont':'false','applyBorder':'false','applyAlignment':'false','applyProtection':'false'}
++    cellxfs = [node('xf',cellxf,(align,protect))]
++    if width_default_alias:
++        # XF 0 inherits alignment/protection from Normal. XF 1 applies
++        # the exact same children explicitly and shares every other field.
++        cellxfs.append(node('xf', dict(cellxf,applyAlignment='true',applyProtection='true'),
++                           (align,protect)))
+     names = [('Normal','0','0'),('Comma','15','3'),('Comma [0]','16','6'),
+              ('Currency','17','4'),('Currency [0]','18','7'),('Percent','19','5')]
+@@ -458,9 +479,9 @@
+                                                    [node(side) for side in ('left','right','top','bottom','diagonal')]),)),
+                 node('cellStyleXfs', {'count':'20'}, stylexfs),
+-                node('cellXfs', {'count':'1'}, (node('xf',cellxf,(align,protect)),)),
++                node('cellXfs', {'count':str(len(cellxfs))}, cellxfs),
+                 node('cellStyles', {'count':'6'}, [node('cellStyle',{'name':name,'xfId':xf,'builtinId':bid})
+                                                   for name,xf,bid in names]))
+     _passive(root, {}, expected)
+-    return ['general']
++    return ['general'] * len(cellxfs)
+ 
+ 
+@@ -468,5 +489,5 @@
+ 
+ 
+-def _office_default_relationships(book):
++def _office_default_relationships(book, *, width_default_alias=False):
+     """Close the generated package graph by exact owner, type and target.
+ 
+@@ -482,4 +503,6 @@
+     }
+     expected['xl/workbook.xml'].update((R+'/worksheet', part) for part in book.sheet_parts.values())
++    if width_default_alias:
++        expected[''].add((R+'/custom-properties', _CALC_WIDTH_CUSTOM_PART))
+     if book.shared_strings_part is not None:
+         if book.shared_strings_part != 'xl/sharedStrings.xml':
+@@ -500,4 +523,6 @@
+                     or len(node) or (node.text or '').strip() or (node.tail or '').strip()):
+                 refuse('conversion_relationship_unsupported')
++            if node.get('Type') == R+'/custom-properties' and node.get('Target') != _CALC_WIDTH_CUSTOM_PART:
++                refuse('conversion_relationship_unsupported')
+     # These are the producer's declarations, including unused passive defaults.
+     ct = 'http://schemas.openxmlformats.org/package/2006/content-types'
+@@ -513,4 +538,6 @@
+     if book.shared_strings_part is not None:
+         overrides['/'+book.shared_strings_part] = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml'
++    if width_default_alias:
++        overrides['/'+_CALC_WIDTH_CUSTOM_PART] = _CALC_WIDTH_CUSTOM_MIME
+     types = book.xml['[Content_Types].xml']
+     expected_types = {(q(ct,'Default'), key, value) for key,value in defaults.items()}
+@@ -553,5 +580,5 @@
+ 
+ 
+-def _office_default_metadata(book, *, retained_calc=False, plain_ods_pair=False):
++def _office_default_metadata(book, *, retained_calc=False, plain_ods_pair=False, width_default_alias=False):
+     """Check all generated workbook/sheet metadata before scalar projection.
+ 
+@@ -559,5 +586,5 @@
+     Only the observed passive Calc defaults qualify for this destination branch.
+     """
+-    _office_default_relationships(book)
++    _office_default_relationships(book,width_default_alias=width_default_alias)
+     root = book.xml['xl/workbook.xml']
+     _office_metadata_shape(root, ('fileVersion','workbookPr','workbookProtection',
+@@ -707,9 +734,13 @@
+ 
+ 
+-def _xlsx(data, checkpoint, *, office_generated=False, retained_calc=False, plain_ods_pair=False):
++def _xlsx(data, checkpoint, *, office_generated=False, retained_calc=False, plain_ods_pair=False,
++          calc_width_profile=False):
+     book = ooxml(data, 'xlsx', writing=True, checkpoint=checkpoint,
+                  allow_empty_workbook_protection=True)
+     allowed = {'[Content_Types].xml','_rels/.rels','xl/workbook.xml','xl/_rels/workbook.xml.rels',
+                'docProps/core.xml','docProps/app.xml'} | set(book.sheet_parts.values())
++    width_default_alias = office_generated and calc_width_profile and _calc_width_default_alias(book)
++    if width_default_alias:
++        allowed.add(_CALC_WIDTH_CUSTOM_PART)
+     for kind in ('styles','sharedStrings','theme'):
+         allowed.update(part for _, part in book.targets('xl/workbook.xml',kind))
+@@ -719,5 +750,6 @@
+     for owner, relations in book.relationships.items():
+         for kind, target in relations.values():
+-            if not any(kind.endswith('/'+suffix) for suffix in relation_kinds):
++            if not (width_default_alias and owner == '' and kind == R+'/custom-properties'
++                    and target == _CALC_WIDTH_CUSTOM_PART) and not any(kind.endswith('/'+suffix) for suffix in relation_kinds):
+                 refuse('conversion_relationship_unsupported')
+     root = book.xml['xl/workbook.xml']
+@@ -736,8 +768,10 @@
+     allow_aca_false = False
+     if office_generated:
+-        allow_aca_false = _office_default_metadata(book,retained_calc=retained_calc,plain_ods_pair=plain_ods_pair)
++        allow_aca_false = _office_default_metadata(book,retained_calc=retained_calc,plain_ods_pair=plain_ods_pair,
++                                                  width_default_alias=width_default_alias)
+     else:
+         _xlsx_source_metadata(book)
+-    styles = _office_default_styles(book,retained_calc=retained_calc) if office_generated else _xlsx_styles(book)
++    styles = (_office_default_styles(book,retained_calc=retained_calc,width_default_alias=width_default_alias)
++              if office_generated else _xlsx_styles(book))
+     strings = []
+     if book.shared_strings_part:
+@@ -807,5 +841,6 @@
+                 occupied.add((r,c))
+                 raw_style = cell.get('s','0')
+-                if not raw_style.isdecimal() or int(raw_style) >= len(styles):
++                if ((width_default_alias and raw_style != '1')
++                        or not raw_style.isdecimal() or int(raw_style) >= len(styles)):
+                     refuse('conversion_style_identity')
+                 style = styles[int(raw_style)]
+@@ -1272,5 +1307,45 @@
+ 
+ 
+-def _ods_imported_profile(book, rich_signature=None, *, plain_xlsx_pair=False, calc_width_import=False):
++def _ods_resaved_width_passive(styles, settings, names):
++    """Verify the coupled passive trees of a native Calc reopen and save."""
++    # The single clock belongs to the unused Report master in the pinned style
++    # tree. Keep its exact data style and every other style/reference intact.
++    times = list(styles.iter(q(T, 'time')))
++    date = styles.find('.//' + q(T, 'date'))
++    time_value = q(T, 'time-value')
++    data_style = q(ST, 'data-style-name')
++    if (len(times) != 1 or date is None or date.get(data_style) is None
++            or set(times[0].attrib) != {time_value, data_style}
++            or times[0].get(data_style) != date.get(data_style)
++            or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?',
++                                times[0].get(time_value, ''))):
++        return False
++    times[0].set(time_value, '@calendar-time@')
++
++    config = 'urn:oasis:names:tc:opendocument:xmlns:config:1.0'
++    name = q(config, 'name')
++    maps = [node for node in settings.iter(q(config, 'config-item-map-named'))
++            if node.get(name) == 'ScriptConfiguration']
++    if (len(names) != 2 or names[1].casefold() == 'sheet1'
++            or len(maps) != 1 or len(maps[0]) != 2):
++        return False
++    # This map is only the two native aliases. The complete digest binds its
++    # parent, the empty PrinterSetup token, and all other configuration. The
++    # package guard separately requires an empty office:scripts container.
++    for index, (entry, sheet, code) in enumerate(zip(maps[0], names, ('Sheet1', names[1]), strict=True)):
++        if (entry.tag != q(config, 'config-item-map-entry') or entry.attrib != {name: sheet}
++                or len(entry) != 1 or entry[0].tag != q(config, 'config-item')
++                or entry[0].attrib != {name: 'CodeName', q(config, 'type'): 'string'}
++                or len(entry[0]) or entry[0].text != code):
++            return False
++        entry.set(name, '@sheet-' + str(index) + '@')
++        if index == 1:
++            entry[0].text = '@sheet-1@'
++    return (_ods_tree_digest(styles) == '85c2e64f3f22d028d239495b53a198872dcb16caa328be79740883d779cb479a'
++            and _ods_tree_digest(settings) == '51efab210f127a65e17df6d31b7444f99601792650f3216dd6be31e0fc455ee8')
++
++
++def _ods_imported_profile(book, rich_signature=None, *, plain_xlsx_pair=False, calc_width_import=False,
++                          calc_width_reinput=False):
+     """Closed two/three-sheet Calc import defaults, independent of cell payloads.
+ 
+@@ -1428,7 +1503,11 @@
+     else:
+         passive_bundle = _ODS_PLAIN_XLSX_PAIR_PASSIVE if minimal_metadata else _ODS_IMPORTED_PASSIVE[sheet_count]
+-    for part,tree in trees.items():
+-        if _ods_tree_digest(tree) != passive_bundle[part]:
+-            refuse('conversion_imported_ods_passive_part_unsupported')
++    # The freshly issued and reopened forms are complete, disjoint pairs.
++    # Never admit either resave tree independently or outside source preflight.
++    differences = {part for part, tree in trees.items() if _ods_tree_digest(tree) != passive_bundle[part]}
++    if differences and not (calc_width_import and calc_width_reinput
++                            and differences == {'styles.xml', 'settings.xml'}
++                            and _ods_resaved_width_passive(styles, settings, names)):
++        refuse('conversion_imported_ods_passive_part_unsupported')
+     if hashlib.sha256(book.parts['manifest.rdf']).hexdigest() != _ODS_IMPORTED_RDF:
+         refuse('conversion_imported_ods_passive_part_unsupported')
+@@ -1539,5 +1618,5 @@
+ 
+ def _ods_generated_profile(book, *, calc_source=False, rich_signature=None, plain_xlsx_pair=False,
+-                           calc_width_import=False):
++                           calc_width_import=False, calc_width_reinput=False):
+     from copy import deepcopy
+     config = 'urn:oasis:names:tc:opendocument:xmlns:config:1.0'
+@@ -1547,5 +1626,5 @@
+     if calc_width_import or len(book.sheets) in (2,3):
+         return _ods_imported_profile(book,rich_signature,plain_xlsx_pair=plain_xlsx_pair,
+-                                     calc_width_import=calc_width_import)
++                                     calc_width_import=calc_width_import, calc_width_reinput=calc_width_reinput)
+     if set(book.parts) != parts or len(book.sheets) != 1:
+         refuse('conversion_generated_ods_package_unsupported')
+@@ -1665,5 +1744,5 @@
+ 
+ def _ods(data, checkpoint, *, office_generated=False, calc_source=False, rich_signature=None,
+-         plain_xlsx_pair=False, calc_width_import=False):
++         plain_xlsx_pair=False, calc_width_import=False, calc_width_reinput=False):
+     book = Spreadsheet(data,'ods',checkpoint)
+     if book.unsupported: refuse('conversion_active_or_linked_content')
+@@ -1673,5 +1752,6 @@
+     if office_generated or calc_source or calc_width_import:
+         used_style = _ods_generated_profile(book,calc_source=calc_source,rich_signature=rich_signature,
+-                                            plain_xlsx_pair=plain_xlsx_pair,calc_width_import=calc_width_import)
++                                            plain_xlsx_pair=plain_xlsx_pair,calc_width_import=calc_width_import,
++                                            calc_width_reinput=calc_width_reinput)
+     else:
+         used_style = _ods_styles(book)
+@@ -1790,4 +1870,13 @@
+ 
+ 
++def _stock_calc_xlsx_inventory(data, checkpoint):
++    """Validate the closed stock XLSX structure and tokens for later reuse."""
++    projected, signature = _prepare_rich(data, 'xlsx', checkpoint, calc_source=True)
++    result = _xlsx(projected, checkpoint, office_generated=True, plain_ods_pair=True, calc_width_profile=True)
++    from tools.scoped_spreadsheet_calc_width import qualify_import
++    qualify_import(signature)
++    return result, signature
++
++
+ def _source_inventory(data, format, checkpoint, source_profile):
+     try:
+@@ -1795,13 +1884,29 @@
+         return _scalar_inventory(projected, format, checkpoint, source_profile, signature), signature
+     except (ConversionRefused, ODSError) as strict_refusal:
+-        if format != 'xlsx' or not source_profile:
++        if not source_profile:
++            raise
++        if format == 'ods':
++            if str(strict_refusal) != 'rich_attributes_unsupported':
++                raise
++            try:
++                # Accept the same closed passive Calc package that the reverse
++                # renderer validates. Keep the uploaded bytes for the new
++                # conversion and require its own width and destination proof.
++                result = _ods(data, checkpoint, office_generated=True, calc_width_import=True,
++                              calc_width_reinput=True)
++                signature = result.rich_signature
++                if not {kind for kind, _, _ in signature} == {'name', 'column_width'}:
++                    refuse('conversion_calc_width_source_unqualified')
++                evaluate(result, checkpoint=checkpoint, check_cache=True)
++            except (ConversionRefused, ODSError):
++                raise strict_refusal from None
++            signature.simple_width_source_sha256 = hashlib.sha256(data).hexdigest()
++            return result, signature
++        if format != 'xlsx':
+             raise
+         # An exported Calc workbook has a finite passive dialect. Reuse both
+         # closed export validators before handing the original bytes to Office.
+         try:
+-            projected, signature = _prepare_rich(data, format, checkpoint, calc_source=True)
+-            result = _xlsx(projected, checkpoint, office_generated=True, plain_ods_pair=True)
+-            from tools.scoped_spreadsheet_calc_width import qualify_import
+-            qualify_import(signature)
++            result, signature = _stock_calc_xlsx_inventory(data, checkpoint)
+         except (ConversionRefused, ODSError):
+             raise strict_refusal from None
+@@ -1840,5 +1945,5 @@
+         actual = _xlsx(data,checkpoint,office_generated=True,retained_calc=True)
+     elif calc_destination:
+-        actual = _xlsx(data, checkpoint, office_generated=True, plain_ods_pair=True)
++        actual = _xlsx(data, checkpoint, office_generated=True, plain_ods_pair=True, calc_width_profile=True)
+     else:
+         try:
+diff --git a/tools/scoped_spreadsheet_rich.py b/tools/scoped_spreadsheet_rich.py
+--- a/tools/scoped_spreadsheet_rich.py
++++ b/tools/scoped_spreadsheet_rich.py
+@@ -373,5 +373,8 @@
+     if book.external or book.unsupported or book.macro_parts: refuse('active_or_external')
+     calc_width_profile = calc_destination or calc_source
++    width_default_alias = False
+     if calc_width_profile:
++        from tools.scoped_spreadsheet_conversion import _calc_width_default_alias
++        width_default_alias = _calc_width_default_alias(book)
+         # Byte-stable passive templates in the known stock exporter.
+         templates = {
+@@ -393,5 +396,6 @@
+                 refuse('calc_width_passive_metadata_unsupported')
+     root=book.xml['xl/workbook.xml']
+-    if calc_source:
++    check_original_shape = calc_source or width_default_alias
++    if check_original_shape:
+         # The scalar guard sees these containers only after projection.
+         _calc_source_child_order(root, 'definedNames', 'sheets', 'calcPr', optional=True)
+@@ -420,5 +424,5 @@
+                        for node in container)):
+             refuse('text_unsupported')
+-        # Column style 0 denotes an XF index. Require the typed style part and
++        # Column styles denote XF indices. Require the typed style part and
+         # the existing closed Calc Normal style bank before omitting defaults.
+         if not calc_styles_verified:
+@@ -426,5 +430,5 @@
+                 refuse('style_identity')
+             from tools.scoped_spreadsheet_conversion import _office_default_styles
+-            _office_default_styles(book)
++            _office_default_styles(book,width_default_alias=width_default_alias)
+             calc_styles_verified = True
+         return allowed + tuple(defaults)
+@@ -442,6 +446,6 @@
+             if calc_width_profile and not _absolute_width_range(literal, 'xlsx'):
+                 refuse('name_reference_unsupported')
+-            identity = name.casefold() if calc_source else name
+-            if calc_source and identity.startswith('_xlnm.'):
++            identity = name.casefold() if check_original_shape else name
++            if check_original_shape and identity.startswith('_xlnm.'):
+                 refuse('name_unsupported')
+             area=rect(literal,'xlsx'); key=(identity,scope)
+@@ -461,5 +465,5 @@
+         tick(checkpoint)
+         tree=book.xml[part]
+-        if calc_source:
++        if check_original_shape:
+             _calc_source_child_order(tree, 'cols', 'sheetFormatPr', 'sheetData')
+         if calc_width_profile:
+@@ -506,7 +510,10 @@
+         if cols is not None:
+             attrs(cols,()); children(cols,(q(S,'col'),)); occupied=set()
++            default_xf = '1' if width_default_alias else '0'
+             passive_attributes(cols, ('min','max','width','customWidth'),
+-                               {'collapsed':'false','hidden':'false','outlineLevel':'0','style':'0'})
++                               {'collapsed':'false','hidden':'false','outlineLevel':'0','style':default_xf})
+             for col in cols:
++                if width_default_alias and col.get('style') != default_xf:
++                    refuse('style_identity')
+                 first=integer(col.get('min'),1,MAX_COLS); last=integer(col.get('max'),first,MAX_COLS)
+                 if len(col) or not boolean(col.get('customWidth')) or set(range(first,last+1)) & occupied: refuse('column_unsupported')
+@@ -616,5 +623,5 @@
+         raw=colname(lo[1])+str(lo[0])
+         if lo!=hi: raw+=':'+colname(hi[1])+str(hi[0])
+-        if calc_source and dimension.get('ref') != raw:
++        if check_original_shape and dimension.get('ref') != raw:
+             refuse('dimension_unsupported')
+         dimension.set('ref',raw); changed[part]=tree
+@@ -623,4 +630,9 @@
+         signature.calc_width_defaults = tuple(width_defaults)
+     _validate_relations(signature,names)
++    if calc_destination and width_default_alias:
++        # A re-export with the additional Normal XF must also be eligible as
++        # the next closed XLSX input, including exact leading-width coverage.
++        from tools.scoped_spreadsheet_calc_width import qualify_import
++        qualify_import(signature)
+     return _rewrite(data,changed,removed),signature
+ 
