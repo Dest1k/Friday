@@ -1,0 +1,456 @@
+diff --git a/hermes_cli/friday_workspace_spreadsheet_conversion.py b/hermes_cli/friday_workspace_spreadsheet_conversion.py
+--- a/hermes_cli/friday_workspace_spreadsheet_conversion.py
++++ b/hermes_cli/friday_workspace_spreadsheet_conversion.py
+@@ -76,8 +76,38 @@
+ 
+ 
++_CALC_WIDTH_FILTER_PINS = {
++    'libsclo.so': '068dab026bd9df382c5a2441e7f894b3c8c4b9c2b2477c421a15fd86a991fa50',
++    'libscfiltlo.so': '5e596afed4ceb859e6756828f823507582015e818b2ca893982ec1e537041114',
++}
++
++
++def _check_calc_width_toolchain(cap, toolchain):
++    """Bind the source-proven width rule to the fixed, read-only stock bank."""
++    from hermes_cli.friday_workspace_pdf import _TOC_BANK_PINS, ExportRefused, _private_bytes
++    from hermes_cli.friday_workspace_revision import check
++
++    pinned = {**_TOC_BANK_PINS, **{
++        'root/usr/lib/libreoffice/program/' + leaf: digest for leaf, digest in _CALC_WIDTH_FILTER_PINS.items()}}
++    try:
++        for relative, expected in pinned.items():
++            check(cap)
++            path = toolchain / relative
++            if path.resolve(strict=True) != path:
++                raise ExportRefused('calc_width_toolchain_unqualified')
++            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++            try:
++                raw = _private_bytes(parent, path.name, 32 * 1024**2, noatime=True)
++            finally:
++                os.close(parent)
++            if hashlib.sha256(raw).hexdigest() != expected:
++                raise ExportRefused('calc_width_toolchain_unqualified')
++    except (OSError, ExportRefused):
++        raise ExportRefused('calc_width_toolchain_unqualified') from None
++
++
+ def render(cap, data, source, target):
+     from hermes_cli.friday_workspace_pdf import _run, _toolchain, ExportRefused
+     from hermes_cli.friday_workspace_revision import check
+-    from tools.scoped_spreadsheet_conversion import inventory, validate_destination, FORMULA_DIALECT
++    from tools.scoped_spreadsheet_conversion import inventory, validate_destination, calc_width_source, FORMULA_DIALECT
+     from tools.scoped_spreadsheet_rich import fidelity_report
+     if (source,target) not in PAIRS: raise ExportRefused('conversion_pair_unsupported')
+@@ -85,4 +115,7 @@
+     before = inventory(data,source,checkpoint=lambda:check(cap))
+     toolchain = _toolchain()
++    stock_width = (source, target) == ('ods', 'xlsx') and calc_width_source(before)
++    if stock_width:
++        _check_calc_width_toolchain(cap, toolchain)
+     work = Path(tempfile.mkdtemp(prefix='friday-spreadsheet-convert-'))
+     try:
+@@ -94,5 +127,12 @@
+         _run(cap,_argv(work,toolchain,source,target),work)
+         rendered = _read_output(work,target)
+-        after = validate_destination(before,rendered,target,checkpoint=lambda:check(cap))
++        width_export = None
++        if stock_width:
++            from tools.scoped_spreadsheet_calc_width import StockCalcWidthExport
++            _check_calc_width_toolchain(cap, toolchain)
++            width_export = StockCalcWidthExport(hashlib.sha256(data).hexdigest(),
++                                               hashlib.sha256(rendered).hexdigest())
++        after = validate_destination(before, rendered, target, checkpoint=lambda: check(cap),
++                                     calc_width_export=width_export)
+         check(cap)
+         fidelity = fidelity_report(before.rich_signature, after.rich_signature,
+diff --git a/tools/scoped_spreadsheet_calc_width.py b/tools/scoped_spreadsheet_calc_width.py
+new file mode 100644
+--- /dev/null
++++ b/tools/scoped_spreadsheet_calc_width.py
+@@ -0,0 +1,98 @@
++"""Exact width tokens for a bounded stock Calc ODS→XLSX export.
++
++The qualified ODS has at most 64 explicit leading columns per sheet and
++otherwise untouched column state. Calc initializes all columns to S=1280,
++and writes the most common internal width as defaultColWidth. For this
++profile it is therefore floor((S+.5)*256/M)/256, using the same reference
++scalar M as the explicit two-decimal width tokens. Derive M from that
++separate field, never from the explicit tokens under test.
++
++The formulas describe stored declarations of the pinned stock producer.
++They do not establish physical or visual equivalence.
++"""
++from dataclasses import dataclass
++from decimal import Decimal
++from fractions import Fraction
++import hashlib
++
++from tools.scoped_ods import ODSError
++
++
++@dataclass(frozen=True)
++class StockCalcWidthExport:
++    """Internal input/output correlation from the stock renderer."""
++    source_sha256: str
++    destination_sha256: str
++
++
++def _require(condition, reason):
++    if not condition:
++        raise ODSError('rich_calc_width_' + reason)
++
++
++def _default_reference(token):
++    exact = Fraction(token) * 256
++    _require(exact.denominator == 1 and 0 < exact < 65535, 'default_reference_unqualified')
++    quantized = exact.numerator
++    numerator = 1280 * 256 + 128
++    low = numerator // (quantized + 1) + 1
++    high = numerator // quantized
++    _require(low == high and 0 < low < 65536, 'default_reference_unqualified')
++    return low
++
++
++def _nearest(v):
++    return (2 * v.numerator + v.denominator) // (2 * v.denominator)
++
++
++def _expected_width(length, reference):
++    # Restrict support to exact hundredths of a millimetre surviving the
++    # import/export integer twip conversion. No widening tolerance.
++    mm100 = length * 1000
++    _require(mm100.denominator == 1, 'input_not_representable')
++    twips = _nearest(mm100 * Fraction(72, 127))
++    _require(0 < twips < 65536 and _nearest(Fraction(twips * 127, 72)) == mm100,
++             'input_not_representable')
++    cents = mm100 * Fraction(72 * 100, reference * 127)
++    # Reject ambiguous half decisions in the stock double arithmetic.
++    half = Fraction(2 * (cents.numerator // cents.denominator) + 1, 2)
++    _require(abs(cents-half) > (cents+1) / 2**40, 'token_rounding_unqualified')
++    token = Fraction(_nearest(cents), 100)
++    _require(1 <= token <= 255 and _nearest(token * reference) == twips,
++             'input_not_representable')
++    return token
++
++
++def _columns(signature, source):
++    columns = {}
++    for feature, sheet, first, last, raw in signature.native_geometry:
++        _require(feature == 'column_width' and sheet in signature.sheet_names
++                 and 1 <= first <= last <= 64, 'coverage_mismatch')
++        value = Fraction(*raw) if source else Fraction(raw)
++        _require(value > 0, 'coverage_mismatch')
++        for column in range(first, last + 1):
++            _require((sheet,column) not in columns, 'coverage_mismatch')
++            columns[sheet,column] = value
++    return columns
++
++
++def verify_export(source, destination, raw, export):
++    _require(type(export) is StockCalcWidthExport
++             and export.source_sha256 == source.simple_width_source_sha256
++             and export.destination_sha256 == hashlib.sha256(raw).hexdigest()
++             and source.sheet_names == destination.sheet_names, 'provenance_mismatch')
++    before, after = _columns(source, True), _columns(destination, False)
++    _require(before and before.keys() == after.keys(), 'coverage_mismatch')
++    distinct = {}
++    for key, original in before.items():
++        target = after[key]
++        previous = distinct.setdefault(target, original)
++        _require(previous == original, 'distinct_widths_collapsed')
++    defaults = destination.calc_width_defaults
++    _require(tuple(sheet for sheet, _ in defaults) == source.sheet_names, 'default_reference_unqualified')
++    refs = {_default_reference(token) for _, token in defaults}
++    _require(len(refs) == 1, 'default_reference_unqualified')
++    reference, = refs
++    for key, length in before.items():
++        _require(_expected_width(length, reference) == after[key], 'token_mismatch')
++    return reference
+diff --git a/tools/scoped_spreadsheet_conversion.py b/tools/scoped_spreadsheet_conversion.py
+--- a/tools/scoped_spreadsheet_conversion.py
++++ b/tools/scoped_spreadsheet_conversion.py
+@@ -1594,8 +1594,8 @@
+ 
+ 
+-def _prepare_rich(data, format, checkpoint):
++def _prepare_rich(data, format, checkpoint, *, calc_destination=False):
+     from tools.scoped_spreadsheet_rich import prepare_xlsx, prepare_ods
+     if format == 'xlsx':
+-        return prepare_xlsx(data, checkpoint=checkpoint)
++        return prepare_xlsx(data, checkpoint=checkpoint, calc_destination=calc_destination)
+     if format == 'ods':
+         return prepare_ods(data, checkpoint=checkpoint)
+@@ -1638,11 +1638,25 @@
+ 
+ 
+-def validate_destination(source, data, target, *, checkpoint=None):
++def calc_width_source(source):
++    rich = source.rich_signature
++    kinds = {row[0] for row in rich}
++    return (source.source_format == 'ods' and len(source.sheets) == 2 and not source.destination_profile
++            and getattr(rich, 'simple_width_source_sha256', None) is not None
++            and 'column_width' in kinds and kinds <= {'name', 'column_width'})
++
++
++def validate_destination(source, data, target, *, checkpoint=None, calc_width_export=None):
+     try:
+-        data, signature = _prepare_rich(data, target, checkpoint)
++        calc_destination = calc_width_export is not None
++        if calc_destination and (target != 'xlsx' or not calc_width_source(source)):
++            refuse('conversion_calc_width_source_unqualified')
++        original = data
++        data, signature = _prepare_rich(data, target, checkpoint, calc_destination=calc_destination)
+         if target == 'xlsx' and source.destination_profile == _CALC_RETAINED_PROFILE:
+             # Never fall back to generic/Arial output after this bound bundle
+             # fails: scalar equality alone cannot establish its format fidelity.
+             actual = _xlsx(data,checkpoint,office_generated=True,retained_calc=True)
++        elif calc_destination:
++            actual = _xlsx(data, checkpoint, office_generated=True, plain_ods_pair=True)
+         else:
+             try:
+@@ -1656,4 +1670,8 @@
+                                     plain_xlsx_pair=plain_pair and source.source_format == 'xlsx'))
+         actual = _with_rich(actual, signature, target)
++        if calc_destination:
++            from tools.scoped_spreadsheet_calc_width import verify_export
++            verify_export(source.rich_signature, actual.rich_signature, original, calc_width_export)
++            signature.verified_calc_width_source_sha256 = source.rich_signature.simple_width_source_sha256
+         from tools.scoped_spreadsheet_rich import compare_rich
+         compare_rich(source.rich_signature, actual.rich_signature,
+diff --git a/tools/scoped_spreadsheet_rich.py b/tools/scoped_spreadsheet_rich.py
+--- a/tools/scoped_spreadsheet_rich.py
++++ b/tools/scoped_spreadsheet_rich.py
+@@ -342,25 +342,82 @@
+ 
+ 
+-def prepare_xlsx(data, *, checkpoint=None):
++def _absolute_width_range(raw, kind):
++    address = r'\$[A-Z]{1,3}\$[1-9][0-9]{0,6}'
++    first, second = (r'.+!', r'(?:.+!)?') if kind == 'xlsx' else (r'\$.+\.', r'(?:\$.+)?\.')
++    return re.fullmatch(first + address + '(?::' + second + address + ')?', raw or '') is not None
++
++
++def prepare_xlsx(data, *, checkpoint=None, calc_destination=False):
+     """Capture the supported original rich structures, then real scalar parse."""
+     tick(checkpoint)
+     book=ooxml(data,'xlsx',checkpoint=checkpoint)
+     if book.external or book.unsupported or book.macro_parts: refuse('active_or_external')
++    if calc_destination:
++        # Byte-stable passive templates in the known stock exporter.
++        templates = {
++            'xl/theme/theme1.xml': '8c817dba7260b1c6e49fc7937dd857b5f42d834bc8c33769d788ea824cb2c29f',
++            'docProps/app.xml': '6eccff81aa9e3bb42e29b8be4e6bbf249521884cda3bde51ad5632e3386c8dc2',
++            'docProps/core.xml': '7ca876c4fae46de643fac74a8bbb00e81e73bf89eda7bbd1c9014e0151304286',
++        }
++        if any(part not in book.parts or hashlib.sha256(book.parts[part]).hexdigest() != digest
++               for part,digest in templates.items()):
++            refuse('calc_width_passive_metadata_unsupported')
++        if book.shared_strings_part is not None:
++            sst = book.xml[book.shared_strings_part]
++            refs = sum(cell.get('t') == 's' for part in book.sheet_parts.values()
++                       for cell in book.xml[part].iter(q(S,'c')))
++            if (sst.attrib != {'count':str(refs),'uniqueCount':str(len(sst))}
++                    or (sst.text or '').strip() or any((item.tail or '').strip()
++                        or (item.text or '').strip() or any((child.tail or '').strip() for child in item)
++                        for item in sst)):
++                refuse('calc_width_passive_metadata_unsupported')
+     root=book.xml['xl/workbook.xml']
+     trigger_tags={q(S,n) for n in ('mergeCells','autoFilter','dataValidations','tableParts','drawing','pane','cols')}
+     has_names=any(len(n) for n in root.findall(q(S,'definedNames')))
+     has_rich=has_names or any(n.tag in trigger_tags or (n.tag==q(S,'row') and boolean(n.get('hidden'))) for part in book.sheet_parts.values() for n in book.xml[part].iter())
+-    if not has_rich: return data,()
++    if not has_rich:
++        if calc_destination:
++            refuse('calc_width_coverage_mismatch')
++        return data,()
++    width_defaults = []
+     names=[node.get('name') for node in one(root,q(S,'sheets'))]
+     records=[]; checks=[]; changed={}; removed=set(); rich_edges=set(); vendor_styles=[]; native_geometry=[]
++    calc_styles_verified = False
++
++    def passive_attributes(container, allowed, defaults, *, allow_child_text=False):
++        nonlocal calc_styles_verified
++        known = set(allowed)
++        extra = [(key, node.attrib[key]) for node in container for key in node.attrib.keys() - known]
++        if not calc_destination and not extra:
++            return allowed
++        if not calc_destination or any(defaults.get(key) != value for key, value in extra):
++            refuse('attributes_unsupported')
++        if ((container.text or '').strip() or (container.tail or '').strip()
++                or any((node.tail or '').strip() or (not allow_child_text and (node.text or '').strip())
++                       for node in container)):
++            refuse('text_unsupported')
++        # Column style 0 denotes an XF index. Require the typed style part and
++        # the existing closed Calc Normal style bank before omitting defaults.
++        if not calc_styles_verified:
++            if book.styles_root is None:
++                refuse('style_identity')
++            from tools.scoped_spreadsheet_conversion import _office_default_styles
++            _office_default_styles(book)
++            calc_styles_verified = True
++        return allowed + tuple(defaults)
++
+     defs=one(root,q(S,'definedNames'),True)
+     if defs is not None:
+         attrs(defs,()); children(defs,(q(S,'definedName'),))
++        allowed = passive_attributes(defs, ('name','localSheetId','hidden'),
++                                     {'function':'false','vbProcedure':'false'}, allow_child_text=True)
+         seen=set()
+         for n in defs:
+-            attrs(n,('name','localSheetId','hidden'))
+             if len(n): refuse('name_unsupported')
+             name=n.get('name',''); scope=n.get('localSheetId'); scope=names[integer(scope,0,len(names)-1)] if scope is not None else ''
+-            area=rect(text(n,('name','localSheetId','hidden')),'xlsx'); key=(name,scope)
++            literal = text(n, allowed)
++            if calc_destination and not _absolute_width_range(literal, 'xlsx'):
++                refuse('name_reference_unsupported')
++            area=rect(literal,'xlsx'); key=(name,scope)
+             if key in seen or area[0] not in names or (scope and scope!=area[0]): refuse('name_unsupported')
+             seen.add(key)
+@@ -378,4 +435,10 @@
+         tick(checkpoint)
+         tree=book.xml[part]
++        if calc_destination:
++            children(tree, tuple(q(S, name) for name in (
++                'sheetPr', 'dimension', 'sheetViews', 'sheetFormatPr', 'cols',
++                'sheetData', 'printOptions', 'pageMargins', 'pageSetup', 'headerFooter')))
++            default = one(tree, q(S, 'sheetFormatPr')).get('defaultColWidth')
++            width_defaults.append((sheet, decimal(default)))
+         if tree.find(q(S,'sheetProtection')) is not None: refuse('protection_unsupported')
+         if tree.find(q(S,'conditionalFormatting')) is not None: refuse('conditional_formatting_unsupported')
+@@ -415,6 +478,7 @@
+         if cols is not None:
+             attrs(cols,()); children(cols,(q(S,'col'),)); occupied=set()
++            passive_attributes(cols, ('min','max','width','customWidth'),
++                               {'collapsed':'false','hidden':'false','outlineLevel':'0','style':'0'})
+             for col in cols:
+-                attrs(col,('min','max','width','customWidth'))
+                 first=integer(col.get('min'),1,MAX_COLS); last=integer(col.get('max'),first,MAX_COLS)
+                 if len(col) or not boolean(col.get('customWidth')) or set(range(first,last+1)) & occupied: refuse('column_unsupported')
+@@ -439,5 +503,7 @@
+             tree.remove(dvs); changed[part]=tree
+         setup=one(tree,q(S,'pageSetup'),True)
+-        if setup is not None:
++        # In the closed reverse destination lane pageSetup is validated in
++        # place by the full Calc metadata checker, which requires fitToPage=false.
++        if setup is not None and not calc_destination:
+             attrs(setup,('orientation','paperSize','fitToHeight','fitToWidth'))
+             if len(setup) or setup.get('orientation') not in ('portrait','landscape') or setup.get('paperSize')!='9': refuse('print_setup_unsupported')
+@@ -524,4 +590,6 @@
+         dimension.set('ref',raw); changed[part]=tree
+     signature=RichSignature(records,checks); signature.source_kind='xlsx'; signature.vendor_styles=tuple(sorted(vendor_styles)); signature.native_geometry=tuple(sorted(native_geometry));signature.sheet_names=tuple(names)
++    if calc_destination:
++        signature.calc_width_defaults = tuple(width_defaults)
+     _validate_relations(signature,names)
+     return _rewrite(data,changed,removed),signature
+@@ -567,5 +635,6 @@
+         reverse = ((source_kind, target_kind) == ('ods', 'xlsx')
+                    and getattr(source, 'native_calc_profile', False) is True)
+-        if not (native or reverse) and any(row[0] in ('chart', 'column_width') for row in source):
++        token_verified = _calc_width_tokens_verified(source, destination, source_kind, target_kind)
++        if not (native or reverse or token_verified) and any(row[0] in ('chart', 'column_width') for row in source):
+             losses.append('physical_geometry_quantized_0.001cm')
+         if destination is not None and _missing_first_row_views(source,destination,source_kind,target_kind):
+@@ -580,4 +649,11 @@
+ 
+ 
++def _calc_width_tokens_verified(source, destination, source_kind, target_kind):
++    return ((source_kind, target_kind) == ('ods', 'xlsx')
++            and getattr(source, 'simple_width_source_sha256', None) is not None
++            and getattr(destination, 'verified_calc_width_source_sha256', None)
++                == source.simple_width_source_sha256)
++
++
+ def compare_rich(source,destination,*,source_kind='',target_kind=''):
+     source_kind=source_kind or getattr(source,'source_kind','')
+@@ -588,4 +664,7 @@
+     elif (source_kind,target_kind)==('ods','xlsx') and getattr(source,'native_calc_profile',False) is True:
+         left,right,_,_=_native_reverse_projection(source,destination)
++    elif _calc_width_tokens_verified(source, destination, source_kind, target_kind):
++        left = tuple(row for row in source if row[0] != 'column_width')
++        right = tuple(row for row in destination if row[0] != 'column_width')
+     else:left,right=tuple(row for row in source if row not in missing),tuple(destination)
+     if left!=right: refuse('semantic_mismatch')
+@@ -761,4 +840,6 @@
+     unassessed=(_native_directed_projection(source,destination)[3] if native else
+                 _native_reverse_projection(source,destination)[3] if reverse else ())
++    if _calc_width_tokens_verified(source, destination, source_kind, target_kind):
++        unassessed = ('column_width_physical_mapping_unassessed',)
+     names=getattr(source,'sheet_names',())
+     def encoded(v):
+@@ -975,5 +1056,30 @@
+     triggers={q(TB,n) for n in ('content-validations','database-ranges')}
+     has_rich=any(n.tag in triggers or n.tag==q(D,'frame') or (n.tag==q(TB,'named-expressions') and len(n)) or any(n.get(q(TB,a)) for a in ('number-rows-spanned','number-columns-spanned','content-validation-name','print-ranges')) or n.get(q(TB,'visibility'))=='collapse' for n in book.body.iter())
+-    if not has_rich: return data,()
++    # The generated reverse lane is confined to simple ODS with explicit
++    # fixed widths and no saved printing or workbook-global style/settings.
++    content = book.xml['content.xml']
++    automatic = content.find(q(O,'automatic-styles'))
++    body = content.find(q(O,'body'))
++    width_source = (
++        len(book.sheets) == 2
++        and set(book.parts) == {'mimetype', 'content.xml', 'META-INF/manifest.xml'}
++        and hashlib.sha256(book.parts['META-INF/manifest.xml']).hexdigest()
++            == '7dc45d1960840e20b5e8f622c58ba2703d5cbe444fb2b3d9e110df756f0ea1cd'
++        and content.attrib == {q(O,'version'): '1.2'}
++        and automatic is not None and not automatic.attrib
++        and body is not None and not body.attrib
++        and list(content) == [automatic, body] and list(body) == [book.body] and not book.body.attrib
++        and all(not ((node.text or '').strip() or (node.tail or '').strip())
++                for node in (content, automatic, body, book.body, *book.sheets))
++        and all(s.attrib.keys() == {q(TB,'name')} for s in book.sheets)
++        and all(style.tag == q(ST,'style') and style.get(q(ST,'family')) == 'table-column' for style in automatic)
++        and all(len(s.findall(q(TB,'table-column'))) == sum(1 for _ in s.iter(q(TB,'table-column')))
++                for s in book.sheets)
++        and any(node.get(q(TB,'style-name')) for s in book.sheets for node in s.findall(q(TB,'table-column')))
++    )
++    if width_source and any((node.tail or '').strip()
++            or (node.tag != q(T,'p') and (node.text or '').strip()) for node in content.iter()):
++        refuse('text_unsupported')
++    if not (has_rich or width_source): return data,()
+     root=book.xml['content.xml']; names=[s.get(q(TB,'name')) for s in book.sheets]
+     original_links=[n for tree in book.xml.values() for n in tree.iter() if n.get(q(XL,'href'))]
+@@ -990,5 +1096,12 @@
+         for n in named:
+             attrs(n,tuple(q(TB,k) for k in ('name','cell-range-address','base-cell-address','range-usable-as')))
+-            name=n.get(q(TB,'name'),''); area=rect(n.get(q(TB,'cell-range-address')),'ods')
++            if width_source and any((node.text or '').strip() or (node.tail or '').strip() for node in (named,n)):
++                refuse('text_unsupported')
++            label = n.get(q(TB, 'cell-range-address'))
++            base_cell = n.get(q(TB, 'base-cell-address'))
++            if width_source and (not _absolute_width_range(label, 'ods')
++                                 or (base_cell and not _absolute_width_range(base_cell, 'ods'))):
++                refuse('name_reference_unsupported')
++            name=n.get(q(TB,'name'),''); area=rect(label,'ods')
+             if len(n) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]{0,63}',name): refuse('name_unsupported')
+             if n.get(q(TB,'range-usable-as')): refuse('name_unsupported')
+@@ -1008,5 +1121,10 @@
+                 name=style.get(q(ST,'name'))
+                 if not name or name in colstyles: refuse('column_unsupported')
+-                colstyles[name]=_cm(prop.get(q(ST,'column-width'))); colexact[name]=_cm_exact(prop.get(q(ST,'column-width')))
++                if width_source and any((node.text or '').strip() or (node.tail or '').strip() for node in (style, prop)):
++                    refuse('text_unsupported')
++                literal = prop.get(q(ST,'column-width'))
++                colstyles[name] = _cm(literal)
++                colexact[name] = _cm_exact(literal)
++                width_source = width_source and len(literal) <= 24
+                 parent.remove(style); changed[part]=book.xml[part]; styles_removed.add(name)
+     for sheet in book.sheets:
+@@ -1022,7 +1140,10 @@
+             width=integer(n.get(q(TB,'number-columns-repeated'),'1'),1,MAX_COLS)
+             sn=n.get(q(TB,'style-name'))
++            width_source = width_source and sn in colstyles
+             if sn in colstyles:
+                 attrs(n,(q(TB,'number-columns-repeated'),q(TB,'style-name')))
+                 if len(n) or col+width-1>MAX_COLS: refuse('column_unsupported')
++                if width_source and ((n.text or '').strip() or (n.tail or '').strip()):
++                    refuse('text_unsupported')
+                 records.append(('column_width',scope,(col,col+width-1,colstyles[sn]))); styles_used.add(sn)
+                 native_geometry.append(('column_width',scope,col,col+width-1,colexact[sn]))
+@@ -1169,4 +1290,6 @@
+         return data,()
+     signature=RichSignature(records,checks); signature.source_kind='ods'; signature.vendor_styles=(); signature.native_geometry=tuple(sorted(native_geometry))
++    if width_source:
++        signature.simple_width_source_sha256 = hashlib.sha256(data).hexdigest()
+     _validate_relations(signature,names)
+     return _rewrite(data,changed,removed,{'content.xml':formula_bindings}),signature
