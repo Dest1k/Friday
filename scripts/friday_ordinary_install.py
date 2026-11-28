@@ -4708,6 +4708,121 @@ def _current_source_reference(ref):
     return f.pin(ref)
 
 
+def checked_current_compressor_rebind(home, marker, source_marker, source_input):
+    """Verify the committed config-only successor of this exact source edge."""
+    from hermes_cli import friday_user_scope as user
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_cli.friday_credential_admission import local_route
+    from hermes_cli.friday_ordinary_gateway import configuration_matches, normalized_configuration
+    from hermes_yaml import safe_load
+
+    f = api()
+    source_path = _current_source_reference(source_input)
+    tx = f.directory(home/'preparation'/('ordinary-inference-rebind-'+source_input['sha256']))
+    f.require(not any(os.path.lexists(tx/name) for name in ('rolled-back.json','failure.json')),
+        'ordinary_current_compressor_rebind_rolled_back')
+    journal_names = ('request.json','intent.json','committed.json')
+    journal_pins = {name:f.digest(f.owned_file(tx/name, private=True)) for name in journal_names}
+    request, intent, commit = (_current_source_json(tx/name, expected_sha256=journal_pins[name])
+        for name in journal_names)
+    request_sha, intent_sha = journal_pins['request.json'], journal_pins['intent.json']
+    f.require(all(stat.S_IMODE((tx/name).lstat().st_mode) == 0o400
+            for name in ('request.json','intent.json','committed.json')),
+        'ordinary_current_compressor_rebind_durable_mode_required')
+    f.require(type(request) is dict and set(request) == {
+            'schema','seconds','home','profiles','previous_input','current_input','native_unit','before','retained'}
+        and request['schema'] == REBIND_COMPRESSOR_ENDPOINT_SCHEMA
+        and request['home'] == str(home) and request['previous_input'] == source_input
+        and type(request['seconds']) is int and 30 <= request['seconds'] <= 180
+        and type(request['native_unit']) is dict and type(request['retained']) is dict,
+        'ordinary_current_compressor_rebind_request_binding_changed')
+    profiles = request['profiles']
+    f.require(type(profiles) is list and len(profiles) == 2
+        and all(type(name) is str and user.profile_name(name) == name and name != 'default' for name in profiles)
+        and sorted(set(profiles)) == profiles,
+        'ordinary_current_compressor_rebind_profile_inventory_changed')
+    updated_path = _current_source_reference(request['current_input'])
+    f.require(updated_path != source_path and request['current_input']['sha256'] != source_input['sha256'],
+        'ordinary_current_compressor_rebind_distinct_input_required')
+    old_url, new_url = inference_compressor_endpoint_delta(
+        _current_source_json(source_path, expected_sha256=source_input['sha256']),
+        _current_source_json(updated_path, expected_sha256=request['current_input']['sha256']))
+    roles = inference_rebind_order(tuple(profiles), True, f.MARKER, user)
+    f.require(type(request['before']) is dict and set(request['before']) == set(roles),
+        'ordinary_current_compressor_rebind_before_inventory_changed')
+    before_root = f.directory(tx/'before')
+    stage_root = f.directory(tx/'stage')
+    for name in roles:
+        for root in (before_root,stage_root):
+            f.directory((root/name).parent)
+            f.require(stat.S_IMODE((root/name).lstat().st_mode) == 0o600,
+                'ordinary_current_compressor_rebind_role_mode_changed')
+    before = {name:f.owned_file(before_root/name, private=True) for name in roles}
+    after = {name:f.owned_file(stage_root/name, private=True) for name in roles}
+    before_pins = {name:f.digest(data) for name,data in before.items()}
+    after_pins = {name:f.digest(data) for name,data in after.items()}
+    expected_intent = {'schema':request['schema'],'state':'CONSUMED_NO_RETRY',
+        'request_sha256':request_sha,'seconds':request['seconds'],
+        'previous_input':source_input,'current_input':request['current_input'],
+        'before':{name:{'sha256':pin,'mode':0o600} for name,pin in before_pins.items()},
+        'consumers_started':False,'workers_enabled':False,'database_changed':False}
+    expected_commit = {'state':'EXACT_COMPRESSOR_ENDPOINT_REBOUND_CONSUMERS_STOPPED_NOT_RUNTIME_ACCEPTED',
+        'request_sha256':request_sha,'intent_sha256':intent_sha,
+        'previous_input':source_input,'current_input':request['current_input'],
+        'ready':False,'workers_enabled':False,'consumers_started':False,'database_changed':False,
+        'after':after_pins}
+    f.require(request['before'] == {name:{'path':str(home/name),'sha256':pin}
+            for name,pin in before_pins.items()}
+        and encoded(intent) == encoded(expected_intent) and encoded(commit) == encoded(expected_commit),
+        'ordinary_current_compressor_rebind_committed_proof_changed')
+    old_config = safe_load(before['config.yaml'])
+    plugin = old_config['plugins']['entries']['friday_rework']['settings']
+    bindings = plugin['user_isolation']['bindings']
+    f.require(set(profiles) <= {binding['runtime_profile'] for binding in bindings},
+        'ordinary_current_compressor_rebind_profiles_not_bound')
+    for prefix in ('', *(f'profiles/{name}/' for name in profiles)):
+        config = prefix+'config.yaml'
+        projected, cfg = inference_compressor_endpoint_config(before[config], old_url, new_url)
+        f.require(after[config] == projected, 'ordinary_current_compressor_rebind_after_config_changed')
+        local_route(cfg)
+        if prefix:
+            setup, scope = prefix+user.ONBOARDING, prefix+user.MARKER
+            prior_setup = json.loads(before[setup],object_pairs_hook=f.unique)
+            prior_scope = json.loads(before[scope],object_pairs_hook=f.unique)
+            expected_setup = dict(prior_setup, config_sha256=after_pins[config])
+            expected_scope = dict(prior_scope, onboarding_sha256=after_pins[setup])
+            f.require(prior_setup['config_sha256'] == before_pins[config]
+                and prior_scope['onboarding_sha256'] == before_pins[setup]
+                and prior_scope['profile'] == prefix.split('/')[1]
+                and expected_setup == json.loads(after[setup],object_pairs_hook=f.unique)
+                and expected_scope == json.loads(after[scope],object_pairs_hook=f.unique),
+                'ordinary_current_compressor_rebind_after_user_binding_changed')
+    prior_marker = json.loads(before[f.MARKER],object_pairs_hook=f.unique)
+    original = json.loads(json.dumps(prior_marker))
+    original['profile_files']['config.yaml'] = source_marker['profile_files']['config.yaml']
+    f.require(original == source_marker
+        and prior_marker['profile_files']['config.yaml'] == before_pins['config.yaml'],
+        'ordinary_current_compressor_rebind_source_marker_changed')
+    config_before = load_user_config_effective(before_root/'config.yaml',fail_closed=True)
+    prior_configuration = prior_marker['ordinary_gateway']['configuration_sha256']
+    cfg = load_user_config_effective(stage_root/'config.yaml',fail_closed=True)
+    current_configuration = normalized_configuration(cfg)
+    f.require(configuration_matches(config_before, prior_configuration)
+        and prior_configuration != current_configuration,
+        'ordinary_current_compressor_rebind_effective_config_required')
+    prior_marker['profile_files']['config.yaml'] = after_pins['config.yaml']
+    prior_marker['ordinary_gateway']['configuration_sha256'] = current_configuration
+    f.require(after[f.MARKER] == encoded(prior_marker)
+        and marker['ordinary_gateway']['configuration_sha256'] == prior_marker['ordinary_gateway']['configuration_sha256'],
+        'ordinary_current_compressor_rebind_active_marker_changed')
+    for name in profiles:
+        profile = f.directory(home/'profiles'/name)
+        active = load_user_config_effective(profile/'config.yaml',fail_closed=True)
+        local_route(active)
+        f.require(active['auxiliary']['compression']['base_url'] == new_url,
+            'ordinary_current_compressor_rebind_active_profile_route_changed')
+
+
 def _project_current_root_checked(home, reference):
     """Authenticate v6 evidence, without reopening ancestral mutable/source pins."""
     f = api(); tx = f.directory(home/'preparation'/('ordinary-source-update-'+PROJECT_DSH_CURRENT_INPUT))
@@ -22263,6 +22378,7 @@ def _current_native_source_edge_checked(value, *, cli_only, source_update=None,
         and marker.get('input_sha256') == selected['sha256'] and marker.get('source_receipt_sha256') == receipt_sha
         and marker.get('ordinary_gateway',{}).get('source_receipt_sha256') == receipt_sha
         and encoded(marker.get('plugin_files')) == encoded(plugins), 'ordinary_current_successor_marker_changed')
+    rebind_source_marker = None
     if leaf:
         expected_marker = json.loads(json.dumps(before_marker))
         expected_marker['input_sha256'] = request['current_input']['sha256']; expected_marker['source_receipt_sha256'] = receipt_sha
@@ -22284,6 +22400,11 @@ def _current_native_source_edge_checked(value, *, cli_only, source_update=None,
             'ordinary_current_successor_native_config_metadata_changed')
         source_marker = json.loads(json.dumps(marker))
         source_marker['profile_files']['config.yaml'] = expected_marker['profile_files']['config.yaml']
+        expected_configuration = expected_marker['ordinary_gateway']['configuration_sha256']
+        if source_marker['ordinary_gateway']['configuration_sha256'] != expected_configuration:
+            f.require(historical_marker is None, 'ordinary_current_compressor_rebind_historical_refused')
+            rebind_source_marker = expected_marker
+            source_marker['ordinary_gateway']['configuration_sha256'] = expected_configuration
         f.require(encoded(staged_marker) == encoded(expected_marker)
             and f.owned_file(tx/'FRIDAY-INSTALL.json',private=True) == encoded(expected_marker)
             and encoded(source_marker) == encoded(expected_marker)
@@ -22303,6 +22424,8 @@ def _current_native_source_edge_checked(value, *, cli_only, source_update=None,
         f.require(encoded(marker.get('tls_files')) == encoded(expected_tls)
             and all(f.digest(f.owned_file(home/n,private=True)) == sha for n,sha in expected_tls.items()),'installed_dashboard_tls_changed')
     f.native_packages(source)
+    if rebind_source_marker is not None:
+        checked_current_compressor_rebind(home, marker, rebind_source_marker, request['current_input'])
     from hermes_cli.friday_ordinary_gateway import check
     from hermes_cli.friday_user_scope import authority
     with authority(home): check(home,role=False)
@@ -23716,6 +23839,11 @@ def recover_first_contact_config(request, request_path, budget):
 REBIND_SCHEMA = 'friday.ordinary-existing-inference-rebind.v1'
 REBIND_BUDGET_SCHEMA = 'friday.ordinary-existing-inference-rebind.v2'
 REBIND_RENDERER_SCHEMA = 'friday.ordinary-existing-inference-rebind.v3'
+REBIND_COMPRESSOR_ENDPOINT_SCHEMA = 'friday.ordinary-existing-inference-rebind.v4'
+COMPRESSOR_ENDPOINT_FIELDS = (
+    ('auxiliary', 'compression', 'base_url'),
+    ('providers', 'friday-compression', 'api'),
+)
 
 
 def inference_delta(current, original, replacement):
@@ -23826,15 +23954,16 @@ def inference_primary_reference(reference):
 
 
 @contextlib.contextmanager
-def inference_locks(home, profile_home, access_path, budget):
-    """Native ordering: state, root/user config, root/user dotenv; no new locks."""
+def inference_locks(home, profile_homes, access_path, budget):
+    """Retain native admission and each affected configuration and credential lock."""
     from hermes_cli.config import _env_write_lock
     from hermes_cli.plugins_state import PluginState
     from plugins.friday_rework.associations import Associations
     from hermes_cli.auth import _auth_store_lock
-    f = api(); paths = [home/'config.yaml.lock',profile_home/'config.yaml.lock',
-        home/'.env.lock',profile_home/'.env.lock',home/'auth.lock',profile_home/'auth.lock',
-        access_path.with_name('.state.json.lock')]
+    f = api()
+    homes = (home, *profile_homes)
+    paths = [own/name for name in ('config.yaml.lock', '.env.lock', 'auth.lock') for own in homes]
+    paths.append(access_path.with_name('.state.json.lock'))
     states = {}
     for path in paths:
         state = update_file_state(path)
@@ -23855,12 +23984,15 @@ def inference_locks(home, profile_home, access_path, budget):
     states[admission]=state['identity']
     state_document=f.read_json(access_path)
     f.require('associations.v1' in state_document,'ordinary_rebind_existing_associations_required')
-    with Associations(PluginState('friday_rework'))._locked():
-        with retained_first_contact_config_lock(home/'config.yaml'):
-            with retained_first_contact_config_lock(profile_home/'config.yaml'):
-                with _auth_store_lock(target_path=home/'auth.json'), _auth_store_lock(target_path=profile_home/'auth.json'), \
-                        _env_write_lock(home/'.env'), _env_write_lock(profile_home/'.env'):
-                    prove(); yield prove; prove()
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(Associations(PluginState('friday_rework'))._locked())
+        for own in homes:
+            stack.enter_context(retained_first_contact_config_lock(own/'config.yaml'))
+        for own in homes:
+            stack.enter_context(_auth_store_lock(target_path=own/'auth.json'))
+        for own in homes:
+            stack.enter_context(_env_write_lock(own/'.env'))
+        prove(); yield prove; prove()
 
 
 def inference_renderer_references(product):
@@ -23910,32 +24042,114 @@ def inference_renderer_delta(old,new):
     return inference_renderer_references(new)
 
 
+def inference_compressor_endpoint_delta(before, after):
+    """Check the one typed compressor move while retaining all other Input terms."""
+    import copy
+    f = api()
+    f.require(all(type(value) is dict and type(value.get('product')) is dict for value in (before, after)),
+        'ordinary_rebind_exact_compressor_endpoint_inputs_required')
+    compression = before.get('product', {}).get('compression_inference')
+    target = after.get('product', {}).get('compression_inference')
+    f.require(type(compression) is dict and type(target) is dict
+        and type(compression.get('model')) is str and bool(compression['model'])
+        and compression.get('key_env') == 'FRIDAY_COMPRESSION_API_KEY'
+        and all(type(block.get('base_url')) is str and bool(block['base_url'])
+                for block in (compression, target))
+        and compression['base_url'] != target['base_url'],
+        'ordinary_rebind_exact_compressor_endpoint_before_required')
+    expected = copy.deepcopy(before)
+    expected['product']['compression_inference']['base_url'] = target['base_url']
+    f.require(encoded(after) == encoded(expected), 'ordinary_rebind_exact_compressor_endpoint_delta_required')
+    return compression['base_url'], target['base_url']
+
+
+def inference_compressor_endpoint_config(raw, old_url, new_url):
+    """Project the two top-level scalar values without rewriting other bytes."""
+    import yaml
+    from hermes_yaml import safe_load
+
+    f = api()
+    text = raw.decode('utf-8')
+    document = yaml.compose(text, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader))
+    before = safe_load(raw)
+    f.require(type(before) is dict, 'ordinary_rebind_exact_compressor_endpoint_config_path_required')
+    expected = before.copy()
+    edits = []
+    for field in COMPRESSOR_ENDPOINT_FIELDS:
+        node, mapping = document, expected
+        for index, key in enumerate(field):
+            f.require(isinstance(node, yaml.MappingNode) and type(mapping) is dict and key in mapping,
+                'ordinary_rebind_exact_compressor_endpoint_config_path_required')
+            values = [value for name, value in node.value if name.value == key]
+            f.require(len(values) == 1, 'ordinary_rebind_exact_compressor_endpoint_config_path_required')
+            node = values[0]
+            if index < len(field) - 1:
+                f.require(type(mapping[key]) is dict, 'ordinary_rebind_exact_compressor_endpoint_config_path_required')
+                mapping[key] = mapping[key].copy()
+                mapping = mapping[key]
+        f.require(isinstance(node, yaml.ScalarNode) and node.value == mapping[field[-1]] == old_url,
+            'ordinary_rebind_compressor_endpoint_config_drift')
+        start, end = node.start_mark.index, node.end_mark.index
+        part = text[start:end]
+        f.require(part.count(old_url) == 1, 'ordinary_rebind_compressor_endpoint_config_drift')
+        offset = start + part.index(old_url)
+        edits.append((offset, offset + len(old_url)))
+        mapping[field[-1]] = new_url
+    f.require(len(set(edits)) == len(COMPRESSOR_ENDPOINT_FIELDS), 'ordinary_rebind_compressor_endpoint_alias_refused')
+    for start, end in sorted(edits, reverse=True):
+        text = text[:start] + new_url + text[end:]
+    updated = text.encode('utf-8')
+    f.require(safe_load(updated) == expected, 'ordinary_rebind_compressor_endpoint_config_scope_changed')
+    return updated, expected
+
+
+def inference_rebind_order(profiles, config_only, marker, user):
+    prefixes = tuple('profiles/'+name+'/' for name in profiles)
+    if config_only:
+        return ('config.yaml', *(prefix+role for prefix in prefixes
+            for role in ('config.yaml', user.ONBOARDING, user.MARKER)), marker)
+    prefix, = prefixes
+    return ('.env', prefix+'.env', 'config.yaml', prefix+'config.yaml',
+        'FRIDAY-PROFILE.json', prefix+user.ONBOARDING, prefix+user.MARKER, marker)
+
+
 def inference_rebind_inputs(request, budget):
     """Exact pinned beforeimages, unchanged source inventory and historical clocks."""
     f = api()
     budget_only = type(request) is dict and request.get('schema') == REBIND_BUDGET_SCHEMA
     renderer_only = type(request) is dict and request.get('schema') == REBIND_RENDERER_SCHEMA
-    config_only = budget_only or renderer_only
-    fields = {'schema','seconds','home','profile','previous_input','current_input',
+    endpoint_only = type(request) is dict and request.get('schema') == REBIND_COMPRESSOR_ENDPOINT_SCHEMA
+    config_only = budget_only or renderer_only or endpoint_only
+    profile_selector = 'profiles' if endpoint_only else 'profile'
+    fields = {'schema','seconds','home',profile_selector,'previous_input','current_input',
         'native_unit','before','retained'} | (set() if config_only else {'primary_credentials'})
     f.require(type(request) is dict and set(request)==fields
-        and request['schema'] in (REBIND_SCHEMA,REBIND_BUDGET_SCHEMA,REBIND_RENDERER_SCHEMA) and request['profile']=='dest_telegram'
+        and request['schema'] in (REBIND_SCHEMA,REBIND_BUDGET_SCHEMA,REBIND_RENDERER_SCHEMA,REBIND_COMPRESSOR_ENDPOINT_SCHEMA)
+        and (endpoint_only or request['profile'] == 'dest_telegram')
         and type(request['seconds']) is int and 30<=request['seconds']<=180,
         'ordinary_rebind_explicit_request_required')
     home = f.directory(f.canonical(request['home']));source=f.directory(home/'hermes-agent')
     f.require(os.environ.get('HERMES_HOME')==str(home),'ordinary_rebind_exact_environment_required')
-    f.directory(home/'profiles');profile_home=f.directory(home/'profiles'/request['profile'])
     f.directory(home/'preparation')
     # Authenticate the existing native package before importing its helpers.
     before_input=f.read_json(f.pin(request['previous_input']))
     after_input=f.read_json(f.pin(request['current_input']))
     budget.call(f.inspect,before_input,request['previous_input']['sha256'])
     from hermes_cli import friday_user_scope as user
+    from hermes_cli.friday_product_access import profile_name
     from hermes_cli.plugins_state import _plugin_data_namespace
-    relative = 'profiles/'+request['profile']+'/'
-    names = {'config.yaml','FRIDAY-PROFILE.json',f.MARKER,'.env',relative+'config.yaml',
-        relative+user.ONBOARDING,relative+user.MARKER,relative+'.env'}
-    if config_only: names -= {'.env',relative+'.env','FRIDAY-PROFILE.json'}
+    if endpoint_only:
+        selected = request['profiles']
+        f.require(type(selected) is list and len(selected) == 2
+            and all(type(name) is str and name != 'default' for name in selected)
+            and selected == sorted(set(selected))
+            and all(profile_name(name) == name for name in selected),
+            'ordinary_rebind_exact_endpoint_profiles_required')
+    profiles = tuple(request['profiles']) if endpoint_only else (request['profile'],)
+    f.directory(home/'profiles')
+    profile_homes = tuple(f.directory(home/'profiles'/name) for name in profiles)
+    prefixes = tuple('profiles/'+name+'/' for name in profiles)
+    names = set(inference_rebind_order(profiles, config_only, f.MARKER, user))
     f.require(type(request['before']) is dict and set(request['before'])==names,
         'ordinary_rebind_exact_before_inventory_required')
     for name,ref in request['before'].items():
@@ -23945,7 +24159,7 @@ def inference_rebind_inputs(request, budget):
             'ordinary_rebind_existing_private_file_required')
     # Existing pools can override provider credentials. Preserve them and refuse
     # until their exact provider-entry migration is independently reviewed.
-    for own in (home,profile_home):
+    for own in (home,*profile_homes):
         f.require(not os.path.lexists(own/'auth.json'),
             'ordinary_rebind_existing_auth_pool_migration_required')
     if not config_only:
@@ -23962,7 +24176,9 @@ def inference_rebind_inputs(request, budget):
             encoded({k:v for k,v in after_input.items() if k!='product'})),
         'ordinary_rebind_source_inventory_or_original_budget_changed')
     old=before_input['product'];new=after_input['product']
-    if renderer_only:
+    if endpoint_only:
+        inference_compressor_endpoint_delta(before_input, after_input)
+    elif renderer_only:
         inference_renderer_delta(old,new)
     elif budget_only:
         budget_field='request_budget_seconds'
@@ -23996,7 +24212,8 @@ def inference_rebind_inputs(request, budget):
             'ordinary_rebind_exact_preserved_compressor_and_scope_required')
     # Do not bypass the normal restart input validator: current versions reject
     # split declarations until its separately reviewed integration is installed.
-    budget.call(f.spec_checked,after_input,cli_only=True)
+    if not endpoint_only:
+        budget.call(f.spec_checked,after_input,cli_only=True)
     marker=f.read_json(home/f.MARKER)
     f.require(marker.get('completion_stage')=='TELEGRAM_ORDINARY'
         and marker.get('runtime_ready') is False
@@ -24006,10 +24223,11 @@ def inference_rebind_inputs(request, budget):
         'ordinary_rebind_closed_original_clocks_required')
     access_path=home/'plugin-data'/_plugin_data_namespace('friday_rework','')/'state.json'
     required={'hermes-agent.source.json','hermes-agent/install-stamp.json',
-        'hermes-agent/.hermes/bin/hermes','SOUL.md',relative+'SOUL.md',str(access_path.relative_to(home)),
+        'hermes-agent/.hermes/bin/hermes','SOUL.md',*(p+'SOUL.md' for p in prefixes),str(access_path.relative_to(home)),
         str(access_path.with_name('admission.lock').relative_to(home)),
         *marker['ordinary_gateway']['history']}
-    if config_only: required.update({'.env',relative+'.env','FRIDAY-PROFILE.json'})
+    if config_only: required.update({'.env',*(p+'.env' for p in prefixes),'FRIDAY-PROFILE.json'})
+    if endpoint_only: required.update(marker['tls_files'])
     retained=request['retained']
     f.require(type(retained) is dict and required<=set(retained)
         and not set(retained)&names,'ordinary_rebind_retained_history_required')
@@ -24018,7 +24236,7 @@ def inference_rebind_inputs(request, budget):
         f.require(not path.is_absolute() and '..' not in path.parts and '.' not in path.parts
             and f.pin(ref)==home/path,'ordinary_rebind_exact_retained_path_required')
     f.pin(request['native_unit'])
-    return home,source,profile_home,access_path,before_input,after_input,marker
+    return home,source,profile_homes,access_path,before_input,after_input,marker
 
 
 _TRUECONF_ACTIVATION_BEFORE = frozenset({
@@ -24722,6 +24940,93 @@ def inference_retaining_cleanup(fd):
         raise
 
 
+def legacy_inference_rebind_configuration(previous, current, original_cfg, user_prefix, saved,
+        profile_home, config_only):
+    import copy
+    from tools.configure_product import compose_product
+    from plugins.friday_rework.onboarding import prepare_admin_config_edit,validate_template
+    from hermes_cli import friday_user_scope as user
+    from hermes_yaml import safe_load
+
+    f = api()
+    old_bundle=compose_product(previous['product']);new_bundle=compose_product(current['product'])
+    settings_path=lambda cfg:cfg['plugins']['entries']['friday_rework']['settings']
+    templates=settings_path(original_cfg)['onboarding']['templates']
+    f.require(type(templates) is dict and set(templates)=={'friday-local','friday-ordinary-local'},
+        'ordinary_rebind_exact_existing_templates_required')
+    ordinary_before=templates['friday-ordinary-local']
+    ordinary_settings=settings_path(ordinary_before['config'])
+    f.require('worker_inputs' not in ordinary_before
+        and type(ordinary_settings.get('runtime')) is dict
+                and set(ordinary_settings['runtime'])=={'enabled'}
+                and ordinary_settings['runtime']['enabled'] is False
+        and 'worker_requirements' not in ordinary_settings,
+        'ordinary_rebind_ordinary_template_independence_required')
+    root_cfg=inference_delta(original_cfg,old_bundle['config'],new_bundle['config'])
+    old_base=old_bundle['config']['plugins']['entries']['friday_rework']['settings']['onboarding']['templates']['friday-local']
+    new_base=new_bundle['config']['plugins']['entries']['friday_rework']['settings']['onboarding']['templates']['friday-local']
+    old_ordinary=copy.deepcopy(old_base);old_ordinary.pop('worker_inputs',None)
+    new_ordinary=copy.deepcopy(new_base);new_ordinary.pop('worker_inputs',None)
+    rebound_templates=settings_path(root_cfg)['onboarding']['templates']
+    rebound_templates['friday-ordinary-local']=inference_delta(ordinary_before,old_ordinary,new_ordinary)
+    if not config_only: inference_private_reasoning(root_cfg)
+    for selected_template in rebound_templates.values():
+        if not config_only: inference_private_reasoning(selected_template['config'])
+        validate_template(selected_template)
+    proof_name=user_prefix+user.ONBOARDING
+    proof=json.loads(saved[proof_name]['data']);template=proof['template']
+    f.require(template in templates,'ordinary_rebind_existing_template_alias_required')
+    old_template=old_base if template=='friday-local' else old_ordinary
+    new_template=rebound_templates[template]
+    user_cfg=inference_delta(safe_load(saved[user_prefix+'config.yaml']['data']),old_template['config'],
+        new_base['config'])
+    if not config_only: inference_private_reasoning(user_cfg)
+    required=list(proof['required_secrets'])
+    if not config_only and 'FRIDAY_COMPRESSION_API_KEY' not in required: required.append('FRIDAY_COMPRESSION_API_KEY')
+    # Existing profiles may have additional, already admitted capabilities
+    # (for example the scoped browser). The native edit validator below
+    # checks the complete candidate against that profile's current binding;
+    # the base template's tools are not its authorization inventory.
+    prepared=prepare_admin_config_edit(profile_home,user_cfg,required_secrets=required)
+    f.require(prepared is not None and prepared['marker'] is not None,
+        'ordinary_rebind_existing_admitted_onboarding_required')
+    profile=(None if config_only else inference_delta(json.loads(saved['FRIDAY-PROFILE.json']['data']),old_bundle['contract'],new_bundle['contract']))
+    if config_only:
+        f.require(old_bundle['contract']==new_bundle['contract'], 'ordinary_rebind_configuration_only_contract_changed')
+    return root_cfg, user_cfg, prepared, profile
+
+
+def check_rebound_inference_users(api, home, profile_homes, root_cfg, *, exact=False):
+    from hermes_cli import friday_user_scope as user
+    from hermes_cli.friday_product_access import current_access, principal_id
+
+    settings = root_cfg['plugins']['entries']['friday_rework']['settings']
+    bindings = settings['user_isolation']['bindings']
+    names = ('platform','transport_profile','account_id','user_id')
+    with user.authority(home):
+        access = current_access()['users']
+    if exact:
+        enabled = []
+        for binding in bindings:
+            row = access.get(principal_id(*(binding[key] for key in names)))
+            if row is not None and row['enabled'] is True and row['role'] == 'user':
+                enabled.append(binding['runtime_profile'])
+        api.require(sorted(enabled) == [own.name for own in profile_homes],
+            'ordinary_rebind_exact_active_endpoint_profiles_required')
+    for profile_home in profile_homes:
+        selected = [binding for binding in bindings if binding['runtime_profile'] == profile_home.name]
+        api.require(len(selected) == 1, 'ordinary_rebind_single_existing_binding_required')
+        binding = selected[0]
+        principal = tuple(binding[key] for key in names)
+        row = access.get(principal_id(*principal))
+        api.require(row is not None and row['enabled'] is True and row['role'] == 'user',
+            'ordinary_rebind_original_user_disabled')
+        info = profile_home.stat()
+        with user.authority(profile_home):
+            user.UserScope(home, profile_home, profile_home.name, principal, dict(binding),
+                (info.st_dev, info.st_ino), row['generation']).check()
+
+
 def rebind_inference(request, request_path, budget):
     """One finite operator transaction; consumers remain stopped, all-or-rollback.
 
@@ -24731,14 +25036,15 @@ def rebind_inference(request, request_path, budget):
     import copy
     budget_only = request.get('schema') == REBIND_BUDGET_SCHEMA
     renderer_only = request.get('schema') == REBIND_RENDERER_SCHEMA
-    config_only = budget_only or renderer_only
+    endpoint_only = request.get('schema') == REBIND_COMPRESSOR_ENDPOINT_SCHEMA
+    config_only = budget_only or renderer_only or endpoint_only
     f=api();request_path=f.canonical(str(request_path))
     request_state=update_file_state(request_path);f.owned_file(request_path,private=True)
     f.require(request_state is not None and json.loads(request_state['data'],object_pairs_hook=f.unique)==request,
         'ordinary_rebind_request_changed')
     # Statically reject unknown fields/pools/unsupported restart inputs before
     # host custody or any journal/configuration/credential publication.
-    home,source,profile_home,access_path,previous,current,marker=inference_rebind_inputs(request,budget)
+    home,source,profile_homes,access_path,previous,current,marker=inference_rebind_inputs(request,budget)
     renderer_states=({path:update_file_state(path) for path in
         inference_renderer_references(current['product'])} if renderer_only else {})
     tx=home/'preparation'/('ordinary-inference-rebind-'+request['previous_input']['sha256'])
@@ -24748,20 +25054,20 @@ def rebind_inference(request, request_path, budget):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         home_identity=(os.fstat(fd).st_dev,os.fstat(fd).st_ino)
         directory_identities={path:(path.lstat().st_dev,path.lstat().st_ino) for path in
-            (home,home/'profiles',profile_home,source,home/'preparation',access_path.parent)}
+            (home,home/'profiles',*profile_homes,source,home/'preparation',access_path.parent)}
         def directories_unchanged():
             for path,identity in directory_identities.items():
                 f.directory(path);info=path.lstat()
                 f.require((info.st_dev,info.st_ino)==identity,'ordinary_rebind_directory_identity_changed')
         native_prove=native_stack.enter_context(stopped_consumers(home,request['native_unit'],budget))
         build_prove=native_stack.enter_context(retained_build_lock(source))
-        lock_prove=native_stack.enter_context(inference_locks(home,profile_home,access_path,budget))
+        lock_prove=native_stack.enter_context(inference_locks(home,profile_homes,access_path,budget))
         def custody():
             native_prove();build_prove();lock_prove();directories_unchanged();budget.check()
             info=home.lstat()
             f.require((info.st_dev,info.st_ino)==home_identity,'ordinary_rebind_home_identity_changed')
         again=inference_rebind_inputs(request,budget)
-        f.require(again==(home,source,profile_home,access_path,previous,current,marker),
+        f.require(again==(home,source,profile_homes,access_path,previous,current,marker),
             'ordinary_rebind_cas_changed')
         saved={name:update_file_state(home/name) for name in request['before']}
         retained={name:update_file_state(home/name) for name in request['retained']}
@@ -24776,6 +25082,9 @@ def rebind_inference(request, request_path, budget):
              (request['current_input'],external[Path(request['current_input']['path'])]),
              (request['native_unit'],external[Path(request['native_unit']['path'])]))),
             'ordinary_rebind_exact_external_hash_changed')
+        if endpoint_only:
+            f.require(len(external) == 4 and not set(external).intersection(home/n for n in saved.keys() | retained.keys()),
+                'ordinary_rebind_endpoint_reference_alias_refused')
         if renderer_only:
             for path,state in renderer_states.items():
                 f.require(same_update_file(path,state),'ordinary_rebind_renderer_reference_identity_changed')
@@ -24794,97 +25103,97 @@ def rebind_inference(request, request_path, budget):
             if renderer_only: inference_renderer_references(current['product'])
             f.require(all(same_update_file(home/n,v) for n,v in retained.items())
                 and all(same_update_file(p,v) for p,v in external.items())
-                and all(not os.path.lexists(h/'auth.json') for h in (home,profile_home)),
+                and all(not os.path.lexists(h/'auth.json') for h in (home,*profile_homes)),
                 'ordinary_rebind_retained_or_protected_reference_changed')
         def before_unchanged():
             retained_unchanged()
             f.require(all(same_update_file(home/n,v) for n,v in saved.items()),
                 'ordinary_rebind_beforeimage_identity_changed')
-        from tools.configure_product import compose_product
-        from plugins.friday_rework.onboarding import prepare_admin_config_edit,finish_admin_config_edit,validate_template
+        from plugins.friday_rework.onboarding import prepare_admin_config_edit,finish_admin_config_edit
         from hermes_cli.config import atomic_config_write
         from hermes_cli import friday_user_scope as user
-        from hermes_cli.friday_ordinary_gateway import normalized_configuration,credential_identity,check
+        from hermes_cli.friday_ordinary_gateway import normalized_configuration,configuration_matches,credential_identity,check
         from hermes_yaml import safe_load
-        old_bundle=compose_product(previous['product']);new_bundle=compose_product(current['product'])
         original_cfg=safe_load(saved['config.yaml']['data'])
-        settings_path=lambda cfg:cfg['plugins']['entries']['friday_rework']['settings']
-        templates=settings_path(original_cfg)['onboarding']['templates']
-        f.require(type(templates) is dict and set(templates)=={'friday-local','friday-ordinary-local'},
-            'ordinary_rebind_exact_existing_templates_required')
-        ordinary_before=templates['friday-ordinary-local']
-        ordinary_settings=settings_path(ordinary_before['config'])
-        f.require('worker_inputs' not in ordinary_before
-            and type(ordinary_settings.get('runtime')) is dict
-                    and set(ordinary_settings['runtime'])=={'enabled'}
-                    and ordinary_settings['runtime']['enabled'] is False
-            and 'worker_requirements' not in ordinary_settings,
-            'ordinary_rebind_ordinary_template_independence_required')
-        root_cfg=inference_delta(original_cfg,old_bundle['config'],new_bundle['config'])
-        old_base=old_bundle['config']['plugins']['entries']['friday_rework']['settings']['onboarding']['templates']['friday-local']
-        new_base=new_bundle['config']['plugins']['entries']['friday_rework']['settings']['onboarding']['templates']['friday-local']
-        old_ordinary=copy.deepcopy(old_base);old_ordinary.pop('worker_inputs',None)
-        new_ordinary=copy.deepcopy(new_base);new_ordinary.pop('worker_inputs',None)
-        rebound_templates=settings_path(root_cfg)['onboarding']['templates']
-        rebound_templates['friday-ordinary-local']=inference_delta(ordinary_before,old_ordinary,new_ordinary)
-        if not config_only: inference_private_reasoning(root_cfg)
-        for selected_template in rebound_templates.values():
-            if not config_only: inference_private_reasoning(selected_template['config'])
-            validate_template(selected_template)
-        proof_name='profiles/'+request['profile']+'/'+user.ONBOARDING
-        user_prefix='profiles/'+request['profile']+'/'
-        proof=json.loads(saved[proof_name]['data']);template=proof['template']
-        f.require(template in templates,'ordinary_rebind_existing_template_alias_required')
-        old_template=old_base if template=='friday-local' else old_ordinary
-        new_template=rebound_templates[template]
-        user_cfg=inference_delta(safe_load(saved[user_prefix+'config.yaml']['data']),old_template['config'],
-            new_base['config'])
-        if not config_only: inference_private_reasoning(user_cfg)
-        required=list(proof['required_secrets'])
-        if not config_only and 'FRIDAY_COMPRESSION_API_KEY' not in required: required.append('FRIDAY_COMPRESSION_API_KEY')
-        # Existing profiles may have additional, already admitted capabilities
-        # (for example the scoped browser). The native edit validator below
-        # checks the complete candidate against that profile's current binding;
-        # the base template's tools are not its authorization inventory.
-        prepared=prepare_admin_config_edit(profile_home,user_cfg,required_secrets=required)
-        f.require(prepared is not None and prepared['marker'] is not None,
-            'ordinary_rebind_existing_admitted_onboarding_required')
-        profile=(None if config_only else inference_delta(json.loads(saved['FRIDAY-PROFILE.json']['data']),old_bundle['contract'],new_bundle['contract']))
-        if config_only:
-            f.require(old_bundle['contract']==new_bundle['contract'], 'ordinary_rebind_configuration_only_contract_changed')
+        user_prefixes = tuple('profiles/'+own.name+'/' for own in profile_homes)
+        projected = {}
+        prepared_users = {}
+        profile = None
+        if endpoint_only:
+            from hermes_cli.config_effective import _effective
+            from hermes_cli.friday_credential_admission import local_route, _compression_route
+            old_phase = marker['ordinary_gateway']
+            f.require(marker['profile_files']['config.yaml'] == f.digest(saved['config.yaml']['data'])
+                and configuration_matches(_effective(original_cfg), old_phase['configuration_sha256'])
+                and old_phase['operator_entry']['input'] == request['previous_input'],
+                'ordinary_rebind_endpoint_root_preimage_changed')
+            check_rebound_inference_users(f, home, profile_homes, original_cfg, exact=True)
+            old_url, new_url = inference_compressor_endpoint_delta(previous, current)
+            model = previous['product']['compression_inference']['model']
+            for prefix in ('', *user_prefixes):
+                name = prefix+'config.yaml'
+                raw = saved[name]['data']
+                projected[prefix] = inference_compressor_endpoint_config(raw, old_url, new_url)
+                for cfg, url in ((_effective(safe_load(raw)), old_url), (_effective(projected[prefix][1]), new_url)):
+                    f.require(_compression_route(cfg, local_route(cfg)) ==
+                        ('custom:friday-compression', model, url, 'FRIDAY_COMPRESSION_API_KEY'),
+                        'ordinary_rebind_exact_effective_compressor_endpoint_required')
+            root_cfg = projected[''][1]
+            for own, prefix in zip(profile_homes, user_prefixes):
+                prepared = prepare_admin_config_edit(own, projected[prefix][1])
+                f.require(prepared is not None and prepared['marker'] is not None,
+                    'ordinary_rebind_existing_admitted_onboarding_required')
+                f.require(prepared['receipt_sha256'] == f.digest(saved[prefix+user.ONBOARDING]['data'])
+                    and prepared['marker_sha256'] == f.digest(saved[prefix+user.MARKER]['data']),
+                    'ordinary_rebind_endpoint_profile_preimage_changed')
+                prepared_users[prefix] = prepared
+            configurations = [(prefix, pair[1]) for prefix,pair in projected.items()]
+        else:
+            profile_home, = profile_homes
+            user_prefix, = user_prefixes
+            root_cfg, user_cfg, prepared, profile = legacy_inference_rebind_configuration(
+                previous, current, original_cfg, user_prefix, saved, profile_home, config_only)
+            prepared_users[user_prefix] = prepared
+            configurations = [('',root_cfg),(user_prefix,user_cfg)]
         before_unchanged();f.require(not os.path.lexists(tx),'ordinary_rebind_consumed_no_retry')
         tx.mkdir(mode=0o700);stage=tx/'stage';stage.mkdir(mode=0o700)
         before=tx/'before';before.mkdir(mode=0o700)
         # Intent is consumed before any staging/publication. A failed
         # preparation is retained, never re-executed under a new clock.
-        write(tx/'intent.json',encoded({'schema':request['schema'],'state':'CONSUMED_NO_RETRY',
+        if endpoint_only:
+            write(tx/'request.json',request_state['data'],0o400)
+        intent = encoded({'schema':request['schema'],'state':'CONSUMED_NO_RETRY',
             'request_sha256':f.digest(request_state['data']),'seconds':request['seconds'],
             'previous_input':request['previous_input'],'current_input':request['current_input'],
             'before':{n:{'sha256':f.digest(v['data']),'mode':v['mode']} for n,v in saved.items()},
-            'consumers_started':False,'workers_enabled':False,'database_changed':False}),0o400)
+            'consumers_started':False,'workers_enabled':False,'database_changed':False})
+        write(tx/'intent.json',intent,0o400)
         sync_directory(tx);sync_directory(tx.parent)
         owned={}
         try:
             for name,state in saved.items():
                 private_parents(before,name);write(before/name,state['data'])
-            for prefix,cfg in (('',root_cfg),(user_prefix,user_cfg)):
+            for prefix,cfg in configurations:
                 private_parents(stage,prefix+'config.yaml')
                 # Fresh private staging destination: complete afterimage
                 # through the native atomic writer, no omission bypass.
-                atomic_config_write(stage/prefix/'config.yaml',cfg)
+                if endpoint_only:
+                    write(stage/prefix/'config.yaml', projected[prefix][0])
+                else:
+                    atomic_config_write(stage/prefix/'config.yaml',cfg)
                 f.require(safe_load(f.owned_file(stage/prefix/'config.yaml',private=True))==cfg,
                     'ordinary_rebind_staged_configuration_changed')
                 if not config_only:
                     original=saved[prefix+'.env']['data']
                     selected=inference_primary_reference(request['primary_credentials']['user' if prefix else 'root'])
                     write(stage/prefix/'.env',inference_env_after(original,selected));del selected
-            stage_user=stage/user_prefix
-            write(stage_user/user.ONBOARDING,saved[proof_name]['data'])
-            write(stage_user/user.MARKER,saved[user_prefix+user.MARKER]['data'])
-            finish_admin_config_edit(stage_user,prepared)
+            for prefix, prepared in prepared_users.items():
+                stage_user=stage/prefix
+                write(stage_user/user.ONBOARDING,saved[prefix+user.ONBOARDING]['data'])
+                write(stage_user/user.MARKER,saved[prefix+user.MARKER]['data'])
+                finish_admin_config_edit(stage_user,prepared)
             write(stage/'FRIDAY-PROFILE.json',retained['FRIDAY-PROFILE.json']['data'] if config_only else encoded(profile))
             updated=copy.deepcopy(marker)
-            updated['input_sha256']=request['current_input']['sha256']
             updated['profile_files']['config.yaml']=f.digest(f.owned_file(stage/'config.yaml',private=True))
             updated['profile_files']['FRIDAY-PROFILE.json']=f.digest(f.owned_file(stage/'FRIDAY-PROFILE.json',private=True))
             phase=updated['ordinary_gateway']
@@ -24894,7 +25203,9 @@ def rebind_inference(request, request_path, budget):
             from hermes_cli.config_effective import load_user_config_effective
             phase['configuration_sha256']=normalized_configuration(load_user_config_effective(stage/'config.yaml',fail_closed=True))
             if not config_only: phase['credential_files']['.env']=credential_identity(stage)[0]
-            phase['operator_entry']['input']=request['current_input']
+            if not endpoint_only:
+                updated['input_sha256']=request['current_input']['sha256']
+                phase['operator_entry']['input']=request['current_input']
             write(stage/f.MARKER,encoded(updated))
             staged={name:update_file_state(stage/name) for name in saved}
             f.require(all(v is not None and v['mode']==0o600 for v in staged.values()),
@@ -24903,7 +25214,9 @@ def rebind_inference(request, request_path, budget):
             # replacing the first durable live file. No test receipt can
             # substitute for these real native configuration validators.
             from hermes_cli.friday_credential_admission import local_route,profile_policy
-            local_route(root_cfg);local_route(user_cfg);profile_policy(stage,root_cfg)
+            for _, cfg in configurations:
+                local_route(cfg)
+            profile_policy(stage,root_cfg)
             # Bytes were fsynced by write(); retain all nested directory entries
             # durably before replacing the first existing deployment file.
             for durable_root in (before,stage):
@@ -24912,10 +25225,14 @@ def rebind_inference(request, request_path, budget):
                     f.directory(directory);sync_directory(directory)
                 sync_directory(durable_root)
             sync_directory(tx)
+            if endpoint_only:
+                # The ordinary source marker is still the verified preimage.
+                # The updated seal becomes usable only with a committed journal.
+                budget.call(f.inspect,previous,request['previous_input']['sha256'])
             before_unchanged()
-            order=['config.yaml',user_prefix+'config.yaml',proof_name,user_prefix+user.MARKER,f.MARKER] if config_only else [
-                '.env',user_prefix+'.env','config.yaml',user_prefix+'config.yaml',
-                'FRIDAY-PROFILE.json',proof_name,user_prefix+user.MARKER,f.MARKER]
+            order = inference_rebind_order(tuple(own.name for own in profile_homes), config_only, f.MARKER, user)
+            f.require(len(order) == len(saved) and set(order) == set(saved),
+                'ordinary_rebind_exact_publication_inventory_required')
             for name in order:
                 retained_unchanged();budget.check(reserve=15)
                 f.require(all(same_update_file(home/n,owned.get(n,v)) for n,v in saved.items()),
@@ -24923,26 +25240,26 @@ def rebind_inference(request, request_path, budget):
                 f.require(same_update_file(stage/name,staged[name]),'ordinary_rebind_stage_identity_changed')
                 publish_update_file(home/name,staged[name]['data'],saved[name]['mode'],saved[name],owned,name)
             retained_unchanged();check(home,role=False)
-            settings=root_cfg['plugins']['entries']['friday_rework']['settings']
-            bindings=[b for b in settings['user_isolation']['bindings'] if b['runtime_profile']==request['profile']]
-            f.require(len(bindings)==1,'ordinary_rebind_single_existing_binding_required')
-            binding=bindings[0];principal=tuple(binding[k] for k in ('platform','transport_profile','account_id','user_id'))
-            from hermes_cli.friday_product_access import current_access,principal_id
-            with user.authority(home): row=current_access()['users'][principal_id(*principal)]
-            f.require(row['enabled'] is True and row['role']=='user','ordinary_rebind_original_user_disabled')
-            info=profile_home.stat()
-            with user.authority(profile_home):
-                user.UserScope(home,profile_home,request['profile'],principal,dict(binding),
-                    (info.st_dev,info.st_ino),row['generation']).check()
-            budget.call(f.inspect,current,request['current_input']['sha256'])
+            check_rebound_inference_users(f, home, profile_homes, root_cfg, exact=endpoint_only)
+            if not endpoint_only:
+                budget.call(f.inspect,current,request['current_input']['sha256'])
             retained_unchanged()
             f.require(all(same_update_file(home/n,owned[n]) for n in saved),
                 'ordinary_rebind_commit_identity_changed')
-            result={'state':('EXACT_COMPRESSOR_RENDERER_REBOUND_CONSUMERS_STOPPED_NOT_RUNTIME_ACCEPTED' if renderer_only else
+            result={'state':('EXACT_COMPRESSOR_ENDPOINT_REBOUND_CONSUMERS_STOPPED_NOT_RUNTIME_ACCEPTED' if endpoint_only else
+                'EXACT_COMPRESSOR_RENDERER_REBOUND_CONSUMERS_STOPPED_NOT_RUNTIME_ACCEPTED' if renderer_only else
                 'EXACT_REQUEST_BUDGET_REBOUND_CONSUMERS_STOPPED_NOT_RUNTIME_ACCEPTED' if budget_only else
                 'EXACT_INFERENCE_REBOUND_CONSUMERS_STOPPED_NOT_RUNTIME_ACCEPTED'),
                 'ready':False,'workers_enabled':False,'consumers_started':False,'database_changed':False,
                 'after':{n:f.digest(v['data']) for n,v in staged.items()}}
+            if endpoint_only:
+                f.require(f.owned_file(tx/'request.json',private=True) == request_state['data']
+                    and f.owned_file(tx/'intent.json',private=True) == intent
+                    and all(f.owned_file(before/name,private=True) == initial['data']
+                        and same_update_file(stage/name,staged[name]) for name,initial in saved.items()),
+                    'ordinary_rebind_endpoint_durable_proof_changed')
+                result.update(request_sha256=f.digest(request_state['data']), intent_sha256=f.digest(intent),
+                    previous_input=request['previous_input'], current_input=request['current_input'])
             write(tx/'committed.json',encoded(result),0o400);sync_directory(tx)
             return result
         except BaseException as original_error:
@@ -24950,9 +25267,10 @@ def rebind_inference(request, request_path, budget):
                 # Retain original finite custody and budget. If their
                 # proof fails, preserve the primary error and stop closed.
                 native_prove();build_prove();lock_prove();directories_unchanged()
-                if renderer_only:
+                if renderer_only or endpoint_only:
                     f.require(not os.path.lexists(tx/'committed.json'),
-                        'ordinary_rebind_renderer_commit_outcome_ambiguous')
+                        ('ordinary_rebind_endpoint_commit_outcome_ambiguous' if endpoint_only
+                         else 'ordinary_rebind_renderer_commit_outcome_ambiguous'))
                 restore_update_files(home,saved,owned)
                 f.require(all(same_update_file(home/n,v) for n,v in retained.items())
                     and all(same_update_file(p,v) for p,v in external.items()),
