@@ -1,0 +1,179 @@
+diff --git a/tools/file_tools.py b/tools/file_tools.py
+--- a/tools/file_tools.py
++++ b/tools/file_tools.py
+@@ -2351,7 +2351,9 @@
+     'also note_id for a normal footnote, or COMMENT id as comment_id for a traditional comment. '
+     'STORY-LINK/STORY-ANCHOR describe logical links, and layout and field evaluation are unverified. '
+     'Ordinary DOCX main-body table paragraphs may carry table_context with one-based table, row and physical cell '
+-    'ordinals in stored XML order. Grid columns and merged-cell layout are outside this field. '
++    'ordinals in stored XML order. A separate table_grid may identify the one-based stored grid '
++    'column, column_span and merge_origin row/cell for supported tables with merged or omitted cells. '
++    'An omitted table_grid does not establish grid geometry. '
+     'Paragraph text remains available when table context exceeds the extraction budget or is outside the supported structure. '
+     'Check extraction coverage and limitations.')
+ 
+diff --git a/tools/scoped_word_profiles.py b/tools/scoped_word_profiles.py
+--- a/tools/scoped_word_profiles.py
++++ b/tools/scoped_word_profiles.py
+@@ -554,12 +554,107 @@
+             .replace('\u0085', r'\u0085').replace('\u2028', r'\u2028').replace('\u2029', r'\u2029'))
+ 
+ 
+-def _body_table_locations(body, parents, checkpoint):
++def _grid_count(properties, name, default, width):
++    fields = properties.findall(_q(W, name)) if properties is not None else []
++    if not fields:
++        return default
++    if len(fields) != 1:
++        return None
++    value = fields[0].get(_q(W, 'val'), '')
++    if not value.isascii() or not value.isdecimal() or len(value) > 10:
++        return None
++    number = int(value)
++    return number if number <= width else None
++
++
++def _direct_geometry(properties):
++    if properties is None:
++        return True
++    geometry_tags = {_q(W, name) for name in ('gridBefore', 'gridAfter', 'gridSpan', 'vMerge', 'hMerge')}
++    for field in properties:
++        if not field.tag.startswith('{' + W + '}'):
++            return False
++        descendants = field.iter()
++        next(descendants)
++        if any(node.tag in geometry_tags or not node.tag.startswith('{' + W + '}') for node in descendants):
++            return False
++    return True
++
++
++def _table_grid_locations(table, rows, checkpoint):
++    grids = table.findall(_q(W, 'tblGrid'))
++    if len(grids) != 1 or any(node.tag != _q(W, 'gridCol') for node in grids[0]):
++        return {}
++    table_properties = table.findall(_q(W, 'tblPr'))
++    if len(table_properties) > 1 or (table_properties and not _direct_geometry(table_properties[0])):
++        return {}
++    width = len(grids[0])
++    if not width:
++        return {}
++    locations = {}
++    previous = {}
++    affected = False
++    cell_children = {_q(W, name) for name in ('tcPr', 'p', 'tbl')}
++    for row_number, row in enumerate(rows, 1):
++        _tick(checkpoint)
++        row_properties = row.findall(_q(W, 'trPr'))
++        if len(row_properties) > 1:
++            return {}
++        properties = row_properties[0] if row_properties else None
++        if not _direct_geometry(properties):
++            return {}
++        before = _grid_count(properties, 'gridBefore', 0, width)
++        after = _grid_count(properties, 'gridAfter', 0, width)
++        if before is None or after is None:
++            return {}
++        affected |= bool(before or after)
++        column = before + 1
++        active = {}
++        for cell_number, cell in enumerate(row.iterfind(_q(W, 'tc')), 1):
++            _tick(checkpoint)
++            if any(child.tag not in cell_children for child in cell):
++                return {}
++            cell_properties = cell.findall(_q(W, 'tcPr'))
++            if len(cell_properties) > 1:
++                return {}
++            properties = cell_properties[0] if cell_properties else None
++            if not _direct_geometry(properties):
++                return {}
++            if properties is not None and properties.find(_q(W, 'hMerge')) is not None:
++                return {}
++            span = _grid_count(properties, 'gridSpan', 1, width)
++            if not span or column + span - 1 > width:
++                return {}
++            location = {'column': column, 'column_span': span}
++            merges = properties.findall(_q(W, 'vMerge')) if properties is not None else []
++            if len(merges) > 1:
++                return {}
++            if merges:
++                kind = merges[0].get(_q(W, 'val'), 'continue')
++                key = column, span
++                if kind == 'restart':
++                    origin = {'row': row_number, 'cell': cell_number}
++                elif kind == 'continue' and key in previous:
++                    origin = previous[key]
++                else:
++                    return {}
++                active[key] = location['merge_origin'] = origin
++            affected |= span > 1 or bool(merges)
++            locations[cell] = location
++            column += span
++        if column - 1 + after != width:
++            return {}
++        previous = active
++    return locations if affected else {}
++
++
++def _body_table_locations(body, parents, checkpoint, *, include_grid=False):
+     """Locate physical cells of direct tables in the main Word body."""
+     table_tag, row_tag, cell_tag = (_q(W, name) for name in ('tbl', 'tr', 'tc'))
+     table_children = {row_tag, _q(W, 'tblPr'), _q(W, 'tblGrid')}
+     row_children = {cell_tag, _q(W, 'trPr'), _q(W, 'tblPrEx')}
+     locations = {}
++    grids = {}
+     for table_number, table in enumerate(body.iter(table_tag), 1):
+         _tick(checkpoint)
+         if parents[table] is not body or any(child.tag not in table_children for child in table):
+@@ -571,7 +666,9 @@
+             for cell_number, cell in enumerate(row.iterfind(cell_tag), 1):
+                 _tick(checkpoint)
+                 locations[cell] = {'table': table_number, 'row': row_number, 'cell': cell_number}
+-    return locations
++        if include_grid:
++            grids.update(_table_grid_locations(table, rows, checkpoint))
++    return locations, grids
+ 
+ 
+ def _include_body_table_locations(view, rows, located_rows):
+@@ -591,7 +688,7 @@
+     if package.format != 'docx' or not review.extraction_metadata['main_text_projections_complete']:
+         return view
+     parents = {child: parent for parent in package.body.iter() for child in parent}
+-    locations = _body_table_locations(package.body, parents, checkpoint)
++    locations, _ = _body_table_locations(package.body, parents, checkpoint)
+     if not locations:
+         return view
+     paragraph_locations = {
+@@ -625,8 +722,10 @@
+     output_bytes = 0
+     paragraphs = tables = 0
+     parents = {child: parent for parent in package.body.iter() for child in parent}
+-    locations = _body_table_locations(package.body, parents, checkpoint) if format == 'docx' else {}
++    locations, grids = (_body_table_locations(package.body, parents, checkpoint, include_grid=True)
++                        if format == 'docx' else ({}, {}))
+     located_rows = {}
++    grid_rows = {}
+     text_tag = _q(W, 't')
+     run_tag = _q(W, 'r')
+     hyphen_tag = _q(W, 'noBreakHyphen')
+@@ -669,7 +768,10 @@
+             _fail('extracted_text_limit')
+         location = locations.get(parent)
+         if location is not None:
+-            located_rows[len(rows)] = '[PARAGRAPH ' + _encoded(dict(record, table_context=location)) + ']'
++            physical = dict(record, table_context=location)
++            located_rows[len(rows)] = '[PARAGRAPH ' + _encoded(physical) + ']'
++            if parent in grids:
++                grid_rows[len(rows)] = '[PARAGRAPH ' + _encoded(dict(physical, table_grid=grids[parent])) + ']'
+         rows.append(line)
+     metadata = {'format': format, 'native_container': True,
+                 'view': 'inert_stored_word_text', 'paragraphs': paragraphs, 'tables': tables,
+@@ -685,4 +787,8 @@
+         _fail('extracted_text_limit')
+     _tick(checkpoint)
+     view = append_stored_stories(package, DocumentText(result, metadata), checkpoint=checkpoint)
++    if grid_rows:
++        expanded = _include_body_table_locations(view, rows, located_rows | grid_rows)
++        if expanded is not view:
++            return expanded
+     return _include_body_table_locations(view, rows, located_rows)
