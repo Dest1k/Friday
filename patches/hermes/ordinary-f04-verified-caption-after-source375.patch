@@ -1,0 +1,593 @@
+diff --git a/agent/turn_finalizer.py b/agent/turn_finalizer.py
+--- a/agent/turn_finalizer.py
++++ b/agent/turn_finalizer.py
+@@ -781,12 +781,15 @@
+             if getattr(agent, '_friday_withheld_tool_call_close_pending', False)
+             else 'private_reply_withheld')
+     elif managed_reply_stream(agent) and final_response and not getattr(agent, '_friday_reply_stream_published', False):
+-        agent._friday_approved_final = final_response
+-        deliver = getattr(agent, '_deliver_to_stream_callbacks', None)
+-        if callable(deliver):
+-            delivered = deliver(final_response)
+-            if delivered:
+-                agent._record_streamed_assistant_text(final_response)
++        from gateway.ordinary_conversion_caption import defer_final_caption
++
++        if not defer_final_caption(final_response):
++            agent._friday_approved_final = final_response
++            deliver = getattr(agent, '_deliver_to_stream_callbacks', None)
++            if callable(deliver):
++                delivered = deliver(final_response)
++                if delivered:
++                    agent._record_streamed_assistant_text(final_response)
+         agent._friday_reply_stream_published = True
+     result = {
+         "final_response": final_response,
+diff --git a/gateway/ordinary_conversion_caption.py b/gateway/ordinary_conversion_caption.py
+new file mode 100644
+--- /dev/null
++++ b/gateway/ordinary_conversion_caption.py
+@@ -0,0 +1,134 @@
++"""Bind optional conversion captions to the current ordinary publication."""
++from dataclasses import dataclass
++from hashlib import sha256
++from pathlib import Path
++from threading import Lock
++
++
++@dataclass(frozen=True)
++class _Publication:
++    identity: tuple
++    file_sha256: str
++    captions: tuple[str, str]
++
++
++class _TurnCaptions:
++    def __init__(self, source, cap, guard, run, turn, route):
++        self.source = source
++        self.cap = cap
++        self.guard = guard
++        self.run = run
++        self.turn = turn
++        self.route = route
++        self.lock = Lock()
++        self.publications: dict[str, _Publication] = {}
++
++    def is_current(self, source, cap):
++        # Compression can replace the persistence session, while the
++        # admitted route and run/turn token still own this exact publication.
++        return (source is self.source and cap is self.cap
++                and getattr(source, '_friday_document_route', None) is self.route
++                and getattr(source, '_friday_document_guard', None) is self.guard
++                and getattr(source, '_friday_document_run', None) is self.run
++                and getattr(source, '_friday_document_turn', None) is self.turn
++                and not self.guard[1].is_set())
++
++
++def begin(source):
++    cap = getattr(source, '_friday_user_scope', None)
++    guard = getattr(source, '_friday_document_guard', None)
++    run = getattr(source, '_friday_document_run', None)
++    turn = getattr(source, '_friday_document_turn', None)
++    route = getattr(source, '_friday_document_route', None)
++    source._friday_conversion_captions = None
++    if cap is not None and guard and run and turn and all(turn) and route:
++        source._friday_conversion_captions = _TurnCaptions(source, cap, guard, run, turn, route)
++
++
++def current_publications(cap):
++    from hermes_cli.friday_user_scope import ScopeDenied, ordinary_file_source
++    try:
++        source = ordinary_file_source()
++    except ScopeDenied:
++        return None
++    store = getattr(source, '_friday_conversion_captions', None)
++    return store if isinstance(store, _TurnCaptions) and store.is_current(source, cap) else None
++
++
++def record(store, path, identity, data, captions):
++    """Called only after the create-only writer returns settled success."""
++    cap = store.cap
++    if current_publications(cap) is not store or not identity:
++        return False
++    relative = Path(path)
++    if relative.is_absolute():
++        try:
++            relative = relative.relative_to(cap.home / 'workspace')
++        except ValueError:
++            return False
++    item = _Publication(identity, sha256(data).hexdigest(), captions)
++    with store.lock:
++        if len(store.publications) >= 32:
++            return False
++        store.publications[relative.as_posix()] = item
++    return True
++
++
++def selected_caption_sha256(store, relative, data, identity, caption):
++    """Return an exact caption pin for the authorized immutable file snapshot.
++
++    Other captions and later turns retain ordinary delivery. A change at a
++    recognized path cannot inherit this publication's verification.
++    """
++    if store is None or caption is None:
++        return None
++    with store.lock:
++        published = store.publications.get(relative)
++    if published is None or caption not in published.captions:
++        return None
++    if (current_publications(store.cap) is not store or identity != published.identity
++            or sha256(data).hexdigest() != published.file_sha256):
++        raise ValueError('conversion_caption_snapshot_mismatch')
++    return sha256(caption.encode('utf-8')).hexdigest()
++
++
++
++def defer_final_caption(response):
++    """Keep an already guard-approved caption with its file in the final send."""
++    if not isinstance(response, str) or 'MEDIA:' not in response:
++        return False
++    from hermes_cli.friday_user_scope import ScopeDenied, ordinary_file_scope
++
++    # The agent can be cached across turns. Use the active ingress authority,
++    # already authorized against the agent by the final reply guard.
++    try:
++        cap = ordinary_file_scope()
++    except ScopeDenied:
++        return True  # A revocation between the guard and this check stops streaming.
++    if cap is None:
++        return False
++    store = current_publications(cap)
++    if cap.revoked:
++        return True
++    if store is None or not store.publications:
++        return False
++    from gateway.platforms.base import BasePlatformAdapter
++
++    media, caption = BasePlatformAdapter.extract_media(response)
++    if cap.revoked:
++        return True
++    if len(media) != 1 or media[0][1]:
++        return False
++    images, text = BasePlatformAdapter.extract_images(caption)
++    local, _ = BasePlatformAdapter.extract_local_files(text)
++    if cap.revoked:
++        return True
++    if images or local:
++        return False
++    try:
++        relative = Path(media[0][0]).relative_to(store.cap.home / 'workspace').as_posix()
++    except ValueError:
++        return False
++    with store.lock:
++        publication = store.publications.get(relative)
++    return publication is not None and text.strip() in publication.captions
+diff --git a/gateway/run_plugin_delivery.py b/gateway/run_plugin_delivery.py
+--- a/gateway/run_plugin_delivery.py
++++ b/gateway/run_plugin_delivery.py
+@@ -77,13 +77,16 @@
+ 
+ 
+ async def deliver_document(runner, context, *, route, data, file_name, caption, timeout,
+-                           authority_check=None, exact_archive_ack=False):
++                           authority_check=None, exact_archive_ack=False, caption_sha256=None):
+     if (type(data) is not bytes or not isinstance(file_name, str) or not file_name
+             or len(file_name) > 255 or any(ord(c) < 32 or c in "/\\" for c in file_name)
+             or file_name in {".", ".."} or (caption is not None and not isinstance(caption, str))
+             or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+             or not math.isfinite(timeout) or timeout <= 0):
+         return {"state": "FAILED", "error": "invalid_document"}
++    if caption_sha256 is not None and (exact_archive_ack or not _ordinary_caption_fits(caption)
++            or hashlib.sha256(caption.encode('utf-8')).hexdigest() != caption_sha256):
++        return {"state": "FAILED", "error": "invalid_document_caption"}
+     try:
+         route = freeze_route(route)
+         source, adapter = resolve_document_route(runner, context, route)
+@@ -104,22 +107,32 @@
+             raise ValueError('original_adapter_replaced')
+     metadata = _thread_metadata_for_source(source, source.message_id) or {}
+     metadata['_friday_document_authority'] = (check, freeze_route(route))
++    ordinary_ack = None
++    if caption_sha256 is not None:
++        from plugins.platforms.telegram.telegram_document_bytes import _OrdinaryDocumentCaptionAck
++
++        ordinary_ack = _OrdinaryDocumentCaptionAck(caption=caption, route=route)
++        metadata['_friday_ordinary_caption_ack'] = ordinary_ack
+     if exact_archive_ack:
+         metadata['_friday_exact_archive_ack'] = True
++    receipt_fields = dict(expected)
++    if caption_sha256 is not None:
++        receipt_fields['caption_sha256'] = caption_sha256
+     try:
+         check()
+         result = await asyncio.wait_for(adapter.send_document_bytes(
+             source.chat_id, data, file_name=file_name, caption=caption, reply_to=source.message_id,
+             metadata=metadata), timeout)
+     except Exception:  # health: allow BLE001 -- Transport failures may have committed; never expose SDK error text or traceback.
+-        return {"state": "UNKNOWN", "error": "document_ack_unavailable", **expected}
++        return {"state": "UNKNOWN", "error": "document_ack_unavailable", **receipt_fields}
+     proof = result.raw_response if isinstance(result, SendResult) else None
+     if (isinstance(result, SendResult) and result.success is True and isinstance(proof, dict)
+             and all(proof.get(key) == value for key, value in expected.items())
+             and isinstance(result.message_id, str) and result.message_id.isdecimal()
+-            and int(result.message_id) > 0 and proof.get("message_id") == result.message_id):
+-        return {"state": "DELIVERED", **expected, "message_id": result.message_id}
+-    return {"state": "UNKNOWN", "error": "document_ack_unavailable", **expected}
++            and int(result.message_id) > 0 and proof.get("message_id") == result.message_id
++            and (ordinary_ack is None or ordinary_ack.confirms(result))):
++        return {"state": "DELIVERED", **receipt_fields, "message_id": result.message_id}
++    return {"state": "UNKNOWN", "error": "document_ack_unavailable", **receipt_fields}
+ 
+ 
+ _ORDINARY_DOCUMENTS = 'ordinary_documents.v1'
+@@ -197,7 +210,8 @@
+     """The read-only history phase timed out before delivery reservation."""
+ 
+ 
+-def _begin_ordinary_document(cap, relative, data, route, file_name, *, cutoff=None, lock_deadline=None):
++def _begin_ordinary_document(cap, relative, data, route, file_name, *, cutoff=None, lock_deadline=None,
++                             caption_sha256=None):
+     """Use existing native durable CAS + immutable UNKNOWN before a send effect.
+ 
+     Only a confirmed delivery permits a later original request on the same
+@@ -246,6 +260,8 @@
+         raise ValueError('ordinary_document_journal_full')
+     row = {'state': 'UNKNOWN', 'relative_path': relative, 'sha256': hashlib.sha256(data).hexdigest(),
+            'bytes': len(data), 'file_name': file_name, 'route': freeze_route(route), 'receipt': None}
++    if caption_sha256 is not None:
++        row['caption_sha256'] = caption_sha256
+     value['files'][selection] = row
+     cap.check()
+     _ordinary_commit(state, value, previous,
+@@ -317,11 +333,14 @@
+         cap, runner, context, route, check_origin = _ordinary_authority(adapter, source)
+ 
+         selected_delivery_check = None
++        caption_sha256 = None
+ 
+         def check():
+             if authority_check is not None:
+                 authority_check()
+             check_origin()
++            if caption_sha256 is not None and current_publications(cap) is not conversions:
++                raise ValueError('conversion_caption_turn_no_longer_current')
+             if selected_delivery_check is not None:
+                 selected_delivery_check()
+ 
+@@ -335,11 +354,16 @@
+                 return SendResult(success=False, error='gateway_document_caption_rejected')
+         stage = 'workspace_snapshot'
+         from gateway.d16_followon_native import selected_delivery
++        from gateway.ordinary_conversion_caption import current_publications, selected_caption_sha256
++
+         selected = selected_delivery(adapter, source)
+-        if selected is None:
++        conversions = current_publications(cap) if caption is not None and not exact_archive_ack else None
++        if selected is None and conversions is None:
+             data, relative = workspace_document(path)
++            caption_sha256 = None
+         else:
+             data, relative, output_identity = workspace_document(path, with_identity=True)
++            caption_sha256 = selected_caption_sha256(conversions, relative, data, output_identity, caption)
+         if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+             raise ValueError('document_snapshot_mismatch')
+         stage = 'document_name'
+@@ -369,7 +393,8 @@
+             [{'relative_path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}])
+         check()
+         stage = 'journal_reservation'
+-        state, selection, reserved = _begin_ordinary_document(cap, relative, data, route, name)
++        state, selection, reserved = _begin_ordinary_document(cap, relative, data, route, name,
++                                                              caption_sha256=caption_sha256)
+     except Exception as exc:
+         # Class/place only: never exception text, paths, route, payload or secrets.
+         error_class = type(exc).__name__
+@@ -392,7 +417,7 @@
+         timeout = 30 if selected_delivery_check is None else min(30, selected_delivery_check())
+         receipt = await deliver_document(runner, context, route=route, data=data,
+                                          file_name=name, caption=caption, timeout=timeout, authority_check=check,
+-                                         exact_archive_ack=exact_archive_ack)
++                                         exact_archive_ack=exact_archive_ack, caption_sha256=caption_sha256)
+         if authority_check is None and selected_delivery_check is None:
+             cap.check()
+         else:
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -2168,6 +2168,9 @@
+                 getattr(event, '_gateway_active_turn_session_key', None),
+                 getattr(event, '_gateway_active_turn_token', None))
+             source._friday_document_run = (_quick_key, run_generation)
++            if source.platform == Platform.TELEGRAM:
++                from gateway.ordinary_conversion_caption import begin
++                begin(source)
+ 
+         # An unreadable store is not an empty conversation: stop before the agent invents continuity
+         # from []. Restore task-local context here (before the broad cleanup finally).
+diff --git a/hermes_cli/friday_prompt_scope.py b/hermes_cli/friday_prompt_scope.py
+--- a/hermes_cli/friday_prompt_scope.py
++++ b/hermes_cli/friday_prompt_scope.py
+@@ -19,7 +19,7 @@
+ 
+ FIELD = "_friday_prompt_scope"
+ # Reviewed product-source guidance, not user-configurable identity or authority.
+-DIALOGUE_REVISION = 'friday.public-identity.v16.native-word-odf-profiles.v1.docx-merge.v1.xlsb.v1.word-review-layers.v2.word-report.v2.pdf-pages.v1.ods-chart-recalc.v2.pdf-form.v1.word-located-edit.v2.pdf-optimize.v1.docx-public-copy.v1.rar.v2.encrypted7z.v1.pdf-annotations.v1.encryptedzip.v1.pdf-password-read.v1.pdf-form-unicode.v1.pdf-text-edit.v1.pdf-signature-copy.v1.pdf-report.v1.odf-password.v1.odg-topology.v1.otg-read.v1.split7z.v1.odg-create.v1.ooxml-password-read.v1.word-conversion.v1.spreadsheet-conversion.v1.macro-presentation-edit.v1.delimited-table.v1.word-macro-edit.v1.macro-spreadsheet-edit.v1.document-pdf-export.v2.vdx-read.v1.visio-opc-profiles.v1.vsd-partial-read.v1.svg-static.v1.msg-partial-read.v1.msg-native-write.v1.fb2-native.v1.legacy-openoffice-read.v1.dbf-tables.v1.xps-read.v1.dif-slk-tables.v1.abw-native.v1.lha-read-extract.v1.odf-formula-write.v1.arj-native.v1.xps-text-write.v1.vdx-native-write.v1.xlsb-write.v1.epub-native.v1.access-read.v1.pub-stored-text.v1.onenote-current-text.v1.mpp-task-name-edit.v1.mpp9-task-catalog.v1.pub-text-edit.v1.mpp12-mpp14-task-catalog.v1.onenote-text-edit.v1.eml-attachment.v1.text-edit.v1.source-semantic-edit-contract.v1.ooxml-password-edit.v1.merge-provenance.v1.necessary-source-clarification.v1.xlsx-literal-edit.v2.ics-utc-create.v1.pdf-text-docx.v1.pdf-ocr-docx.v1.ics-embedded-timezone-create.v1.fb2-read-locations.v1.doc97-create.v1.doc97-edit.v1.csv-id-import-caption.v1.eml-qp-body-edit.v1.zip-partial-read.v1.spreadsheet-conversion-disclosure.v1'
++DIALOGUE_REVISION = 'friday.public-identity.v16.native-word-odf-profiles.v1.docx-merge.v1.xlsb.v1.word-review-layers.v2.word-report.v2.pdf-pages.v1.ods-chart-recalc.v2.pdf-form.v1.word-located-edit.v2.pdf-optimize.v1.docx-public-copy.v1.rar.v2.encrypted7z.v1.pdf-annotations.v1.encryptedzip.v1.pdf-password-read.v1.pdf-form-unicode.v1.pdf-text-edit.v1.pdf-signature-copy.v1.pdf-report.v1.odf-password.v1.odg-topology.v1.otg-read.v1.split7z.v1.odg-create.v1.ooxml-password-read.v1.word-conversion.v1.spreadsheet-conversion.v1.macro-presentation-edit.v1.delimited-table.v1.word-macro-edit.v1.macro-spreadsheet-edit.v1.document-pdf-export.v2.vdx-read.v1.visio-opc-profiles.v1.vsd-partial-read.v1.svg-static.v1.msg-partial-read.v1.msg-native-write.v1.fb2-native.v1.legacy-openoffice-read.v1.dbf-tables.v1.xps-read.v1.dif-slk-tables.v1.abw-native.v1.lha-read-extract.v1.odf-formula-write.v1.arj-native.v1.xps-text-write.v1.vdx-native-write.v1.xlsb-write.v1.epub-native.v1.access-read.v1.pub-stored-text.v1.onenote-current-text.v1.mpp-task-name-edit.v1.mpp9-task-catalog.v1.pub-text-edit.v1.mpp12-mpp14-task-catalog.v1.onenote-text-edit.v1.eml-attachment.v1.text-edit.v1.source-semantic-edit-contract.v1.ooxml-password-edit.v1.merge-provenance.v1.necessary-source-clarification.v1.xlsx-literal-edit.v2.ics-utc-create.v1.pdf-text-docx.v1.pdf-ocr-docx.v1.ics-embedded-timezone-create.v1.fb2-read-locations.v1.doc97-create.v1.doc97-edit.v1.csv-id-import-caption.v1.eml-qp-body-edit.v1.zip-partial-read.v1.spreadsheet-conversion-disclosure.v2'
+ DIALOGUE_GUIDANCE = (
+     "## Продолжение разговора\n\n"
+     "Продолжай разговор с учётом предыдущих реплик. Приветствуй и представляйся, "
+diff --git a/hermes_cli/friday_schema_guidance.py b/hermes_cli/friday_schema_guidance.py
+--- a/hermes_cli/friday_schema_guidance.py
++++ b/hermes_cli/friday_schema_guidance.py
+@@ -12,7 +12,7 @@
+ 
+ # Include the request projection in ordinary persisted tool-pin identity. The
+ # donor build/version may stay unchanged when this product overlay is updated.
+-PROJECTION_REVISION = "friday.file-schema-guidance.v14"
++PROJECTION_REVISION = "friday.file-schema-guidance.v15"
+ 
+ SPREADSHEET_CONVERSION_GUIDANCE = (
+     ' XLSX/ODS cross-family conversion: spreadsheet_convert takes exactly {source} as JSON '
+@@ -28,7 +28,9 @@
+     'quantization and unassessed pagination when listed. For the recognized native ODS-to-XLSX '
+     'profile, current hidden-row state is checked, and native visibility-mode provenance and '
+     'filter-clear behavior can remain unassessed. Follow explicit exact-caption or no-caption '
+-    'requests without appending or sending this summary separately. Never describe this conversion '
++    'requests without appending or sending this summary separately. For an allowed summary, if the '
++    'successful result returns conversion_captions in the response language, use that text verbatim '
++    'as the whole caption of its returned file. Never describe this conversion '
+     'as lossless or claim visual, layout or physical fidelity, even with no reported losses. '
+     'Conversion cannot restore earlier losses. '
+     'Unsupported output or unavailable toolchain refuses without creating a file. The source is unchanged. '
+diff --git a/hermes_cli/friday_workspace_presentation.py b/hermes_cli/friday_workspace_presentation.py
+--- a/hermes_cli/friday_workspace_presentation.py
++++ b/hermes_cli/friday_workspace_presentation.py
+@@ -64,7 +64,8 @@
+     return source, relative, data, identity
+ 
+ 
+-def _publish(cap, fd, leaf, path, data, output_format, source_state=None, extra=None, *, verify_extra=None):
++def _publish(cap, fd, leaf, path, data, output_format, source_state=None, extra=None, *, verify_extra=None,
++             verified_output=None):
+     from hermes_cli.friday_user_scope import ScopeDenied, workspace_document
+     from hermes_cli.friday_workspace_docx import _create_bytes
+     from hermes_cli.friday_workspace_revision import check
+@@ -80,7 +81,8 @@
+             if verify_extra is not None:
+                 verify_extra()
+     result = json.loads(_create_bytes(cap, fd, leaf, path, data,
+-                                     output_format=output_format, verify_source=verify))
++                                     output_format=output_format, verify_source=verify,
++                                     verified_output=verified_output))
+     if result.get('success') and extra:
+         result.update(extra)
+         if output_format == 'odp' and (
+diff --git a/hermes_cli/friday_workspace_spreadsheet_conversion.py b/hermes_cli/friday_workspace_spreadsheet_conversion.py
+--- a/hermes_cli/friday_workspace_spreadsheet_conversion.py
++++ b/hermes_cli/friday_workspace_spreadsheet_conversion.py
+@@ -122,6 +122,54 @@
+             raise ExportRefused('renderer_cleanup_unconfirmed') from None
+ 
+ 
++# Translate only finite verifier codes. A filename, cell or model response
++# cannot supply any of these strings.
++_LOSS = {
++    'vendor_builtin_table_style_identifier': ('built-in table style identifier', 'идентификатор встроенного стиля таблицы'),
++    'physical_geometry_quantized_0.001cm': ('rounded physical dimensions', 'округление физических размеров'),
++    'frozen_first_row_view_not_serialized_xlsx_to_ods': ('first-row freeze was lost', 'закрепление первой строки не перенесено'),
++    'table_header_background_row_banding_not_serialized_xlsx_to_ods': ('table header background and row banding were lost',
++                                                                      'фон заголовка и чередование строк таблицы не перенесены'),
++    'a4_page_dimension_serialization_discrepancy_xlsx_to_ods': ('rounded A4 dimensions', 'округление размеров A4'),
++    'a4_page_dimension_serialization_discrepancy_ods_to_xlsx': ('rounded A4 dimensions', 'округление размеров A4'),
++}
++_UNASSESSED = {
++    'column_width_physical_mapping_unassessed': ('physical column widths', 'физическая ширина столбцов'),
++    'chart_physical_size_unassessed': ('physical chart size', 'физический размер диаграмм'),
++    'physical_pagination_unassessed': ('physical pagination', 'разбиение на страницы'),
++    'hidden_row_provenance_and_filter_clear_behavior_unassessed': ('cause of hidden rows and behavior on filter clear',
++                                                                  'причина скрытия строк и поведение после сброса фильтра'),
++}
++
++
++def _captions(facts):
++    losses = facts.get('declared_losses', ())
++    unassessed = facts.get('fidelity', {}).get('unassessed', ())
++    if any(code not in _LOSS for code in losses) or any(code not in _UNASSESSED for code in unassessed):
++        return None
++    if facts['formula_cells']:
++        head = ('Workbook data and supported formulas were preserved.',
++                'Данные книги и поддерживаемые формулы сохранены.')
++    else:
++        head = ('Workbook data preserved.', 'Данные книги сохранены.')
++    loss_head = ('Known changes and losses: ', 'Известные изменения и потери: ')
++    no_losses = ('No known losses in checked properties.', 'В проверенных свойствах потерь не выявлено.')
++    limit_head = ('Not assessed: ', 'Не проверены: ')
++    default_limit = ('Visual layout and print fidelity were not assessed.',
++                     'Внешний вид и точность печати не проверялись.')
++    captions = []
++    for index, intro in enumerate(head):
++        loss_labels = dict.fromkeys(_LOSS[code][index] for code in losses)
++        limit_labels = dict.fromkeys(_UNASSESSED[code][index] for code in unassessed)
++        difference = loss_head[index] + ', '.join(loss_labels) + '.' if loss_labels else no_losses[index]
++        limits = limit_head[index] + ', '.join(limit_labels) + '.' if limit_labels else default_limit[index]
++        caption = ' '.join((intro, difference, limits))
++        if len(caption.encode('utf-16-le')) > 2048:
++            return None
++        captions.append(caption)
++    return tuple(captions)
++
++
+ def execute_conversion(cap, fd, leaf, path, source_name, source, target):
+     """Called only for the two directed pairs; publication retains the existing CAS."""
+     from hermes_cli.friday_user_scope import ScopeDenied
+@@ -146,7 +194,18 @@
+         check(cap)
+         facts.update(source=relative,source_sha256=hashlib.sha256(data).hexdigest(),
+                      source_unchanged=True,macros_executed=False,export_mode=source+'_'+target)
+-        result = _publish(cap,fd,leaf,path,rendered,target,(item,data,identity),facts)
++        from gateway.ordinary_conversion_caption import current_publications, record
++
++        store = current_publications(cap)
++        captions = _captions(facts) if store is not None else None
++        versions = []
++        result = _publish(cap,fd,leaf,path,rendered,target,(item,data,identity),facts,
++                          verified_output=versions.append if captions else None)
++        if captions and versions:
++            published = json.loads(result)
++            if published.get('success') is True and record(store, path, versions[0], rendered, captions):
++                published['conversion_captions'] = dict(zip(('en', 'ru'), captions, strict=True))
++                result = json.dumps(published, ensure_ascii=False)
+         if (source, target) == ('xlsx', 'ods'):
+             observe_result(result)
+         return result
+diff --git a/plugins/platforms/telegram/telegram_document_bytes.py b/plugins/platforms/telegram/telegram_document_bytes.py
+--- a/plugins/platforms/telegram/telegram_document_bytes.py
++++ b/plugins/platforms/telegram/telegram_document_bytes.py
+@@ -3,16 +3,55 @@
+ 
+ import hashlib
+ import io
++from collections.abc import Mapping
++from inspect import iscoroutine, iscoroutinefunction
+ 
+ from gateway.platforms.base import SendResult
+ 
+ 
+-def _original_route_kwargs(adapter, chat_id, reply_to, metadata, authority_key):
++class _OrdinaryDocumentCaptionAck:
++    """Turn-local, one-shot evidence for an explicit exact-caption attempt."""
++
++    __slots__ = ('_caption', '_route', '_attempted', '_receipt')
++
++    def __init__(self, *, caption, route):
++        from gateway.run_plugin_delivery import _ordinary_caption_fits, freeze_route
++
++        if type(caption) is not str or not _ordinary_caption_fits(caption):
++            raise ValueError('document_caption_rejected')
++        self._caption = caption
++        self._route = freeze_route(route)
++        self._attempted = False
++        self._receipt = None
++
++    def _claim(self):
++        if self._attempted:
++            return False
++        self._attempted = True
++        return True
++
++    def _confirm(self, result):
++        self._receipt = (result, dict(result.raw_response))
++
++    def confirms(self, result):
++        """Prove that this exact SendResult passed the strict SDK checks."""
++        if self._receipt is None:
++            return False
++        original, proof = self._receipt
++        return (result is original and result.success is True and result.message_id == proof['message_id']
++                and type(result.raw_response) is dict and result.raw_response.keys() == proof.keys()
++                and all(type(result.raw_response[key]) is type(value) and result.raw_response[key] == value
++                        for key, value in proof.items()))
++
++
++def _original_route_kwargs(adapter, chat_id, reply_to, metadata, authority_key, *, expected_route=None):
+     """Use the frozen ingress verbatim; no latest-topic/reply or replacement bot."""
+     from gateway.run_plugin_delivery import freeze_route
+     check, supplied = metadata[authority_key]
+     route = freeze_route(supplied)
+     source = route['source']
++    if expected_route is not None and (route != expected_route or iscoroutinefunction(check)):
++        raise ValueError('original_route_required')
+     if (not callable(check) or str(chat_id) != source['chat_id'] or reply_to != source['message_id']
+             or adapter._metadata_thread_id(metadata) != source['thread_id']):
+         raise ValueError('original_route_required')
+@@ -24,7 +63,11 @@
+             or kwargs.get('allow_sending_without_reply') is True):
+         raise ValueError('original_route_required')
+     bot = adapter._bot
+-    check()
++    checked = check()
++    if expected_route is not None and checked is not None:
++        if iscoroutine(checked):
++            checked.close()
++        raise ValueError('original_route_required')
+     if (adapter.is_connected is not True or bot is None or adapter._bot is not bot
+             or str(bot.id) != route['bot_id']):
+         raise ValueError('original_bot_offline')
+@@ -71,18 +114,31 @@
+     if not reply_to:
+         return SendResult(success=False, error="original_reply_required")
+     exact_archive_ack = isinstance(metadata, dict) and metadata.get('_friday_exact_archive_ack') is True
+-    exact_caption_ack = exact_archive_ack and caption is not None
++    ordinary_ack = None
++    if isinstance(metadata, Mapping) and '_friday_ordinary_caption_ack' in metadata:
++        ordinary_ack = metadata['_friday_ordinary_caption_ack']
++        if (not isinstance(metadata, dict) or type(ordinary_ack) is not _OrdinaryDocumentCaptionAck
++                or '_friday_exact_archive_ack' in metadata
++                or '_friday_document_authority' not in metadata or type(file_name) is not str or not file_name):
++            return SendResult(success=False, error='document_caption_ack_rejected')
++        if type(caption) is not str or caption != getattr(ordinary_ack, '_caption', None):
++            return SendResult(success=False, error='document_caption_rejected')
++        metadata = dict(metadata)
++    strict_ack = exact_archive_ack or ordinary_ack is not None
++    exact_caption_ack = ordinary_ack is not None or (exact_archive_ack and caption is not None)
+     # Retrying without a missing reply/topic silently changes the authorized destination.
+     # Use the existing bot and native media routing, but attempt precisely once.
+     try:
+         with io.BytesIO(data) as stream:
+             bounded_caption = adapter._caption_1024(caption)
+             if isinstance(metadata, dict) and '_friday_document_authority' in metadata:
+-                bot, kwargs = _original_route_kwargs(adapter, chat_id, reply_to, metadata, '_friday_document_authority')
++                bot, kwargs = _original_route_kwargs(
++                    adapter, chat_id, reply_to, metadata, '_friday_document_authority',
++                    expected_route=ordinary_ack._route if ordinary_ack is not None else None)
+             else:
+                 bot = adapter._bot
+                 _, kwargs = adapter._media_send_kwargs(chat_id, reply_to, metadata)
+-            if exact_archive_ack:
++            if strict_ack:
+                 if not isinstance(metadata, dict) or '_friday_document_authority' not in metadata:
+                     return SendResult(success=False, error="original_route_required")
+                 kwargs['allow_sending_without_reply'] = False
+@@ -92,6 +148,8 @@
+                     if not _ordinary_caption_fits(caption) or bounded_caption != caption:
+                         return SendResult(success=False, error="document_caption_rejected")
+                     kwargs['parse_mode'] = None
++            if ordinary_ack is not None and not ordinary_ack._claim():
++                return SendResult(success=False, error='document_caption_ack_rejected')
+             message = await bot.send_document(
+                 **kwargs, document=stream, filename=file_name, caption=bounded_caption)
+         document = getattr(message, "document", None)
+@@ -107,7 +165,7 @@
+                 or not topic_matches
+                 or (getattr(document, "file_size", None) is not None and document.file_size != len(data))):
+             return SendResult(success=False, error="document_ack_unavailable")
+-        if exact_archive_ack:
++        if strict_ack:
+             from telegram import Document, Message
+ 
+             original = getattr(message, "reply_to_message", None)
+@@ -126,6 +184,13 @@
+                         or message.external_reply is not None
+                         or (original_topic is not None and original_topic != expected_topic)):
+                     return SendResult(success=False, error="document_ack_unavailable")
++                if ordinary_ack is not None and (original_topic != expected_topic or original.direct_messages_topic is not None):
++                    return SendResult(success=False, error="document_ack_unavailable")
++        if ordinary_ack is not None:
++            current_bot, _ = _original_route_kwargs(
++                adapter, chat_id, reply_to, metadata, '_friday_document_authority', expected_route=ordinary_ack._route)
++            if current_bot is not bot:
++                return SendResult(success=False, error="document_ack_unavailable")
+         proof = {
+             "kind": "document", "sha256": hashlib.sha256(data).hexdigest(),
+             "bytes": len(data), "file_name": file_name, "bot_id": str(bot.id),
+@@ -136,6 +201,9 @@
+         from gateway.ordinary_f04_bridge import retain_document_ack
+         retain_document_ack(adapter, chat_id, data, file_name=file_name,
+                             reply_to=reply_to, metadata=metadata, proof=proof, sdk_document=document)
+-        return SendResult(success=True, message_id=str(message_id), raw_response=proof)
++        result = SendResult(success=True, message_id=str(message_id), raw_response=proof)
++        if ordinary_ack is not None:
++            ordinary_ack._confirm(result)
++        return result
+     except Exception:  # health: allow BLE001 -- SDK errors can contain bot credentials; ambiguous sends are never retried here.
+         return SendResult(success=False, error="document_ack_unavailable")
