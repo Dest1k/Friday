@@ -1,0 +1,176 @@
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -1728,4 +1728,5 @@
+     force_document_attachments: bool
+     pre_extract: str
++    unavailable_ordinary_attachments: bool = False
+ 
+ 
+@@ -4771,5 +4772,6 @@
+             force_document_attachments=extracted.force_document_attachments,
+             human_delay=human_delay, metadata=metadata, record_delivery=record_delivery)
+-        if not (anything_sent or images or local_files or media_files) and extracted.pre_extract.strip():
++        if not (anything_sent or images or local_files or media_files or extracted.unavailable_ordinary_attachments) \
++                and extracted.pre_extract.strip():
+             logger.error("[%s] response_delivery_dropped: non-empty response "
+                          "(%d chars) produced no delivered message or attachment "
+@@ -4800,7 +4802,13 @@
+         # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
+         # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
++        dropped = [] if (self.platform == Platform.TELEGRAM and not is_ephemeral_response
++                         and getattr(event.source, '_friday_user_scope', None) is not None) else None
+         with self._media_delivery_scope(event.source):
+-            media_files, response = self.extract_media(response)
+-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
++            if dropped is None:
++                media_files, response = self.extract_media(response)
++                media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
++            else:
++                media_files, response = self.extract_media(response, dropped=dropped)
++                media_files = self.filter_media_delivery_paths(media_files, session_key=session_key, dropped=dropped)
+             images, text_content = self.extract_images(response)
+             # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
+@@ -4837,5 +4845,6 @@
+         return _ExtractedResponse(
+             text_content=text_content, images=images, media_files=media_files,
+-            local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract)
++            local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract,
++            unavailable_ordinary_attachments=bool(dropped))
+ 
+     async def _fire_post_delivery_callback(
+@@ -4909,4 +4918,5 @@
+         fifo_callback = None
+         fifo_can_drain = False
++        unavailable_ordinary_attachments = False
+         runner = self.gateway_runner
+ 
+@@ -4995,4 +5005,5 @@
+                 extracted = await self._extract_response_content(
+                     response, event, session_key, is_ephemeral_response=is_ephemeral_response)
++                unavailable_ordinary_attachments = extracted.unavailable_ordinary_attachments
+                 if fifo_run is not None and not fifo_owner_current():
+                     return
+@@ -5035,5 +5046,5 @@
+                 # measured to have no effect).
+                 if text_content or extracted.images or extracted.media_files or extracted.local_files \
+-                        or _tts_paths or _tts_caption_delivered:
++                        or _tts_paths or _tts_caption_delivered or unavailable_ordinary_attachments:
+                     self.pause_typing_for_chat(event.source.chat_id)
+                 _document_caption_handled = False
+@@ -5057,8 +5068,9 @@
+                         managed_attachments = (
+                             getattr(event.source, "_friday_user_scope", None) is not None
+-                            and bool(extracted.media_files or extracted.local_files or extracted.images))
++                            and bool(extracted.media_files or extracted.local_files or extracted.images
++                                     or unavailable_ordinary_attachments))
+                         policy = {}
+                         if (fifo_run is not None and managed_attachments and not is_ephemeral_response
+-                                and (media_files or extracted.local_files)):
++                                and (media_files or extracted.local_files or unavailable_ordinary_attachments)):
+                             from gateway.run_plugin_delivery import freeze_route
+                             source = event.source
+@@ -5101,7 +5113,20 @@
+                         anything_sent=delivery_attempted or _tts_caption_delivered,
+                         record_delivery=_record_delivery)
++                if unavailable_ordinary_attachments:
++                    if fifo_run is not None and not fifo_owner_current():
++                        return
++                    from gateway.run_plugin_delivery import notify_unavailable_ordinary_attachments
++                    with self._media_delivery_scope(event.source):
++                        await notify_unavailable_ordinary_attachments(self, event.source)
++                    _record_delivery(SendResult(success=False, error="ordinary_attachment_unavailable",
++                                                error_kind="not_found"))
+             delivery_completed = True
+             await self._release_turn_marker(event)
+-            processing_ok = delivery_succeeded if delivery_attempted else not bool(response)
++            owning_turn = getattr(event.source, "_friday_document_turn", None)
++            incomplete_attachments = (unavailable_ordinary_attachments or (
++                owning_turn is not None
++                and getattr(event.source, "_friday_incomplete_document_turn", None) is owning_turn
++            ))
++            processing_ok = (delivery_succeeded if delivery_attempted else not bool(response)) and not incomplete_attachments
+             # Clean up the per-turn streaming-TTS flag.
+             generation = fifo_run[1] if fifo_run is not None else getattr(
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -377,5 +377,5 @@
+                 media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=dropped)
+             requested = bool(media_files or dropped)
+-            from gateway.run_plugin_delivery import deliver_ordinary_files
++            from gateway.run_plugin_delivery import deliver_ordinary_files, notify_unavailable_ordinary_attachments
+             paths = list(dict.fromkeys(path for path, _ in media_files))
+             receipts = []
+@@ -384,4 +384,6 @@
+                     adapter, event.source, paths, record_delivery=receipts.append if managed_telegram else None,
+                 ):
++                    if managed_telegram and dropped:
++                        await notify_unavailable_ordinary_attachments(adapter, event.source)
+                     if not requested:
+                         return None
+diff --git a/gateway/run_plugin_delivery.py b/gateway/run_plugin_delivery.py
+--- a/gateway/run_plugin_delivery.py
++++ b/gateway/run_plugin_delivery.py
+@@ -578,4 +578,9 @@
+ 
+ 
++async def notify_unavailable_ordinary_attachments(adapter, source):
++    """Report omitted selections once on the admitted route, without sending their paths."""
++    await _ordinary_document_outcome(adapter, source, None, None)
++
++
+ async def _ordinary_document_outcome(adapter, source, path, record_delivery, *, position=None):
+     import copy
+@@ -585,9 +590,12 @@
+     from gateway.platforms.base import SendResult, _thread_metadata_for_source
+     try:
++        # Streaming and queued replies may bypass normal adapter text dispatch.
++        # Bind the incomplete result to the owning source and turn.
++        source._friday_incomplete_document_turn = getattr(source, '_friday_document_turn', None)
+         cap, runner, _, route, check = _ordinary_authority(adapter, source)
+         session_id = getattr(source, '_friday_document_session_id', None)
+         if not isinstance(session_id, str) or not session_id:
+             return
+-        path_key = os.path.normpath(os.path.join(str(cap.home / 'workspace'), os.fspath(path)))
++        path_key = None if path is None else os.path.normpath(os.path.join(str(cap.home / 'workspace'), os.fspath(path)))
+         outcome_id = hashlib.sha256(encoded([cap.key, path_key, route])).hexdigest()
+         marker = encoded({'schema': 'friday.ordinary-document-outcome.v1',
+@@ -615,12 +623,15 @@
+         metadata['_friday_document_outcome'] = (check, freeze_route(route))
+         check()
+-        file_label = 'файла'
+-        if position is not None:
+-            index, total = position
+-            file_label = f'файла {index} из {total}'
++        if path is None:
++            message = 'Не удалось подготовить одно или несколько вложений. Эти файлы не отправлены.'
++        else:
++            file_label = 'файла'
++            if position is not None:
++                index, total = position
++                file_label = f'файла {index} из {total}'
++            message = (f'Доставка {file_label} не подтверждена (UNKNOWN) или отклонена до отправки. '
++                       'Не отправляю его повторно без проверки результата.')
+         sent = await asyncio.wait_for(adapter.send(route['source']['chat_id'],
+-            f'Доставка {file_label} не подтверждена (UNKNOWN) или отклонена до отправки. '
+-            'Не отправляю его повторно без проверки результата.',
+-            reply_to=route['source']['message_id'], metadata=metadata), 30)
++            message, reply_to=route['source']['message_id'], metadata=metadata), 30)
+         if isinstance(sent, SendResult):
+             message_id = sent.message_id
+diff --git a/tests/gateway/test_post_stream_media_delivery.py b/tests/gateway/test_post_stream_media_delivery.py
+--- a/tests/gateway/test_post_stream_media_delivery.py
++++ b/tests/gateway/test_post_stream_media_delivery.py
+@@ -13,4 +13,5 @@
+ """
+ 
++from contextlib import nullcontext
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock
+@@ -51,4 +52,5 @@
+     return SimpleNamespace(
+         name="test",
++        _media_delivery_scope=lambda _source: nullcontext(),
+         extract_media=BasePlatformAdapter.extract_media,
+         extract_images=BasePlatformAdapter.extract_images,
