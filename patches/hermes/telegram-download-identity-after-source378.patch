@@ -1,0 +1,253 @@
+diff --git a/plugins/platforms/telegram/telegram_file_boundary.py b/plugins/platforms/telegram/telegram_file_boundary.py
+--- a/plugins/platforms/telegram/telegram_file_boundary.py
++++ b/plugins/platforms/telegram/telegram_file_boundary.py
+@@ -133,6 +133,13 @@
+ 
+ 
+ async def download_file(adapter, file_obj, source):
++    # A file may have multiple transport IDs even for one bot. Compare the
++    # stable Telegram identity before either the HTTP or the local read.
++    source_id = getattr(source, "file_unique_id", None)
++    downloaded_id = getattr(file_obj, "file_unique_id", None)
++    if (not isinstance(source_id, str) or not source_id
++            or not isinstance(downloaded_id, str) or downloaded_id != source_id):
++        raise ValueError("Telegram file identity could not be verified")
+     limit = byte_limit(adapter)
+     declared = declared_size(source, file_obj, limit)
+     token = _TRANSFER.set((limit, declared))
+diff --git a/tests/gateway/test_telegram_documents.py b/tests/gateway/test_telegram_documents.py
+--- a/tests/gateway/test_telegram_documents.py
++++ b/tests/gateway/test_telegram_documents.py
+@@ -39,6 +39,7 @@
+     f = AsyncMock()
+     f.download_as_bytearray = AsyncMock(return_value=bytearray(data))
+     f.file_path = "documents/file.pdf"
++    f.file_unique_id = "fixture-file"
+     return f
+ 
+ 
+@@ -53,6 +54,7 @@
+     doc.file_name = file_name
+     doc.mime_type = mime_type
+     doc.file_size = file_size
++    doc.file_unique_id = "fixture-file"
+     doc.get_file = AsyncMock(return_value=file_obj or _make_file_obj())
+     return doc
+ 
+@@ -95,6 +97,7 @@
+ 
+ def _make_video(file_obj=None):
+     video = MagicMock()
++    video.file_unique_id = "fixture-file"
+     video.get_file = AsyncMock(return_value=file_obj or _make_file_obj(b"video-bytes"))
+     return video
+ 
+@@ -152,6 +155,7 @@
+ 
+ def _make_photo(file_obj=None):
+     photo = MagicMock()
++    photo.file_unique_id = "fixture-file"
+     photo.get_file = AsyncMock(return_value=file_obj or _make_file_obj(b"photo-bytes"))
+     return photo
+ 
+diff --git a/tests/gateway/test_telegram_file_boundary.py b/tests/gateway/test_telegram_file_boundary.py
+--- a/tests/gateway/test_telegram_file_boundary.py
++++ b/tests/gateway/test_telegram_file_boundary.py
+@@ -62,7 +62,7 @@
+     return result
+ 
+ 
+-def sdk(adapter, body, headers=None, *, request_kwargs=None):
++def sdk(adapter, body, headers=None, *, request_kwargs=None, file_metadata=None):
+     calls = []
+     def transport(request):
+         calls.append(request)
+@@ -72,6 +72,7 @@
+         result = {'id': 123, 'is_bot': True, 'first_name': 'Offline'}
+         if method == 'getFile':
+             result = {'file_id': 'f', 'file_unique_id': 'u', 'file_path': 'docs/test.py'}
++            result.update(file_metadata or {})
+         elif method == 'getUpdates':
+             result = []
+         return httpx.Response(200, json={'ok': True, 'result': result})
+@@ -98,7 +99,7 @@
+     file.set_bot(bot)
+     try:
+         with pytest.raises(Exception, match='(limit|declared|Content-Length)'):
+-            await boundary.download_file(adapter, file, SimpleNamespace(file_size=declared))
++            await boundary.download_file(adapter, file, Document('f', 'u', file_size=declared))
+         assert body.closed
+         assert len(calls) == 1
+     finally:
+@@ -116,12 +117,12 @@
+         await bot.get_me()
+         assert await bot.get_updates() == ()
+         file = await bot.get_file('f')
+-        assert await boundary.download_file(adapter, file, SimpleNamespace(file_size=3)) == b'abc'
++        assert await boundary.download_file(adapter, file, Document('f', 'u', file_size=3)) == b'abc'
+         assert calls[-1].url.host == 'files.invalid'
+         assert calls[-1].extensions['timeout'] == {'read': 2, 'connect': 3, 'write': 4, 'pool': 5}
+         assert calls[0].method == calls[1].method == 'POST'
+         with pytest.raises(ValueError, match='exceeds'):
+-            await boundary.download_file(adapter, file, SimpleNamespace(file_size=5))
++            await boundary.download_file(adapter, file, Document('f', 'u', file_size=5))
+     finally:
+         await request.shutdown()
+ 
+@@ -131,7 +132,7 @@
+     body = Body([b'a'], pause=True)
+     bot, request, _ = sdk(adapter, body)
+     file = File('f', 'u', file_path='https://files.invalid/file/x'); file.set_bot(bot)
+-    task = asyncio.create_task(boundary.download_file(adapter, file, SimpleNamespace(file_size=None)))
++    task = asyncio.create_task(boundary.download_file(adapter, file, Document('f', 'u', file_size=None)))
+     await body.started.wait(); task.cancel()
+     with pytest.raises(asyncio.CancelledError):
+         await task
+@@ -166,9 +167,10 @@
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize('reply', [False, True])
+-async def test_native_own_reply_origin_and_cache_mutation(adapter, reply):
++@pytest.mark.parametrize('download_id', ['f', 'fresh-transport-id'])
++async def test_native_own_reply_origin_and_cache_mutation(adapter, reply, download_id):
+     body = Body([b'abc'])
+-    bot, request, _ = sdk(adapter, body)
++    bot, request, _ = sdk(adapter, body, file_metadata={'file_id': download_id})
+     try:
+         await bot.initialize()
+         original = message(bot, 10)
+@@ -181,6 +183,7 @@
+         receipt = adapter.message_provenance(event)
+         item = receipt['media'][0]
+         assert item['origin']['message_id'] == '10'
++        assert item['origin']['file_id'] == 'f' and item['origin']['file_unique_id'] == 'u'
+         assert item['content'] == {'size_bytes': 3, 'sha256': hashlib.sha256(b'abc').hexdigest()}
+         path = Path(item['local_reference']); assert path.read_bytes() == b'abc'
+         path.write_bytes(b'xyz')
+@@ -194,6 +197,46 @@
+ 
+ 
+ @pytest.mark.asyncio
++@pytest.mark.parametrize('reply', [False, True])
++@pytest.mark.parametrize('download_unique_id', ['different-file', ''])
++async def test_native_document_requires_matching_file_identity(adapter, reply, download_unique_id):
++    body = Body([b'abc'])
++    bot, request, calls = sdk(adapter, body, file_metadata={'file_unique_id': download_unique_id})
++    adapter._surface_media_cache_failure = AsyncMock()
++    try:
++        await bot.initialize()
++        original = message(bot, 10)
++        msg = message(bot, 11, document=False, reply=original) if reply else original
++        event = adapter._build_message_event(msg, base.MessageType.DOCUMENT, update_id=22)
++        if reply:
++            await adapter._cache_replied_media(msg, event)
++        else:
++            await adapter._cache_inbound_document(msg, event)
++        assert sum(call.url.path.endswith('/getFile') for call in calls) == 1
++        assert all(call.method != 'GET' for call in calls)
++        assert body.count == 0
++        assert not event.media_urls and not event._telegram_media_receipts
++        assert boundary._TRANSFER.get() is None
++    finally:
++        await request.shutdown()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('source_unique_id', ['u', None, ''])
++async def test_local_sdk_file_identity_checked_before_read(adapter, monkeypatch, tmp_path, source_unique_id):
++    path = tmp_path / 'input.txt'
++    path.write_bytes(b'abc')
++    download = File('f', 'new-u', file_path=str(path), file_size=3)
++    read = AsyncMock()
++    monkeypatch.setattr(boundary, 'read_local', read)
++    with pytest.raises(ValueError, match='file identity'):
++        source = SimpleNamespace(file_unique_id=source_unique_id, file_size=3)
++        await boundary.download_file(adapter, download, source)
++    read.assert_not_awaited()
++    assert boundary._TRANSFER.get() is None
++
++
++@pytest.mark.asyncio
+ async def test_native_document_upload_ack_is_not_warning_ack(adapter, tmp_path):
+     path = tmp_path / 'result.py'; path.write_bytes(b'abc')
+     upload_ok = True
+diff --git a/tests/gateway/test_telegram_inbound_warning_owner.py b/tests/gateway/test_telegram_inbound_warning_owner.py
+--- a/tests/gateway/test_telegram_inbound_warning_owner.py
++++ b/tests/gateway/test_telegram_inbound_warning_owner.py
+@@ -18,8 +18,9 @@
+ @pytest.mark.parametrize("ambient", [False, True])
+ @pytest.mark.parametrize("setting", [None, False, True])
+ @pytest.mark.parametrize("kind", ["document", "photo"])
++@pytest.mark.parametrize("failure", ["sdk", "identity"])
+ async def test_inbound_cache_failure_keeps_owner_policy_and_context(
+-        tmp_path, monkeypatch, caplog, ambient, setting, kind):
++        tmp_path, monkeypatch, caplog, ambient, setting, kind, failure):
+     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+     root = tmp_path / ".hermes"
+     root.mkdir()
+@@ -41,14 +42,22 @@
+     adapter.handle_message = AsyncMock()
+     for name, chat_id in (("a", 100), ("b", 200), ("a", 100)):
+         media = _make_document()
+-        media.get_file = AsyncMock(side_effect=RuntimeError("download failure retained"))
++        download_body = AsyncMock()
++        if failure == "sdk":
++            media.get_file = AsyncMock(side_effect=RuntimeError("private test exception detail"))
++        else:
++            media.get_file = AsyncMock(return_value=SimpleNamespace(
++                file_unique_id="different-fixture", file_size=media.file_size,
++                download_as_bytearray=download_body,
++            ))
+         msg = _make_message()
+         setattr(msg, kind, [media] if kind == "photo" else media)
+         msg.chat.id = chat_id
+         msg.reply_to_message = msg.quote = None
+-        sent_homes = []
+-        async def reply(*args, **kwargs):
++        sent_homes, sent_text = [], []
++        async def reply(text, **kwargs):
+             sent_homes.append(get_hermes_home())
++            sent_text.append(text)
+         msg.reply_text = AsyncMock(side_effect=reply)
+         await adapter._handle_media_message(_make_update(msg), SimpleNamespace())
+         event = adapter.handle_message.call_args.args[0]
+@@ -59,6 +68,17 @@
+         assert "could not be downloaded" in event.text
+         assert ("asked to retry" in event.text) is not suppressed
+         assert not event.media_urls
++        assert not event._telegram_media_receipts
++        media.get_file.assert_awaited_once()
++        download_body.assert_not_awaited()
++        for diagnostic in (event.text, *sent_text):
++            assert "private test exception detail" not in diagnostic
++            assert "fixture-file" not in diagnostic
++            assert "different-fixture" not in diagnostic
+         assert get_hermes_home() == root
+-    assert "download failure retained" in caplog.text
++    error_kind = "RuntimeError" if failure == "sdk" else "ValueError"
++    assert f"[Telegram] Failed to cache {kind} ({error_kind})" in caplog.text
++    assert "private test exception detail" not in caplog.text
++    assert "fixture-file" not in caplog.text
++    assert "different-fixture" not in caplog.text
+     assert adapter.handle_message.await_count == 3
+diff --git a/tests/plugins/test_telegram_update_admission.py b/tests/plugins/test_telegram_update_admission.py
+--- a/tests/plugins/test_telegram_update_admission.py
++++ b/tests/plugins/test_telegram_update_admission.py
+@@ -131,7 +131,8 @@
+     monkeypatch.setattr(hermes_cli.lifecycle, "has_hook", lambda name: True)
+     # Transport-only photo stand-in: no file or Telegram network operation.
+     download = AsyncMock(return_value=SimpleNamespace(
+-        file_path="offline.png", download_as_bytearray=AsyncMock(return_value=bytearray(b"offline"))))
++        file_path="offline.png", file_unique_id="offline",
++        download_as_bytearray=AsyncMock(return_value=bytearray(b"offline"))))
+     monkeypatch.setattr(PhotoSize, "get_file", download)
+     monkeypatch.setattr("plugins.platforms.telegram.adapter.cache_image_from_bytes_async", AsyncMock(return_value=str(tmp_path / "photo.png")))
+     async with connected(monkeypatch, extra={"observe_unmentioned_group_messages": True, "require_mention": True,
+@@ -225,6 +226,7 @@
+     monkeypatch.setattr(sticker_cache, "get_cached_description", lambda _: None)
+     monkeypatch.setattr(sticker_cache, "cache_sticker_description", Mock())
+     monkeypatch.setattr(Sticker, "get_file", AsyncMock(return_value=SimpleNamespace(
++        file_unique_id="offline",
+         download_as_bytearray=AsyncMock(return_value=bytearray(b"offline")))))
+ 
+     async def cache_image(*args, **kwargs):
