@@ -1,0 +1,255 @@
+diff --git a/hermes_cli/friday_workspace_xlsx_recalculate.py b/hermes_cli/friday_workspace_xlsx_recalculate.py
+--- a/hermes_cli/friday_workspace_xlsx_recalculate.py
++++ b/hermes_cli/friday_workspace_xlsx_recalculate.py
+@@ -28,6 +28,8 @@
+ R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+ P = '{http://schemas.openxmlformats.org/package/2006/relationships}'
+ C = '{http://schemas.openxmlformats.org/drawingml/2006/chart}'
++A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
++D = '{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}'
+ MAX_BYTES = 1000000
+ MAX_EXPANDED = 4000000
+ TAG = rb'(?:[A-Za-z_][\w.-]*:)?'
+@@ -456,6 +458,171 @@
+     return tuple(result)
+ 
+ 
++def _related_part(book, part, node, kind):
++    directory, name = posixpath.split(part)
++    relation = book.links.get(posixpath.join(directory, '_rels', name+'.rels'), {}).get(node.get(R+'id'))
++    return relation[1] if relation and relation[0] == R[1:-1]+'/'+kind else None
++
++
++def _has_content_type(book, part, kind):
++    override = '{http://schemas.openxmlformats.org/package/2006/content-types}Override'
++    expected = 'application/vnd.openxmlformats-officedocument.'+kind+'+xml'
++    return any(node.get('PartName') == '/'+part and node.get('ContentType') == expected
++               for node in book.roots['[Content_Types].xml'].findall(override))
++
++
++def _two_cell_span(anchor):
++    bounds = []
++    for name in ('from', 'to'):
++        markers = anchor.findall(D+name)
++        if len(markers) != 1:
++            return False
++        positions = []
++        for field in ('col', 'colOff', 'row', 'rowOff'):
++            coordinate = markers[0].findall(D+field)
++            if (len(coordinate) != 1 or len(coordinate[0]) or coordinate[0].attrib
++                    or not re.fullmatch(r'[0-9]{1,19}', coordinate[0].text or '')):
++                return False
++            positions.append(int(coordinate[0].text))
++        column, column_offset, row, row_offset = positions
++        if column >= 16384 or row >= 1048576 or max(column_offset, row_offset) >= 2**63:
++            return False
++        bounds.append(((column, column_offset), (row, row_offset)))
++    (left, top), (right, bottom) = bounds
++    return left < right and top < bottom
++
++
++def _worksheet_chart(book, sheet):
++    part = book.sheets[sheet]
++    if (not part.startswith('xl/worksheets/sheet') or not _has_content_type(book, part, 'spreadsheetml.worksheet')
++            or tuple(book.sheets.values()).count(part) != 1):
++        return None
++    drawings = book.roots[part].findall(S+'drawing')
++    if len(drawings) != 1:
++        return None
++    drawing = _related_part(book, part, drawings[0], 'drawing')
++    if (drawing is None or not drawing.startswith('xl/drawings/drawing')
++            or not _has_content_type(book, drawing, 'drawing')):
++        return None
++    root = book.roots[drawing]
++    charts = list(root.iter(C+'chart'))
++    if root.tag != D+'wsDr' or len(charts) != 1:
++        return None
++    for anchor in root.findall(D+'twoCellAnchor'):
++        frames = anchor.findall(D+'graphicFrame')
++        if len(frames) != 1:
++            continue
++        frame = frames[0]
++        graphics = frame.findall(A+'graphic')
++        nodes = frame.findall(f'{A}graphic/{A}graphicData')
++        nonvisual = frame.findall(D+'nvGraphicFramePr')
++        properties = frame.findall(f'{D}nvGraphicFramePr/{D}cNvPr')
++        if (len(graphics) == len(nodes) == len(nonvisual) == len(properties) == 1 and list(nodes[0]) == charts
++                and nodes[0].get('uri') == C[1:-1]
++                and properties[0].get('hidden', '0') in ('0', 'false') and _two_cell_span(anchor)):
++            break
++    else:
++        return None
++    chart = _related_part(book, drawing, charts[0], 'chart')
++    if (chart is None or not chart.startswith('xl/charts/chart')
++            or not _has_content_type(book, chart, 'drawingml.chart')):
++        return None
++    return chart
++
++
++def _positive_size(node, attribute):
++    size = node.get(attribute)
++    if size is None:
++        return True
++    try:
++        size = Decimal(size)
++    except InvalidOperation:
++        return False
++    return size.is_finite() and size > 0
++
++
++def _visible_series(book, sheet, addresses):
++    workbook = book.roots['xl/workbook.xml']
++    sheet_entry = next(node for node in workbook.findall(f'{S}sheets/{S}sheet') if node.get('name') == sheet)
++    if (sheet_entry.get('state', 'visible') != 'visible'
++            or any(node.get('showObjects', 'all') != 'all' for node in workbook.findall(S+'workbookPr'))):
++        return False
++
++    root = book.roots[book.sheets[sheet]]
++    shown = ('0', 'false')
++    for defaults in root.findall(S+'sheetFormatPr'):
++        if (defaults.get('zeroHeight', '0') not in shown or not _positive_size(defaults, 'defaultRowHeight')
++                or not _positive_size(defaults, 'defaultColWidth')):
++            return False
++
++    column, _ = _coord(addresses[0])
++    covering = False
++    for span in root.findall(f'{S}cols/{S}col'):
++        first, last = span.get('min', ''), span.get('max', '')
++        if not re.fullmatch(r'[0-9]{1,5}', first) or not re.fullmatch(r'[0-9]{1,5}', last):
++            return False
++        first, last = int(first), int(last)
++        if not 1 <= first <= last <= 16384:
++            return False
++        if first <= column <= last:
++            if covering or span.get('hidden', '0') not in shown or not _positive_size(span, 'width'):
++                return False
++            covering = True
++
++    pending = {str(_coord(address)[1]): address for address in addresses}
++    covered = set(pending)
++    for row in root.findall(f'{S}sheetData/{S}row'):
++        number = row.get('r')
++        if number not in covered:
++            continue
++        address = pending.pop(number, None)
++        if address is None or row.get('hidden', '0') not in shown or not _positive_size(row, 'ht'):
++            return False
++        if row.find(f"{S}c[@r='{address}']") is not book.cells[sheet].get(address):
++            return False
++    return not pending
++
++
++def _column_gap_reference(root, *, engine=False):
++    reason = 'engine_result_mismatch' if engine else 'invalid_formula_result'
++    charts = root.findall(C+'chart')
++    if root.tag != C+'chartSpace' or len(charts) != 1:
++        _deny(reason)
++    modes = charts[0].findall(C+'dispBlanksAs')
++    # The ordinary authoring default can omit this element. Confirm it in Office.
++    if (modes or engine) and [mode.attrib for mode in modes] != [{'val': 'gap'}]:
++        _deny(reason)
++    plots = charts[0].findall(C+'plotArea')
++    if len(plots) != 1:
++        _deny(reason)
++    plot = plots[0]
++    columns = plot.findall(C+'barChart')
++    if (len(columns) != 1 or len(list(plot.iter(C+'ser'))) != 1
++            or [node.get('val') for node in columns[0].findall(C+'barDir')] != ['col']):
++        _deny(reason)
++    values = columns[0].findall(f'{C}ser/{C}val')
++    if len(values) != 1 or [node.tag for node in values[0]] != [C+'numRef']:
++        _deny(reason)
++    return values[0][0]
++
++
++def _verify_gap_cache(reference, length, points):
++    cache = reference.find(C+'numCache')
++    if (len(reference.findall(C+'f')) != 1 or len(reference.findall(C+'numCache')) != 1
++            or any(node.tag not in {C+'f', C+'numCache'} for node in reference)):
++        _deny('engine_result_mismatch')
++    counts = cache.findall(C+'ptCount')
++    items = cache.findall(C+'pt')
++    if (len(counts) != 1 or counts[0].attrib != {'val': str(length)} or len(counts[0])
++            or len(items) != len(points) or len(cache.findall(C+'formatCode')) > 1
++            or any(node.tag not in {C+'formatCode', C+'ptCount', C+'pt'} for node in cache)):
++        _deny('engine_result_mismatch')
++    for item, (index, value) in zip(items, points):
++        if (item.attrib != {'idx': str(index)} or len(item) != 1 or item[0].tag != C+'v'
++                or item[0].attrib or len(item[0]) or _numeric(item[0].text) != _numeric(value)):
++            _deny('engine_result_mismatch')
++
++
+ def _patch_chart(raw, caches):
+     """Edit actual reference/cache XML spans, preserving opaque outside markup."""
+     parser = expat.ParserCreate(namespace_separator='}')
+@@ -487,7 +654,7 @@
+     parser.Parse(raw, True)
+     if len(records) != len(caches): _deny('unsupported_chart')
+     edits = []
+-    for record, (ref_kind, kind, fmt, points) in zip(records, caches):
++    for record, (ref_kind, kind, fmt, length, points) in zip(records, caches):
+         opening = raw[record['start']:record['open_end']]
+         match = re.match(rb'<((?:[A-Za-z_][\w.-]*:)?)'+record['kind'].encode()+rb'\b', opening)
+         if match is None: _deny('unsupported_chart')
+@@ -510,7 +677,7 @@
+             if cache['empty']: cache_open = cache_open.rstrip()[:-2]+'>'
+         def element(tag, body): return '<'+prefix+tag+'>'+body+'</'+prefix+tag+'>'
+         body = element('formatCode', escape(fmt)) if fmt is not None else ''
+-        body += '<'+prefix+'ptCount val="'+str(len(points))+'"/>'
++        body += '<'+prefix+'ptCount val="'+str(length)+'"/>'
+         body += ''.join('<'+prefix+'pt idx="'+str(i)+'">'+element('v', escape(value))+'</'+prefix+'pt>' for i, value in points)
+         replacement = (cache_open+body+'</'+prefix+kind+'>').encode()
+         if cache is None: edits.append((record['close'], record['close'], replacement))
+@@ -521,10 +688,10 @@
+     old_refs = [node for node in before.iter() if node.tag in {C+'numRef', C+'strRef'}]
+     new_refs = [node for node in after.iter() if node.tag in {C+'numRef', C+'strRef'}]
+     if len(new_refs) != len(caches): _deny('preservation_failed')
+-    for old, new, (ref_kind, kind, fmt, points) in zip(old_refs, new_refs, caches):
++    for old, new, (ref_kind, kind, fmt, length, points) in zip(old_refs, new_refs, caches):
+         actual = new.find(C+kind)
+         if (new.tag != C+ref_kind or actual is None or actual.findtext(C+'formatCode') != fmt
+-                or actual.find(C+'ptCount').get('val') != str(len(points))
++                or actual.find(C+'ptCount').get('val') != str(length)
+                 or [(node.get('idx'), node.findtext(C+'v')) for node in actual.findall(C+'pt')]
+                     != [(str(i), value) for i, value in points]): _deny('preservation_failed')
+         for node in (old, new):
+@@ -593,18 +760,34 @@
+             if numeric and all(cell.get('t') in {'s', 'inlineStr'} for cell in cells):
+                 if parents[node].tag != C+'cat' or (cache is not None and len(cache)): _deny('unsupported_chart')
+                 numeric = False; kind = 'strCache'; ref_kind = 'strRef'; chart_adjustments += 1
+-            points = []
+-            for index, address in enumerate(addresses):
+-                cell = book.cells[sheet].get(address)
+-                if cell is None: _deny('unsupported_chart')
++            points = []; gaps = []
++            for index, (address, cell) in enumerate(zip(addresses, cells)):
+                 if numeric:
+                     value = values[sheet].get(address, cell.findtext(S+'v'))
+                     if cell.get('t', 'n') not in ('n', 'e'): _deny('unsupported_chart')
++                    if value is None and cell.get('t', 'n') == 'n' and not len(cell) and not (cell.text or '').strip():
++                        gaps.append(index)
++                        continue
+                     _numeric(value)
+                 elif cell.get('t') in {'inlineStr', 's'}: value = _literal(book, cell)[1]
+                 else: _deny('unsupported_chart')
+                 points.append((index, value))
+-            caches.append((ref_kind, kind, cache.findtext(C+'formatCode') if cache is not None else None, points)); charts += 1
++            if gaps:
++                if (len(gaps) != 1 or not 0 < gaps[0] < len(addresses)-1
++                        or _coord(addresses[0])[0] != _coord(addresses[-1])[0]
++                        or any(address in values[sheet] for address in addresses)
++                        or _worksheet_chart(book, sheet) != part or _column_gap_reference(root) is not node
++                        or not _visible_series(book, sheet, addresses)):
++                    _deny('invalid_formula_result')
++                engine_part = _worksheet_chart(engine, sheet)
++                if engine_part is None or not _visible_series(engine, sheet, addresses):
++                    _deny('engine_result_mismatch')
++                engine_reference = _column_gap_reference(engine.roots[engine_part], engine=True)
++                if engine.range(engine_reference.findtext(C+'f')) != (sheet, addresses):
++                    _deny('engine_result_mismatch')
++                _verify_gap_cache(engine_reference, len(addresses), points)
++            fmt = cache.findtext(C+'formatCode') if cache is not None else None
++            caches.append((ref_kind, kind, fmt, len(addresses), points)); charts += 1
+         raw = _patch_chart(raw, caches)
+         if raw != book.parts[part]: changes[part] = raw
+     result = book.pack(changes)
