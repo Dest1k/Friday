@@ -1,0 +1,365 @@
+--- a/gateway/run_inbound_media.py
++++ b/gateway/run_inbound_media.py
+@@ -286,6 +286,8 @@
+     from hermes_cli.friday_user_scope import ScopeDenied, _same_scope, _workspace_directory
+     from hermes_constants import get_routing_process_hermes_home
+     source = event.source
++    if getattr(event, '_friday_own_quote_refused', False):
++        raise ScopeDenied()
+     if source.platform.value == 'trueconf':
+         _rehome_trueconf_attachments(event, cap)
+         return
+@@ -322,6 +324,11 @@
+     cache = Path(get_routing_process_hermes_home()) / 'cache'
+     workspace = cap.home / 'workspace'
+     received = workspace / 'received'
++    reply = getattr(getattr(event, 'raw_message', None), 'reply_to_message', None)
++    sender = getattr(reply, 'from_user', None)
++    own_document = (getattr(reply, 'document', None) is not None
++                    and getattr(sender, 'is_bot', None) is True
++                    and str(getattr(sender, 'id', '')) == message['bot_id'])
+     staged = []
+     for raw, item in zip(paths, media):
+         if (len(raw) > 4096 or any(ord(c) < 32 for c in raw) or str(Path(raw)) != raw
+@@ -369,6 +376,15 @@
+             data = _verified_bytes(root_fd, relative, content)
+         finally:
+             os.close(root_fd)
++        if own_document and origin['message_id'] == message['reply_to_message_id']:
++            from gateway.run_plugin_delivery import delivered_document_pin
++            try:
++                pin = delivered_document_pin(cap, source, origin['message_id'])
++                if pin is not None and pin != (content['size_bytes'], content['sha256']):
++                    raise ScopeDenied()
++            except (OSError, ValueError, TypeError, KeyError, AttributeError):
++                event._friday_own_quote_refused = True
++                raise ScopeDenied() from None
+         staged.append((raw, destination, data, content, receipt))
+     document = getattr(getattr(event, 'raw_message', None), 'document', None)
+     from gateway.ordinary_dm_ingress import selected_d05_publication, selected_xlsx_publication
+--- a/gateway/run_plugin_delivery.py
++++ b/gateway/run_plugin_delivery.py
+@@ -6,6 +6,7 @@
+ import logging
+ import math
+ from collections.abc import Mapping
++from contextlib import closing
+ 
+ from gateway.config import Platform
+ from gateway.session import SessionSource
+@@ -139,6 +140,249 @@
+ _logger = logging.getLogger(__name__)
+ 
+ 
++def _document_receipt_pin(receipt, row, route):
++    import re
++    original = route['source']
++    if (receipt.get('state') != 'DELIVERED' or receipt.get('kind') != 'document'
++            or not isinstance(receipt.get('message_id'), str)
++            or re.fullmatch(r'[1-9][0-9]*', receipt['message_id']) is None
++            or receipt.get('bot_id') != route['bot_id']
++            or 'thread_id' not in receipt or receipt['thread_id'] != original['thread_id']
++            or receipt.get('chat_id') != original['chat_id'] or receipt.get('reply_to') != original['message_id']
++            or any(receipt.get(k) != row.get(k) for k in ('bytes', 'sha256', 'file_name', 'caption_sha256'))
++            or type(receipt.get('bytes')) is not int or receipt['bytes'] < 0
++            or not isinstance(receipt.get('sha256'), str)
++            or re.fullmatch(r'[0-9a-f]{64}', receipt['sha256']) is None
++            or not isinstance(receipt.get('file_name'), str) or not receipt['file_name']):
++        raise ValueError('invalid_ordinary_document_receipt')
++    return receipt['bytes'], receipt['sha256']
++
++
++def _no_ordinary_document_state(state, deadline):
++    """An uninitialized store permits legacy quotes; lost custody does not."""
++    import os
++    from hermes_constants import get_hermes_home
++    from hermes_cli.friday_native_state import MAX_STATE_DIRECTORY_ENTRIES
++
++    directory = get_hermes_home() / 'plugin-data' / state._data_namespace
++    try:
++        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
++    except FileNotFoundError:
++        _check_document_lookup_deadline(deadline)
++        return True
++    try:
++        with os.scandir(fd) as entries:
++            for count, entry in enumerate(entries, 1):
++                _check_document_lookup_deadline(deadline)
++                if (count > MAX_STATE_DIRECTORY_ENTRIES or entry.name == 'state.json'
++                        or entry.name.startswith(('friday-candidate-', 'friday-unknown-'))):
++                    return False
++        _check_document_lookup_deadline(deadline)
++        return True
++    finally:
++        os.close(fd)
++
++
++def _matches_document_scope(route, scope):
++    original = route.get('source') if isinstance(route, Mapping) else None
++    return isinstance(original, Mapping) and scope == (
++        route.get('transport_profile'), route.get('runtime_profile'), route.get('bot_id'),
++        original.get('platform'), original.get('user_id'), original.get('chat_id'),
++        original.get('chat_type'), original.get('thread_id'))
++
++
++def _check_document_lookup_deadline(deadline):
++    import time
++    if time.monotonic() >= deadline:
++        raise TimeoutError('ordinary_document_receipt_lookup_timeout')
++
++
++class _OrdinaryDocumentJournals:
++    """Read the bounded native journal files from a locked read-only snapshot."""
++
++    def __init__(self, directory_fd, quota_bytes, deadline):
++        self.directory_fd = directory_fd
++        self.remaining = quota_bytes
++        self.deadline = deadline
++
++    def check_deadline(self):
++        _check_document_lookup_deadline(self.deadline)
++
++    def read(self, name):
++        import os
++        from hermes_cli.friday_native_state import MAX_JOURNAL, _private, _state_signature
++
++        self.check_deadline()
++        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
++        with os.fdopen(os.open(name, flags, dir_fd=self.directory_fd), 'rb') as stream:
++            before = os.fstat(stream.fileno())
++            _private(before, 0o400)
++            if before.st_size > min(MAX_JOURNAL, self.remaining):
++                raise ValueError('ordinary_document_history_quota')
++            body = stream.read(MAX_JOURNAL + 1)
++            self.remaining -= len(body)
++            after = os.fstat(stream.fileno())
++            named = os.stat(name, dir_fd=self.directory_fd, follow_symlinks=False)
++            _private(after, 0o400)
++            _private(named, 0o400)
++            if (len(body) != before.st_size or _state_signature(before) != _state_signature(after)
++                    or _state_signature(before) != _state_signature(named)
++                    or name.rsplit('-', 1)[-1] != hashlib.sha256(body).hexdigest() + '.json'):
++                raise ValueError('ordinary_document_history_changed')
++        self.check_deadline()
++        return body
++
++    def names(self, prefixes):
++        import os
++        from hermes_cli.friday_native_state import MAX_STATE_DIRECTORY_ENTRIES
++
++        with os.scandir(self.directory_fd) as entries:
++            for count, entry in enumerate(entries, 1):
++                self.check_deadline()
++                if count > MAX_STATE_DIRECTORY_ENTRIES:
++                    raise ValueError('ordinary_document_history_quota')
++                if entry.name.startswith(prefixes):
++                    yield entry.name
++
++    def candidates(self):
++        import json
++        import re
++
++        for name in self.names(('friday-candidate-',)):
++            if re.fullmatch(r'friday-candidate-[0-9a-f]{64}\.json', name) is None:
++                raise ValueError('ordinary_document_history_changed')
++            yield json.loads(self.read(name))
++
++
++def _document_pin_in_snapshot(data, scope, owner_key, output_message_id, journals):
++    from hermes_cli.friday_native_state import encoded
++
++    if _ORDINARY_DOCUMENTS not in data:
++        # The ordinary document and archive paths are the producers of these
++        # immutable journals in this runtime's Friday namespace.
++        with closing(journals.names(('friday-unknown-', 'friday-candidate-'))) as names:
++            if next(names, None) is not None:
++                raise ValueError('ordinary_document_state_incomplete')
++        return None
++    value = data[_ORDINARY_DOCUMENTS]
++    if (not isinstance(value, dict) or value.get('schema') != _ORDINARY_DOCUMENTS
++            or not isinstance(value.get('files'), dict)):
++        raise ValueError('invalid_ordinary_document_store')
++    found = []
++    scoped_rows = {}
++    for selection, row in value['files'].items():
++        journals.check_deadline()
++        route = row.get('route') if isinstance(row, dict) else None
++        if not _matches_document_scope(route, scope):
++            continue
++        try:
++            route = freeze_route(route)
++        except (ValueError, TypeError):
++            continue  # A partial legacy route lacks an exact original binding.
++        relative = row.get('relative_path')
++        if not isinstance(relative, str) or selection != hashlib.sha256(encoded([owner_key, relative])).hexdigest():
++            raise ValueError('invalid_ordinary_document_selection')
++        if row.get('state') not in ('DELIVERED', 'UNKNOWN'):
++            continue
++        scoped_rows[selection] = (row, route)
++        receipt = row.get('receipt')
++        if (row['state'] == 'DELIVERED' and isinstance(receipt, dict)
++                and receipt.get('message_id') == output_message_id):
++            found.append(_document_receipt_pin(receipt, row, route))
++    if len(found) > 1:
++        raise ValueError('ambiguous_ordinary_document_receipt')
++    if found:
++        return found[0]
++    # A journal can identify the requested output when the live row did not.
++    if scoped_rows:
++        return _historical_document_pin(journals, scoped_rows, output_message_id)
++    return None
++
++
++def delivered_document_pin(cap, source, output_message_id):
++    """Read one scoped outgoing byte pin from a consistent native snapshot."""
++    import time
++    from hermes_cli.plugins_state import PluginState
++
++    state = PluginState('friday_rework')
++    transport, bot, user = cap.principal[1:4]
++    scope = (transport, cap.profile, bot, cap.principal[0], user,
++             source.chat_id, source.chat_type, source.thread_id or None)
++    deadline = time.monotonic() + 2
++    inspected = False
++
++    def inspect(data, directory_fd):
++        nonlocal inspected
++        inspected = True
++        journals = _OrdinaryDocumentJournals(directory_fd, state.quota_bytes, deadline)
++        pin = _document_pin_in_snapshot(data, scope, cap.key, output_message_id, journals)
++        journals.check_deadline()
++        return pin
++
++    try:
++        return state._read_storage_readonly(lock_deadline=deadline, strict_json=True, inspect_locked=inspect)
++    except FileNotFoundError:
++        _check_document_lookup_deadline(deadline)
++        if not inspected and _no_ordinary_document_state(state, deadline):
++            return None
++        raise ValueError('ordinary_document_state_incomplete') from None
++
++
++def _historical_document_pin(journals, scoped_rows, output_message_id):
++    """Prove a predecessor through the native writer's move to a different request."""
++    import re
++    from hermes_cli.friday_native_state import encoded
++
++    pins = []
++    for item in journals.candidates():
++        if not isinstance(item, dict) or not isinstance(item.get('selection'), str):
++            continue
++        selection = scoped_rows.get(item['selection'])
++        receipt = item.get('receipt')
++        if selection is None or not isinstance(receipt, dict) or receipt.get('message_id') != output_message_id:
++            continue
++        latest, route = selection
++        original = receipt.get('reply_to')
++        if not isinstance(original, str) or re.fullmatch(r'[1-9][0-9]*', original) is None:
++            raise ValueError('invalid_ordinary_document_receipt')
++        if original == route['source']['message_id']:
++            # Candidate files precede state replacement. The same request
++            # remains unconfirmed while its current reservation is UNKNOWN.
++            if latest['state'] == 'UNKNOWN':
++                continue
++            # This fallback was reached without a current receipt for this
++            # output. A matching journal identifies a broken DELIVERED row.
++            _document_receipt_pin(receipt, latest, route)
++            raise ValueError('ordinary_document_current_receipt_inconsistent')
++        successor_receipt = latest.get('receipt')
++        if latest['state'] == 'DELIVERED' and isinstance(successor_receipt, dict):
++            _document_receipt_pin(successor_receipt, latest, route)
++        elif latest['state'] != 'UNKNOWN' or successor_receipt is not None:
++            raise ValueError('invalid_ordinary_document_successor')
++        older_route = dict(route, source=dict(route['source'], message_id=original))
++        reservation = {'state': 'UNKNOWN', 'relative_path': latest['relative_path'],
++                       'sha256': receipt.get('sha256'), 'bytes': receipt.get('bytes'),
++                       'file_name': receipt.get('file_name'), 'route': older_route, 'receipt': None}
++        if 'caption_sha256' in receipt:
++            reservation['caption_sha256'] = receipt['caption_sha256']
++        pin = _document_receipt_pin(receipt, reservation, older_route)
++        body = encoded(reservation)
++        name = 'friday-unknown-' + hashlib.sha256(body).hexdigest() + '.json'
++        try:
++            retained = journals.read(name)
++        except FileNotFoundError:
++            # The scoped predecessor candidate was identified, so an absent
++            # reservation is incomplete evidence for this output.
++            raise ValueError('ordinary_document_reservation_missing') from None
++        if retained != body:
++            raise ValueError('ordinary_document_reservation_changed')
++        pins.append(pin)
++
++    if len(pins) > 1:
++        raise ValueError('ambiguous_ordinary_document_receipt')
++    return pins[0] if pins else None
++
++
+ def _ordinary_marker(selection):
+     from hermes_cli.friday_native_state import encoded
+     return encoded({'schema': 'friday.ordinary-document-attempt.v1', 'selection': selection})
+--- a/hermes_cli/plugins_state.py
++++ b/hermes_cli/plugins_state.py
+@@ -338,13 +338,18 @@
+         return self._read_storage_readonly(lock_deadline=lock_deadline, lock_budget=lock_budget).get(key, default)
+ 
+     def _read_storage_readonly(self, *, lock_deadline=None, lock_budget=None, with_identity=False,
+-                               strict_json=False, decode_after_unlock=False):
++                               strict_json=False, decode_after_unlock=False, inspect_locked=None):
+         """Capture one bounded snapshot under the original native lock.
+ 
+         A protected observer can decode privately after releasing the lock. It
+         receives the original snapshot only if its file and namespace remain
+-        current throughout decode and hashing.
++        current throughout decode and hashing. A synchronous inspector can
++        instead examine related immutable files through the read-only directory
++        descriptor before the existing lock is released.
+         """
++        if inspect_locked is not None and (
++                not callable(inspect_locked) or with_identity or decode_after_unlock):
++            raise ValueError("invalid_locked_storage_inspector")
+         if lock_deadline is not None and (isinstance(lock_deadline, bool)
+                 or not isinstance(lock_deadline, (float, int)) or not math.isfinite(lock_deadline)):
+             raise ValueError("lock_deadline must be a finite monotonic timestamp")
+@@ -408,9 +413,26 @@
+                                 current = os.stat(".state.json.lock", dir_fd=dirfd, follow_symlinks=False); private(current)
+                                 if identity(current) != identity(li):
+                                     raise PermissionError("storage_readonly_lock_changed")
++                            def inspect_data(data):
++                                result = inspect_locked(data, dirfd)
++                                check()
++                                if lock_deadline is not None and time.monotonic() >= lock_deadline:
++                                    raise TimeoutError("storage_readonly_inspection_timeout")
++                                return result
++
+                             check()
+-                            statefd = os.open("state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+-                                              dir_fd=dirfd)
++                            try:
++                                statefd = os.open("state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
++                                                  dir_fd=dirfd)
++                            except FileNotFoundError:
++                                if inspect_locked is None:
++                                    raise
++                                result = inspect_data({})
++                                try:
++                                    os.stat("state.json", dir_fd=dirfd, follow_symlinks=False)
++                                except FileNotFoundError:
++                                    return result
++                                raise PermissionError("storage_readonly_state_appeared") from None
+                             try:
+                                 before = os.fstat(statefd); private(before)
+                                 if not 0 <= before.st_size <= self.quota_bytes:
+@@ -428,6 +450,13 @@
+                                 if not decode_after_unlock and not isinstance(data, dict):
+                                     raise ValueError("storage_readonly_state_root_not_object")
+                                 check()
++                                if inspect_locked is not None:
++                                    result = inspect_data(data)
++                                    after = os.fstat(statefd); private(after)
++                                    linked = os.stat("state.json", dir_fd=dirfd, follow_symlinks=False); private(linked)
++                                    if signature(before) != signature(after) or signature(after) != signature(linked):
++                                        raise PermissionError("storage_readonly_state_changed")
++                                    return result
+                                 if not decode_after_unlock:
+                                     return decoded_result(data, raw, di, li, after)
+                             finally:
