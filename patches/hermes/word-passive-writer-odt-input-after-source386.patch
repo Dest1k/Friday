@@ -1,0 +1,161 @@
+diff --git a/hermes_cli/friday_workspace_word_conversion.py b/hermes_cli/friday_workspace_word_conversion.py
+--- a/hermes_cli/friday_workspace_word_conversion.py
++++ b/hermes_cli/friday_workspace_word_conversion.py
+@@ -177,5 +177,5 @@
+ def render(cap, data, operation):
+     from hermes_cli.friday_workspace_revision import check
+-    from tools.scoped_word_conversion import inventory, validate_conversion, restore_odt_docx_output, restore_docx_odt_output, WordConversionError
++    from tools.scoped_word_conversion import conversion_source_inventory, validate_conversion, restore_odt_docx_output, restore_docx_odt_output, WordConversionError
+     if operation not in OPERATIONS:
+         raise ValueError('unsupported_conversion')
+@@ -183,5 +183,5 @@
+     check(cap)
+     try:
+-        inventory(data, spec['source'][1:], checkpoint=lambda: check(cap))
++        conversion_source_inventory(data, spec['source'][1:], checkpoint=lambda: check(cap))
+     except WordConversionError as error:
+         raise WordConversionError(error.code, 'source_inventory') from None
+diff --git a/tools/scoped_word_conversion.py b/tools/scoped_word_conversion.py
+--- a/tools/scoped_word_conversion.py
++++ b/tools/scoped_word_conversion.py
+@@ -44,5 +44,5 @@
+     'and explicit page breaks before paragraphs. '
+     'Page-break intent does not establish rendered page count or last-page position. '
+-    'Only native output may carry strictly empty-label heading wrappers and fixed passive metadata. '
++    'Native output may carry strictly empty-label heading wrappers. A closed Writer ODT input profile accepts its fixed passive metadata. '
+     'Other numbering, fields, bookmarks, tracked changes, comments/endnotes, '
+     'active alternate page stories, multiple sections, drawings/media, hyperlinks, '
+@@ -1316,5 +1316,5 @@
+     _XML = 'http://www.w3.org/XML/1998/namespace'
+ 
+-    def __init__(self, data, state, *, native_output=False, paired_docx=None):
++    def __init__(self, data, state, *, native_output=False, paired_docx=None, writer_source=False):
+         self.state = state
+         self.native_output = native_output
+@@ -1341,9 +1341,10 @@
+         allowed = {'mimetype', 'META-INF/manifest.xml', 'content.xml', 'styles.xml',
+                    'meta.xml', 'settings.xml', 'Thumbnails/thumbnail.png'}
+-        if native_output:
++        self._writer_defaults = native_output or (writer_source and self._passive_writer_source(allowed))
++        if self._writer_defaults:
+             allowed.add('manifest.rdf')
+         if set(self.pkg.parts) - allowed:
+             _fail('unsupported_odt_part')
+-        if native_output:
++        if self._writer_defaults:
+             self.passive_metadata()
+             self.unprotected_output()
+@@ -1857,8 +1858,8 @@
+         if node.tag == q(S, 'table-properties'):
+             allowed |= {q(TB, 'align'), q(TB, 'border-model')}
+-        if self.native_output:
++        if self._writer_defaults:
+             # Recognize only these fixed passive Writer scalar properties.
+-            # Opacity is never admitted here. Keep the stricter ODT input profile;
+-            # this does not attest rendered layout or arbitrary extensions.
++            # Opacity is never admitted here. The source envelope and native
++            # output each qualify only these passive defaults.
+             lo = 'urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0'
+             defaults = {}
+@@ -1945,5 +1946,5 @@
+             draw = 'urn:oasis:names:tc:opendocument:xmlns:drawing:1.0'
+             allowed_master = {q(S, 'name'), q(S, 'display-name'), q(S, 'page-layout-name')}
+-            if self.native_output:
++            if self._writer_defaults:
+                 allowed_master.add(q(draw, 'style-name'))
+             if set(node.attrib) - allowed_master:
+@@ -1957,5 +1958,5 @@
+                 # style carries no parent-style-name. The observed passive
+                 # Writer page has no such default; refuse that extra path.
+-                if (not self.native_output or 'drawing-page' in self.default_styles
++                if (not self._writer_defaults or 'drawing-page' in self.default_styles
+                         or passive is None
+                         or set(passive.attrib) != {q(S, 'name'), q(S, 'family')}
+@@ -2012,4 +2013,41 @@
+             return None
+         return {'type': 'section_stories', 'start': 0, 'end': block_count, **stories}
++
++    def _passive_writer_source(self, allowed):
++        """Recognize the fixed passive envelope of the legacy Writer export."""
++        parts, roots = self.pkg.parts, self.pkg.xml
++        if (parts.keys() != allowed | {'manifest.rdf'}
++                or any(name not in roots or roots[name].get(q(O, 'version')) != '1.4'
++                       for name in ('content.xml', 'styles.xml', 'meta.xml', 'settings.xml'))
++                or hashlib.sha256(parts['META-INF/manifest.xml']).hexdigest()
++                   != '59a0926acbc5785c67b474521a413ccb21ce59c481c448e871c61143220bcc64'
++                or hashlib.sha256(parts['manifest.rdf']).hexdigest()
++                   != '9dba063713d72b4f37cd8b7d1141d32df9ebd9a8a2fa14a9e12fbb150aa6bde3'
++                or not _writer_settings_match(
++                    parts['settings.xml'], roots['settings.xml'], self.state.checkpoint,
++                    expected_sha='689c0114e140dcecc81f1e07a72f04101a909f52f6619fed4b81a9acf8b2bd3f')):
++            return False
++        # Keep output-only paint, empty heading wrappers and template exceptions
++        # separate. Even a recognized metadata envelope cannot admit them.
++        if _structured_writer_styles(self.pkg):
++            return False
++        meta = roots['meta.xml']
++        container = meta.find(q(O, 'meta'))
++        if (meta.tag != q(O, 'document-meta') or meta.attrib != {q(O, 'version'): '1.4'}
++                or container is None or list(meta) != [container] or container.attrib
++                or [node.tag for node in container] != [q(META, 'document-statistic'), q(META, 'generator')]):
++            return False
++        _white(meta)
++        _white(container)
++        stats, generator = container
++        _white(stats)
++        count_names = {q(META, name) for name in (
++            'table-count', 'image-count', 'object-count', 'page-count', 'paragraph-count',
++            'word-count', 'character-count', 'non-whitespace-character-count')}
++        return (not len(stats) and stats.attrib.keys() == count_names
++                and all(re.fullmatch(r'(?:0|[1-9][0-9]{0,6})', value) for value in stats.attrib.values())
++                and all(stats.get(q(META, name)) == '0' for name in ('image-count', 'object-count'))
++                and not generator.attrib and not len(generator)
++                and generator.text == 'LibreOffice/26.2.5.2$Linux_X86_64 LibreOffice_project/620$Build-2')
+ 
+     def passive_metadata(self):
+@@ -2227,5 +2265,5 @@
+                     if family != 'text':
+                         expected.add(q(S, family + '-properties'))
+-                    native_graphic_default = (self.native_output and default_node
++                    native_graphic_default = (self._writer_defaults and default_node
+                                               and family == 'graphic')
+                     if native_graphic_default:
+@@ -2772,5 +2810,5 @@
+ 
+ 
+-def _inventory(data, format, *, checkpoint=None, native_output=False, paired_docx=None):
++def _inventory(data, format, *, checkpoint=None, native_output=False, paired_docx=None, writer_source=False):
+     state = _Inventory(checkpoint)
+     try:
+@@ -2778,5 +2816,6 @@
+             blocks = _Word(data, state).blocks()
+         elif format == 'odt':
+-            blocks = _ODF(data, state, native_output=native_output, paired_docx=paired_docx).blocks()
++            blocks = _ODF(data, state, native_output=native_output, paired_docx=paired_docx,
++                          writer_source=writer_source).blocks()
+         else:
+             _fail('unsupported_conversion_format')
+@@ -2827,4 +2866,9 @@
+     """Return strict source blocks; native-output exceptions are not inherited."""
+     return _inventory(data, format, checkpoint=checkpoint)
++
++
++def conversion_source_inventory(data, format, *, checkpoint=None):
++    """Admit the closed Writer envelope only for Word conversion inputs."""
++    return _inventory(data, format, checkpoint=checkpoint, writer_source=format == 'odt')
+ 
+ 
+@@ -3083,5 +3127,5 @@
+     """
+     try:
+-        before = inventory(source, 'odt', checkpoint=checkpoint)
++        before = conversion_source_inventory(source, 'odt', checkpoint=checkpoint)
+     except WordConversionError as error:
+         raise WordConversionError(error.code, 'source_inventory') from None
+@@ -3207,5 +3251,5 @@
+         _fail('unsupported_conversion_pair')
+     try:
+-        before = inventory(source, source_format, checkpoint=checkpoint)
++        before = conversion_source_inventory(source, source_format, checkpoint=checkpoint)
+     except WordConversionError as error:
+         raise WordConversionError(error.code, 'source_inventory') from None
