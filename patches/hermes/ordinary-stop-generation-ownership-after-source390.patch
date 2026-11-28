@@ -1,0 +1,1205 @@
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -20,6 +20,7 @@
+ 
+ from agent.codex_responses_adapter import _summarize_user_message_for_log
+ from agent.fast_mode import begin_turn as begin_fast_mode_turn
++from agent.interrupt_control import interrupted_during_api_call_reason
+ from agent.message_metadata import append_message, without_persistence_fields
+ from agent.message_sanitization import _repair_tool_call_arguments, _sanitize_surrogates
+ from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, _estimate_tools_tokens_rough
+@@ -41,7 +42,10 @@
+ from agent.turn_retry_state import TurnRetryState
+ # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
+ # skewed phase mid-turn.
+-from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
++from agent.turn_api_call import (
++    handle_api_interrupt, hard_stop_requested, nous_rate_limit_guard, perform_api_call,
++    stop_thinking_spinner,
++)
+ from agent.turn_api_error import handle_api_error
+ from agent.turn_api_request import build_api_request
+ from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, failed_turn_notice, site_copy
+@@ -1544,6 +1548,10 @@
+     Returns a turn result dict when a phase ends the turn, else None once the loop is left
+     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+     while s.retry_count < s.max_retries:
++        if hard_stop_requested(agent):
++            s.thinking_spinner = stop_thinking_spinner(agent, s.thinking_spinner)
++            s.interrupted = True
++            return None
+         _ng = _run_phase(nous_rate_limit_guard, agent, s)
+         if _ng.action == "return":
+             return _ng.result
+@@ -1717,6 +1725,10 @@
+             if _v.action == "continue":
+                 continue
+         except Exception as e:
++            if isinstance(e, InterruptedError) and hard_stop_requested(agent):
++                _run_phase(handle_api_interrupt, agent, s)
++                s._turn_exit_reason = interrupted_during_api_call_reason(agent)
++                break
+             if _run_phase(handle_outer_loop_error, agent, s, e=e).action == "break":
+                 break
+ 
+diff --git a/agent/turn_api_call.py b/agent/turn_api_call.py
+--- a/agent/turn_api_call.py
++++ b/agent/turn_api_call.py
+@@ -21,6 +21,16 @@
+ from agent.turn_failure_copy import site_copy, stamp_failure
+ 
+ logger = logging.getLogger("agent.conversation_loop")
++
++
++def hard_stop_requested(agent: Any) -> bool:
++    event = getattr(agent, "_hard_interrupt_requested", None)
++    return event is not None and event.is_set() is True
++
++
++def check_hard_stop(agent: Any) -> None:
++    if hard_stop_requested(agent):
++        raise InterruptedError("Hard stop requested")
+ 
+ 
+ def stop_thinking_spinner(agent: Any, thinking_spinner: Any) -> None:
+@@ -72,6 +82,7 @@
+     interrupted: Any,
+ ) -> ApiCallVerdict:
+     """Issue the request (see ``_should_stream`` for the streaming decision)."""
++    check_hard_stop(agent)
+     from hermes_cli.friday_user_scope import check_agent
+     check_agent(agent)
+     response = None
+@@ -89,6 +100,7 @@
+     _use_streaming = _should_stream(agent)
+ 
+     def _perform_api_call(next_api_kwargs):
++        check_hard_stop(agent)
+         if agent.api_mode == "codex_responses":
+             next_api_kwargs = agent._get_transport().preflight_kwargs(
+                 next_api_kwargs, allow_stream=False, is_github_responses=agent._is_copilot_url(),
+@@ -102,6 +114,7 @@
+             runtime, session, _ = relay_runtime.resolve_execution_context(str(agent.session_id or ""))
+             managed = runtime is not None and session is not None and runtime.managed_execution_enabled()
+             reads = [] if managed else read_delivery_candidates(agent, next_api_kwargs, effective_task_id)
++            check_hard_stop(agent)
+             delivered = agent._interruptible_streaming_api_call(
+                 next_api_kwargs, on_first_delta=_stop_spinner
+             )
+@@ -112,6 +125,7 @@
+ 
+         def provider_call(final_kwargs):
+             reads = read_delivery_candidates(agent, final_kwargs, effective_task_id)
++            check_hard_stop(agent)
+             delivered = agent._interruptible_api_call(final_kwargs)
+             if delivered is not None:
+                 accept_read_delivery(agent, reads)
+@@ -165,6 +179,8 @@
+                 bool(agent._pending_redirect) if _redirect_lock is not None
+                 else agent._has_pending_redirect()
+             )
++    # A provider can return while the request worker is being interrupted.
++    check_hard_stop(agent)
+     if _redirect_crossed_response:
+         # Response and redirect can cross threads: discard the now-stale
+         # response and rebuild from the correction rather than lose it.
+diff --git a/agent/turn_api_error.py b/agent/turn_api_error.py
+--- a/agent/turn_api_error.py
++++ b/agent/turn_api_error.py
+@@ -17,6 +17,7 @@
+ 
+ from agent.api_error_summary import is_provider_stream_parse_error
+ from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
++from agent.turn_api_call import hard_stop_requested
+ from agent.turn_overflow import recover_from_overflow
+ from agent.turn_recovery import (
+     _NONRETRYABLE_LABELS, abort_turn_on_interrupt, compute_error_backoff, interruptible_backoff_sleep,
+@@ -83,12 +84,14 @@
+     if isinstance(api_error, RequestBudgetExceeded):
+         return _verdict("return", request_budget_failure(api_error, messages, api_call_count))
+ 
+-    _recovered, active_system_prompt = recover_before_classification(
+-        agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
+-        active_system_prompt=active_system_prompt,
+-    )
+-    if _recovered:
+-        return _verdict("continue")
++    # A real transport failure still goes through classification and error accounting after Stop.
++    if not hard_stop_requested(agent):
++        _recovered, active_system_prompt = recover_before_classification(
++            agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
++            active_system_prompt=active_system_prompt,
++        )
++        if _recovered:
++            return _verdict("continue")
+ 
+     status_code = getattr(api_error, "status_code", None)
+     error_context = agent._extract_api_error_context(api_error)
+@@ -133,12 +136,14 @@
+         reason=classified.reason.value,
+     )
+ 
+-    _recovered, recovered_with_pool = recover_after_classification(
+-        agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,
+-        messages=messages, api_messages=api_messages,
+-    )
+-    if _recovered:
+-        return _verdict("continue")
++    recovered_with_pool = False
++    if not hard_stop_requested(agent):
++        _recovered, recovered_with_pool = recover_after_classification(
++            agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,
++            messages=messages, api_messages=api_messages,
++        )
++        if _recovered:
++            return _verdict("continue")
+ 
+     retry_count += 1
+     elapsed_time = time.time() - api_start_time
+@@ -152,7 +157,7 @@
+         retryable=bool(classified.retryable),
+     )
+ 
+-    if agent._interrupt_requested:
++    if hard_stop_requested(agent) or agent._interrupt_requested:
+         # Preserve a pending redirect: the user is steering, not stopping — rebuild the
+         # turn from the correction instead of aborting.
+         if agent.clear_interrupt(preserve_redirect=True):
+diff --git a/agent/turn_response_check.py b/agent/turn_response_check.py
+--- a/agent/turn_response_check.py
++++ b/agent/turn_response_check.py
+@@ -14,7 +14,7 @@
+ from typing import Any, Dict, Optional
+ 
+ from agent.error_classifier import FailoverReason
+-from agent.turn_api_call import stop_thinking_spinner
++from agent.turn_api_call import check_hard_stop, stop_thinking_spinner
+ from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
+ from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
+ from agent.turn_usage import record_response_usage
+@@ -120,6 +120,7 @@
+ 
+     # Silent stop: the response box / tool messages that follow are more informative.
+     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
++    check_hard_stop(agent)
+ 
+     if not agent.quiet_mode:
+         agent._vprint(f"{agent.log_prefix}⏱️  API call completed in {api_duration:.2f}s")
+@@ -151,6 +152,7 @@
+     finish_reason = _derive_finish_reason(agent, response, messages)
+     from hermes_cli.observability.shared_metrics_harness import record_reply_finish
+     record_reply_finish(agent, response, finish_reason)
++    check_hard_stop(agent)
+ 
+     # HTTP-200 refusals are deterministic: one fallback try, else return the refusal.
+     if finish_reason == "content_filter":
+@@ -266,6 +268,7 @@
+     )
+     # Retry status is buffered and only surfaced if every retry+fallback exhausts.
+     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
++    check_hard_stop(agent)
+ 
+     # Codex reports quota exhaustion as HTTP 200 ``status=failed`` — the SDK never raises, so the
+     # exception path's credential-pool rotation never sees it. Same-provider recovery for the
+diff --git a/agent/turn_response_intake.py b/agent/turn_response_intake.py
+--- a/agent/turn_response_intake.py
++++ b/agent/turn_response_intake.py
+@@ -14,6 +14,7 @@
+ 
+ from agent.provider_projection import splice_provider_projection
+ from agent.trajectory import has_incomplete_scratchpad
++from agent.turn_api_call import check_hard_stop
+ from agent.turn_truncation import (
+     CODEX_FALLBACK_ACTIVATED, continue_codex_incomplete, normalize_response_for_agent, partial_result,
+ )
+@@ -126,7 +127,8 @@
+     effective_task_id: Any, turn_id: Any, active_system_prompt: Any = None,
+ ) -> ResponseIntakeVerdict:
+     """Normalize ``response`` into ``assistant_message`` (str content, never dict/list) and run
+-    the post-response hooks and continuation guards, in the original order."""
++    the post-response hooks and continuation guards."""
++    check_hard_stop(agent)
+     assistant_message = normalize_response_for_agent(agent, response)
+     finish_reason = assistant_message.finish_reason
+ 
+@@ -139,15 +141,12 @@
+     if assistant_message.content is not None and not isinstance(assistant_message.content, str):
+         assistant_message.content = _coerce_content_text(assistant_message.content)
+ 
+-    # Agent-as-provider projection: splice the provider-agent's own tool work in as
+-    # call/result rows before this turn's assistant message; no-op for ordinary providers.
+-    splice_provider_projection(agent, response, messages)
+-
+     _fire_post_api_request_hook(
+         agent, response, assistant_message, finish_reason, api_messages=api_messages,
+         api_call_count=api_call_count, api_duration=api_duration, api_start_time=api_start_time,
+         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
+     )
++    check_hard_stop(agent)
+     from hermes_cli.observability.shared_metrics_harness import record_reply_content
+     record_reply_content(agent, response, assistant_message)
+ 
+@@ -159,6 +158,10 @@
+             agent._vprint(f"{agent.log_prefix}🤖 Assistant: {content[:100]}{'...' if len(content) > 100 else ''}")
+     if content and agent.tool_progress_callback:
+         _relay_thinking(agent, content)
++    check_hard_stop(agent)
++
++    # Stage agent-as-provider tool work after user callbacks have returned.
++    splice_provider_projection(agent, response, messages)
+ 
+     # Incomplete <REASONING_SCRATCHPAD> (opened, never closed): the model ran out of
+     # output tokens mid-reasoning — retry up to 2 times, then save as partial.
+diff --git a/agent/turn_truncation.py b/agent/turn_truncation.py
+--- a/agent/turn_truncation.py
++++ b/agent/turn_truncation.py
+@@ -18,7 +18,7 @@
+ from agent.message_metadata import append_message
+ from agent.message_sanitization import close_interrupted_tool_sequence
+ from agent.repetition_guard import is_repetition_dominated
+-from agent.turn_api_call import stop_thinking_spinner
++from agent.turn_api_call import check_hard_stop, stop_thinking_spinner
+ from agent.turn_failure_copy import content_policy_copy, provider_label_for, site_copy, stamp_failure
+ from agent.turn_retry_state import TurnRetryState
+ from agent.usage_pricing import normalize_usage
+@@ -749,6 +749,7 @@
+         reason=FailoverReason.content_policy_blocked.value,
+     )
+     stop_thinking_spinner(agent, thinking_spinner)
++    check_hard_stop(agent)
+ 
+     if agent._has_pending_fallback():
+         agent._buffer_diagnostic_status("⚠️ Model declined to respond (safety refusal) — trying fallback...")
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -3763,10 +3763,14 @@
+     @records_delivery
+     async def _send_with_retry(
+         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Any = None,
+-        max_retries: int = 2, base_delay: float = 2.0) -> "SendResult":
++        max_retries: int = 2, base_delay: float = 2.0,
++        *, still_current: Optional[Callable[[], bool]] = None,
++    ) -> "SendResult":
+         """Send with exponential-backoff retry on transient network errors; permanent
+         failures fall back to a plain-text send, exhausted retries notify the user."""
+         async def _send(text: str) -> "SendResult":
++            if still_current is not None and not still_current():
++                raise _OrdinaryFifoTextOwnerLost()
+             return await self.send(chat_id=chat_id, content=text, reply_to=reply_to, metadata=metadata)
+ 
+         async def _send_again(previous: "SendResult") -> "Optional[SendResult]":
+@@ -3775,6 +3779,8 @@
+             caller then keeps the partial failure rather than re-sending the already-visible head."""
+             if not self._is_partial_delivery(previous):
+                 return await _send(content)
++            if still_current is not None and not still_current():
++                raise _OrdinaryFifoTextOwnerLost()
+             return await self._resume_partial_send(chat_id, previous, reply_to=reply_to, metadata=metadata)
+ 
+         result = await _send(content)
+@@ -3881,6 +3887,8 @@
+             logger.warning("[%s] Send failed after partial delivery: %s — not re-sending as plain text", self.name, error_str)
+             return result
+         logger.warning("[%s] Send failed: %s — trying plain-text fallback", self.name, error_str)
++        if still_current is not None and not still_current():
++            raise _OrdinaryFifoTextOwnerLost()
+         fallback_result = await self._send_plain_fallback(chat_id, content, reply_to=reply_to, metadata=metadata)
+         if not fallback_result.success:
+             logger.error("[%s] Fallback send also failed: %s", self.name, fallback_result.error)
+@@ -4560,8 +4568,8 @@
+             error = str(getattr(result, "error", "") or "")
+             can_retry = allow_redelivery and telegram_text_no_effect(result)
+             await asyncio.to_thread(mark_failed, obligation_id, error, no_effect=can_retry)
+-            if platform == "telegram" and not can_retry:
+-                return  # ambiguous attempts stay fenced; no timer/reconnect replay
++            if not allow_redelivery or (platform == "telegram" and not can_retry):
++                return  # owner-bound or ambiguous attempts have no timer/reconnect replay
+             if is_reconnect_only(error):
+                 redeliver = getattr(
+                     self.gateway_runner, "_redeliver_failed_obligations_for_platform", None)
+@@ -4655,6 +4663,7 @@
+         reply_to: Optional[str], is_ephemeral_response: bool = False,
+         defer_turn_marker_release: bool = False,
+         ownership: _OrdinaryFifoTextAuthority | None = None,
++        still_current: Optional[Callable[[], bool]] = None,
+     ) -> "tuple[SendResult, BasePlatformAdapter]":
+         """The delivery-ledger bracket every final text goes through, on the CURRENT transport
+         (a reconnect may have replaced this adapter): record the obligation before the send,
+@@ -4670,8 +4679,10 @@
+                     len(text_content), event.source.chat_id)
+         from gateway.delivery_ledger import delivery_acknowledged, telegram_text_send_scope
+         telegram = str(getattr(event.source.platform, "value", event.source.platform)) == "telegram"
+-        owned_record = {"initial_attempting": True} if ownership is not None else {}
++        owned_record = {"initial_attempting": True} if ownership is not None or still_current is not None else {}
+         try:
++            if still_current is not None and not still_current():
++                raise _OrdinaryFifoTextOwnerLost()
+             if ownership is not None:
+                 ownership.require_current(delivery_adapter)
+             obligation_id = await self._record_delivery_obligation(
+@@ -4685,19 +4696,23 @@
+         if obligation_id is not None and not defer_turn_marker_release:
+             await self._release_turn_marker(event)  # the ledger now owns text-only crash recovery
+         try:
++            if still_current is not None and not still_current():
++                raise _OrdinaryFifoTextOwnerLost()
+             if ownership is not None:
+                 ownership.require_current(delivery_adapter)
+                 metadata = {**metadata, "_friday_fifo_text_authority": ownership}
++            options = {"still_current": still_current} if still_current is not None else {}
+             with telegram_text_send_scope(telegram and (obligation_id is not None or ownership is not None)):
+                 result = await delivery_adapter._send_with_retry(
+-                    chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
++                    chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata, **options)
+         except _OrdinaryFifoTextOwnerLost:
+             result = SendResult(success=False, error="delivery_owner_changed", retryable=False)
+         if telegram and obligation_id is not None and getattr(result, "success", False) and not delivery_acknowledged("telegram", result):
+             result = SendResult(success=False, error="delivery_ack_unconfirmed")
+         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
+         if obligation_id is not None:
+-            policy = {"allow_redelivery": False} if ownership is not None else {}
++            revoked = still_current is not None and not still_current()
++            policy = {"allow_redelivery": False} if ownership is not None or revoked else {}
+             await self._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter, **policy)
+         return result, delivery_adapter
+ 
+diff --git a/gateway/run_agent_cache.py b/gateway/run_agent_cache.py
+--- a/gateway/run_agent_cache.py
++++ b/gateway/run_agent_cache.py
+@@ -11,7 +11,7 @@
+ import time
+ from contextlib import nullcontext, suppress
+ from pathlib import Path
+-from typing import TYPE_CHECKING, Any, Dict, List, Optional
++from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+ 
+ from agent.interrupt_compat import _accepts_keyword
+ from gateway.config import Platform
+@@ -499,6 +499,9 @@
+         generation-guarded and would otherwise leave ``/moa`` / ``/model --once`` in force."""
+         self._restore_pending_one_turn_model_override(session_key)
+         generation = self._begin_session_run_generation(session_key)
++        state = self._peek_session_state(session_key)
++        if state is not None:
++            state.conversation.sidecar_notes.clear()
+         if reason:
+             logger.info("Invalidated run generation for %s → %d (%s)", session_key, generation, reason)
+         return generation
+@@ -775,7 +778,9 @@
+                         protected_odt_stop_generation=_generation_at_interrupt)
+         return web_receipt
+ 
+-    async def _refresh_agent_cache_message_count(self, session_key: str, session_id: Optional[str]) -> None:
++    async def _refresh_agent_cache_message_count(
++        self, session_key: str, session_id: Optional[str], *, still_current: Optional[Callable[[], bool]] = None,
++    ) -> None:
+         """Re-baseline a cached agent's stored message_count after THIS turn — the coherence guard
+         rebuilds on mismatch, so without this every turn would rebuild and destroy prompt caching.
+         Only the count is refreshed, only if the same agent is still cached. DB errors leave the
+@@ -789,6 +794,8 @@
+         _cache = getattr(self, "_agent_cache", None)
+         if self._session_db is None or not session_id or not _cache_lock or _cache is None:
+             return
++        with _cache_lock:
++            original = _cache.get(session_key)
+         try:
+             _sess_row = await self._session_db.get_session(session_id)
+             _live = _sess_row.get("message_count", 0) if _sess_row else None
+@@ -798,6 +805,8 @@
+             return
+         with _cache_lock:
+             cached = _cache.get(session_key)
++            if cached is not original or (still_current is not None and not still_current()):
++                return
+             # Only re-baseline a live 3-tuple entry; skip pending sentinels, legacy 2-tuples (they opt
+             # out of the guard), and entries evicted/rebuilt mid-turn. A snapshot taken for a different
+             # session_id (same session_key, different conversation) is a different DB row — leave it.
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -16,7 +16,7 @@
+ from contextlib import suppress
+ from datetime import datetime
+ from pathlib import Path
+-from typing import Any, Dict, Optional, cast
++from typing import Any, Callable, Dict, Optional, cast
+ 
+ from agent.i18n import t
+ from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
+@@ -444,6 +444,7 @@
+         metadata: Optional[Dict[str, Any]] = None, event_message_id: Optional[str] = None,
+         text_already_delivered: bool = False, deliver_media: bool = True, stream_consumer=None,
+         session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
++        still_current: Optional[Callable[[], bool]] = None,
+     ) -> bool:
+         """Deliver a queued response using the normal text+attachment split.
+ 
+@@ -458,6 +459,8 @@
+         must leave the normal completion send as the fallback, or the user gets nothing. A connector
+         DECLINE returns True: that destination is not approved and must not be re-sent."""
+         from gateway.run import _strip_response_attachments_for_direct_send
++        if still_current is not None and not still_current():
++            return False
+         if not text_already_delivered:
+             text_content = _strip_response_attachments_for_direct_send(response, adapter)
+             if text_content:
+@@ -496,9 +499,11 @@
+                     except Exception as _qe:
+                         logger.debug("Queued-lane reconcile edit failed (%s); falling back to send.", _qe)
+                 if not _reconciled:
++                    if still_current is not None and not still_current():
++                        return False
+                     _sent = await self._send_queued_final_text(
+                         adapter, source, text_content, metadata, event_message_id, session_key,
+-                        inbound_message_id)
++                        inbound_message_id, still_current=still_current)
+                     if not getattr(_sent, "success", False):
+                         # The text never landed. Report it undelivered and skip the attachments too:
+                         # the caller's normal completion send replays the whole response (text and
+@@ -506,7 +511,7 @@
+                         return False
+         # Failed turns deliver their (normalized failure) text but must not upload attachments as if
+         # they succeeded — mirrors the ``not agent_result.get("failed")`` completed-turn guard.
+-        if not deliver_media:
++        if not deliver_media or (still_current is not None and not still_current()):
+             return True
+         await self._deliver_media_from_response(
+             response, MessageEvent(text="", source=source, message_id=event_message_id), adapter,
+@@ -518,6 +523,7 @@
+         self, adapter, source: SessionSource, text_content: str, metadata: Optional[Dict[str, Any]],
+         event_message_id: Optional[str], session_key: Optional[str],
+         inbound_message_id: Optional[str] = None,
++        *, still_current: Optional[Callable[[], bool]] = None,
+     ):
+         """Send a queued-lane final through the same ledger bracket as the normal final
+         (``send_final_ledgered``). This lane used to call ``adapter.send`` bare and discard the
+@@ -530,7 +536,8 @@
+         if session_key and isinstance(adapter, BasePlatformAdapter):
+             result, _ = await adapter.send_final_ledgered(
+                 MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
+-                session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id)
++                session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id,
++                still_current=still_current)
+         else:
+             result = await adapter.send(source.chat_id, text_content, metadata=metadata)
+         if not getattr(result, "success", False):
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -19,6 +19,7 @@
+ from agent.i18n import t
+ from agent.session_activity import format_iteration_progress
+ from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
++from concurrent.futures import CancelledError as FutureCancelledError, Future
+ from contextlib import nullcontext, suppress
+ from contextvars import copy_context
+ from hashlib import sha256
+@@ -324,7 +325,9 @@
+         route["request_overrides"] = _deep_merge_request_overrides(base_request_overrides, overrides or {})
+         return route
+ 
+-    def _sync_session_model_from_agent(self, session_id: str, agent: Any) -> None:
++    def _sync_session_model_from_agent(
++        self, session_id: str, agent: Any, *, commit_if: Optional[Callable[[], bool]] = None,
++    ) -> None:
+         """Persist the runtime model/provider a gateway turn actually used (provider fallback can
+         switch them after the row was created). Runs in the ``run_sync`` executor thread, so it
+         uses the sync ``SessionDB`` (``_db``), not the AsyncSessionDB forwarder."""
+@@ -357,7 +360,7 @@
+             if row.get("model") == model and all(gateway_runtime.get(k) == v for k, v in runtime.items()):
+                 return
+             config["gateway_runtime"] = runtime
+-            db.update_session_meta(session_id, json.dumps(config), model=model)
++            db.update_session_meta(session_id, json.dumps(config), model=model, commit_if=commit_if)
+         except Exception:
+             logger.debug("Failed to sync gateway session model metadata", exc_info=True)
+ 
+@@ -2234,14 +2237,12 @@
+         if grounding_note:
+             turn_sidecar_notes.append(grounding_note)
+ 
+-        # Stage the notes (one-shot; consumed in run_sync) AFTER the early-out so an aborted turn
+-        # cannot leak them into the next turn.
+-        if turn_sidecar_notes and session_key:
+-            self._set_pending_turn_sidecar_notes(session_key, turn_sidecar_notes)
+-
+-        # Bind this run generation to the adapter so deferred post-delivery callbacks are released
+-        # by the run that registered them.
+-        self._bind_adapter_run_generation(self._delivery_adapter_for(source), session_key, run_generation)
++        # Preparation above can yield to Stop. Only the current generation may stage one-shot
++        # notes or bind the adapter's post-delivery callbacks to this turn.
++        if self._is_session_run_current(_quick_key, run_generation):
++            if turn_sidecar_notes and session_key:
++                self._set_pending_turn_sidecar_notes(session_key, turn_sidecar_notes)
++            self._bind_adapter_run_generation(self._delivery_adapter_for(source), session_key, run_generation)
+         # Delivery IDs are only unique in their transport namespace. Keyless turns
+         # need their own identity, even when another process writes to this session.
+         import uuid
+@@ -2347,6 +2348,10 @@
+                 _selected_sdk_event=event,
+             )
+             _turn_seconds = time.monotonic() - _turn_started_monotonic
++
++            if isinstance(agent_result, dict) and agent_result.get("_gateway_ownership_revoked"):
++                await self._hmwa_stop_typing_for_turn(event, source)
++                return None
+ 
+             # A queued (/queue) chain answered the LAST message of the chain, so the outer final
+             # send (bracketed by the adapter against this event) must be ledgered under that
+@@ -3438,31 +3443,29 @@
+             with suppress(asyncio.CancelledError):
+                 await stream_task
+ 
+-    async def _run_agent_track_agent(self, turn_ctx: TurnContext) -> None:
+-        """Track this agent as running for the session (interrupt support) once it is created — only
+-        if this run is still current, else leave the newer run's slot alone."""
++    def _run_agent_track_agent(self, turn_ctx: TurnContext, bind_side_effects: Callable[[], None]) -> bool:
++        """Publish a wired agent on the gateway loop before its worker starts the conversation."""
+         session_key, run_generation, agent_holder = turn_ctx.session_key, turn_ctx.run_generation, turn_ctx.agent_holder
+-        while agent_holder[0] is None:
+-            await asyncio.sleep(0.05)
+-        if not session_key:
+-            return
+-        if run_generation is not None and not self._is_session_run_current(session_key, run_generation):
++        if turn_ctx._owns_publication is None or not turn_ctx._owns_publication():
+             logger.info(
+-                "Skipping stale agent promotion for %s — generation %s is no longer current",
++                "Skipping stale agent promotion for %s — generation %s no longer owns publication",
+                 session_key or "", run_generation,
+             )
+-            return
++            return False
++        bind_side_effects()
+         turn_state = self._session_state(session_key).turn
+         turn_state.agent, turn_state.ctx = agent_holder[0], turn_ctx
++        turn_ctx._publication_accepted = True
+         from gateway.ordinary_f04_bridge import observe_context as _f04_context
+         _f04_context(self, turn_ctx)
+         if self._draining:
+             self._update_runtime_status("draining")
++        return True
+ 
+     async def _run_agent_fire_pending_interrupt(
+         self, adapter: Any, agent: Any, source: SessionSource, session_key: str,
+         _interrupt_detected: "asyncio.Event", streaming_tts_consumer_holder: list, *,
+-        log_context: str, log: Callable[[], None],
++        log_context: str, log: Callable[[], None], still_current: Optional[Callable[[], bool]] = None,
+     ) -> None:
+         """Peek the adapter's pending event, transcribe voice, then signal the agent + abort streaming TTS.
+ 
+@@ -3481,6 +3484,8 @@
+                 )
+             elif not pending_text and (getattr(_peek_event, "media_urls", None) or []):
+                 pending_text = _build_media_placeholder(_peek_event)
++        if still_current is not None and not still_current():
++            return
+         log()
+         agent.interrupt(pending_text)
+         _interrupt_detected.set()
+@@ -3506,8 +3511,11 @@
+         streaming_tts_consumer_holder = turn_ctx.streaming_tts_consumer_holder
+         if not session_key:
+             return
++        still_current = turn_ctx._owns_publication or turn_ctx._run_still_current
+         while True:
+             await asyncio.sleep(0.2)
++            if still_current is not None and not still_current():
++                return
+             try:
+                 # Re-resolve the adapter each iteration so reconnects don't leave a stale reference.
+                 _adapter = self._delivery_adapter_for(source)
+@@ -3520,6 +3528,7 @@
+                             _adapter, agent, source, session_key, _interrupt_detected,
+                             streaming_tts_consumer_holder, log_context="Voice-interrupt",
+                             log=lambda: logger.debug("Interrupt detected from adapter, signaling agent..."),
++                            still_current=still_current,
+                         )
+                         break
+             except asyncio.CancelledError:
+@@ -3532,7 +3541,9 @@
+     ) -> None:
+         """Backup interrupt check: if the monitor task died or missed the interrupt, catch it here."""
+         source, session_key = turn_ctx.source, turn_ctx.session_key
+-        if _interrupt_detected.is_set() or not session_key:
++        still_current = turn_ctx._owns_publication or turn_ctx._run_still_current
++        if (_interrupt_detected.is_set() or not session_key
++                or (still_current is not None and not still_current())):
+             return
+         _backup_adapter = self._delivery_adapter_for(source)
+         _backup_agent = turn_ctx.agent_holder[0]
+@@ -3542,7 +3553,7 @@
+             await self._run_agent_fire_pending_interrupt(
+                 _backup_adapter, _backup_agent, source, session_key, _interrupt_detected,
+                 turn_ctx.streaming_tts_consumer_holder,
+-                log_context="Voice-backup-interrupt",
++                log_context="Voice-backup-interrupt", still_current=still_current,
+                 log=lambda: logger.info(
+                     "Backup interrupt detected for session %s (monitor task state: %s)",
+                     session_key, "done" if interrupt_monitor.done() else "running",
+@@ -3606,11 +3617,7 @@
+             agent_timeout=_agent_timeout, agent_warning=_agent_warning, task_id=_turn_task_id,
+             process_baseline=_turn_process_baseline, worker_done=threading.Event(),
+             timeout_fired=threading.Event(), cleanup_lock=threading.Lock(),
+-            is_current=(
+-                (lambda: self._is_session_run_current(session_key, run_generation))
+-                if run_generation is not None
+-                else (lambda: True)
+-            ),
++            is_current=(turn_ctx._owns_publication or self._run_still_current_fn(session_key, run_generation)),
+         )
+ 
+         def _run_sync_with_timeout_lifecycle():
+@@ -3736,9 +3743,13 @@
+         while True:
+             done, _ = await asyncio.wait({worker.executor_task}, timeout=5.0)
+             if done:
+-                # Prefer the real result even if the watchdog fired in the same window (the run already
+-                # persisted its reply).
+-                return worker.executor_task.result()
++                result = worker.executor_task.result()
++                # A worker refused at publication did not run. Keep the existing
++                # timeout diagnosis when the watchdog won before ownership.
++                if (worker.timeout_fired.is_set() and turn_ctx._publish_agent is not None
++                        and not turn_ctx._publication_accepted):
++                    break
++                return result
+             if worker.agent_timeout is not None:
+                 if worker.timeout_fired.is_set():
+                     break
+@@ -3792,13 +3803,15 @@
+         if not _stts.done:
+             _stts.abort("streaming TTS finalisation timeout")
+             await _stts.wait_complete(timeout=2.0)
+-        if _stts.suppress_whole_file and adapter is not None:
++        still_current = turn_ctx._owns_publication or turn_ctx._run_still_current
++        if _stts.suppress_whole_file and adapter is not None and (still_current is None or still_current()):
+             _mark_turn = getattr(adapter, "_mark_streaming_tts_completed_turn", None)
+             if callable(_mark_turn):
+                 _mark_turn(turn_ctx.session_key, turn_ctx.run_generation)
+ 
+     async def _run_agent_drain_pending(
+-        self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str]
++        self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str],
++        *, still_current: Optional[Callable[[], bool]] = None,
+     ) -> Tuple[Any, Optional[str]]:
+         """Dequeue the adapter's pending / interrupt / leftover-steer follow-up as ``(pending_event, pending)``.
+ 
+@@ -3806,6 +3819,8 @@
+         from gateway.run import (
+             _build_media_placeholder, _dequeue_pending_event, _is_control_interrupt_message
+         )
++        if still_current is not None and not still_current():
++            return None, None
+         pending_event = None
+         pending = None
+         defer_adapter_turn = False
+@@ -3863,6 +3878,8 @@
+                         pending_event, adapter, source, _pending_text, log_context="Voice-drain",
+                         metadata={"thread_id": source.thread_id} if source.thread_id else None,
+                     )
++                    if still_current is not None and not still_current():
++                        return None, None
+                     pending = pending or _build_media_placeholder(pending_event)
+                 else:
+                     pending = _pending_text or _build_media_placeholder(pending_event)
+@@ -3942,7 +3959,8 @@
+         self, turn_ctx: TurnContext, adapter: Any, response: Any, result: Any, stream_task: Any,
+     ) -> None:
+         """Deliver the first response before a queued follow-up runs, unless streaming already did."""
+-        if turn_ctx.mute_notification_reply:
++        still_current = turn_ctx._owns_publication or turn_ctx._run_still_current
++        if turn_ctx.mute_notification_reply or (still_current is not None and not still_current()):
+             return
+         session_key = turn_ctx.session_key
+         _sc = turn_ctx.stream_consumer_holder[0]
+@@ -3951,6 +3969,8 @@
+                 await self._await_stream_task(stream_task)
+             except Exception as e:
+                 logger.debug("Stream consumer wait before queued message failed: %s", e)
++        if still_current is not None and not still_current():
++            return
+         # Delivery uses the finalized task result (empty/failure normalization), not raw ``result``.
+         _delivery_result = response if isinstance(response, dict) else (result or {})
+         first_response = _delivery_result.get("final_response", "")
+@@ -3990,6 +4010,7 @@
+                     # The text send records a delivery-ledger obligation under this key, keyed on
+                     # the raw inbound id (the anchor above is only the reply target).
+                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
++                    still_current=still_current,
+                 )
+             except Exception as e:
+                 logger.warning("Failed to send first response before queued message: %s", e)
+@@ -4005,6 +4026,8 @@
+                     # The queued lane already uploaded this response's MEDIA: attachments; without
+                     # this the completion path's already_sent rescan uploads every file twice.
+                     result["media_already_delivered"] = _deliver_media
++        if still_current is not None and not still_current():
++            return
+         # Release deferred bg-review notifications: pop (no double-fire in base.py's finally) and call.
+         _bg_cb = self._pop_post_delivery_callback(adapter, session_key, turn_ctx.run_generation)
+         if callable(_bg_cb):
+@@ -4026,6 +4049,9 @@
+         _interrupt_depth, history, _status_thread_metadata = (
+             turn_ctx._interrupt_depth, turn_ctx.history, turn_ctx._status_thread_metadata,
+         )
++        still_current = turn_ctx._owns_publication or self._run_still_current_fn(session_key, run_generation)
++        if not still_current():
++            return {"_gateway_ownership_revoked": True}
+         logger.debug("Processing pending message: '%s...'", pending[:40])
+ 
+         # Clear the interrupt event so the recursive _run_agent isn't re-interrupted (infinite loop).
+@@ -4055,6 +4081,8 @@
+         # Interrupted: discard the response ("Operation interrupted." is noise).
+         if not result.get("interrupted"):
+             await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
++            if not still_current():
++                return {"_gateway_ownership_revoked": True}
+ 
+         updated_history = result.get("messages", history)
+         next_source, next_message, next_session_key = source, pending, session_key
+@@ -4095,6 +4123,8 @@
+             next_message = await self._prepare_profile_scoped_inbound_message_text(
+                 event=pending_event, source=next_source, history=updated_history, session_key=next_session_key,
+             )
++            if not still_current():
++                return {"_gateway_ownership_revoked": True}
+             if next_message is None:
+                 return result
+             from gateway.run_inbound import strip_discord_triggering_note
+@@ -4111,6 +4141,8 @@
+                 pending_event, next_source, updated_history, store=self.async_session_store,
+                 session_id=session_id, session_key=next_session_key)
+             from gateway.run_attachment_presentation import attachment_grounding_note
++            if not still_current():
++                return {"_gateway_ownership_revoked": True}
+             next_grounding_note = attachment_grounding_note(next_source, session_id, updated_history)
+             if not pending_event.internal:
+                 # A drained human turn re-pins its channel inputs; make them durable like a first turn.
+@@ -4120,6 +4152,9 @@
+             # Event-less interrupt/steer follow-ups continue the effective prompt
+             # of the turn they are recursively following.
+             next_channel_prompt = turn_ctx.channel_prompt
++
++        if not still_current():
++            return {"_gateway_ownership_revoked": True}
+ 
+         # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed.
+         # See #60671.
+@@ -4153,20 +4188,29 @@
+         # different profile's adapter, and only that instance holds the per-message reaction state.
+         from gateway.run_turn_followup_ack import _followup_cancel_outcome, _run_followup_processing_hook
+         _hook_adapter = self._intake_adapter_for(next_source) if pending_event is not None else None
++        if not still_current():
++            return {"_gateway_ownership_revoked": True}
+         await _run_followup_processing_hook(_hook_adapter, pending_event, "on_processing_start")
++        staged_grounding_note = False
+         # The re-baseline sits inside the try: a /stop landing on its DB await must still close the marker
+         # (the helper's own ``except Exception`` does not catch cancellation).
+         try:
+-            await self._refresh_agent_cache_message_count(session_key, session_id)
+-
+-            if ((getattr(pending_event, "metadata", None) or {}).get("hermes_plugin_pinned")
+-                and not await self._plugin_pinned_event_current(pending_event, next_source, session_id=session_id)):
++            if still_current():
++                await self._refresh_agent_cache_message_count(session_key, session_id, still_current=still_current)
++
++            pinned = (getattr(pending_event, "metadata", None) or {}).get("hermes_plugin_pinned")
++            allowed = still_current()
++            if allowed and pinned:
++                allowed = await self._plugin_pinned_event_current(pending_event, next_source, session_id=session_id)
++            if not allowed or not still_current():
++                revoked = not still_current()
+                 await _run_followup_processing_hook(
+                     _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.CANCELLED)
+-                return result
++                return {"_gateway_ownership_revoked": True} if revoked else result
+             if next_grounding_note and next_session_key:
+                 prior_notes = self._consume_pending_turn_sidecar_notes(next_session_key)
+                 self._set_pending_turn_sidecar_notes(next_session_key, [*prior_notes, next_grounding_note])
++                staged_grounding_note = True
+             followup_result = await self._run_agent(
+                 message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
+                 source=next_source, session_id=session_id, session_key=next_session_key,
+@@ -4190,14 +4234,19 @@
+                 _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.FAILURE)
+             raise
+         finally:
+-            if next_grounding_note and next_session_key:
++            if staged_grounding_note:
+                 # If the run aborted before consumption, remove only our exact
+                 # note object; preserve existing or subsequently staged notes.
+                 remaining = self._consume_pending_turn_sidecar_notes(next_session_key)
+                 self._set_pending_turn_sidecar_notes(
+                     next_session_key, [note for note in remaining if note is not next_grounding_note])
++        revoked = isinstance(followup_result, dict) and followup_result.get("_gateway_ownership_revoked")
+         await _run_followup_processing_hook(
+-            _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
++            _hook_adapter, pending_event, "on_processing_complete",
++            ProcessingOutcome.CANCELLED if revoked else ProcessingOutcome.SUCCESS,
++        )
++        if revoked:
++            return followup_result
+         merged = _preserve_queued_followup_history_offset(result, followup_result)
+         # The TERMINAL turn of the chain owns the ledger identity for the outer final send, which
+         # the adapter brackets against the event that OPENED the chain. Without this the terminal
+@@ -4219,7 +4268,7 @@
+ 
+     async def _run_agent_cleanup_turn_tasks(
+         self, turn_ctx: TurnContext, *, progress_task: Any, log_task: Any, interrupt_monitor: "asyncio.Task",
+-        _notify_task: "asyncio.Task", tracking_task: "asyncio.Task", stream_task: Any,
++        _notify_task: "asyncio.Task", stream_task: Any,
+     ) -> None:
+         """``finally`` half of a turn: cancel background tasks, flush stream, release the session slot."""
+         stream_consumer_holder, session_key = turn_ctx.stream_consumer_holder, turn_ctx.session_key
+@@ -4248,15 +4297,12 @@
+             with suppress(Exception):
+                 await _stts_finally.wait_complete(timeout=2.0)
+ 
+-        tracking_task.cancel()
+-        if session_key:
+-            # Release the slot only if this run's generation still owns it (/stop or /new may have
+-            # installed its own state).
++        if session_key and (turn_ctx._owns_publication is None or turn_ctx._owns_publication()):
+             self._release_running_agent_state(session_key, run_generation=turn_ctx.run_generation)
+         if self._draining:
+             self._update_runtime_status("draining")
+ 
+-        for task in (progress_task, log_task, interrupt_monitor, tracking_task, _notify_task):
++        for task in (progress_task, log_task, interrupt_monitor, _notify_task):
+             if task:
+                 try:
+                     await task
+@@ -4589,6 +4635,52 @@
+         _status_thread_metadata = self._run_agent_bind_turn_wiring(
+             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
+         )
++        admitted = run_generation is None or not session_key or _interrupt_depth > 0 or self._is_session_running(session_key)
++        if not admitted or not turn_ctx._run_still_current():
++            return {"_gateway_ownership_revoked": True}
++
++        # Stop and publication run on the same loop. Wait for that loop's ownership decision
++        # before the worker can use the agent. Turn cleanup unblocks a waiting worker on cancellation.
++        publication = Future()
++        worker = None
++        if session_key:
++            turn_slot = self._session_state(session_key).turn
++            turn_slot.publication = publication
++
++            def owns_publication():
++                state = self._peek_session_state(session_key)
++                return (turn_ctx._run_still_current() and state is not None
++                        and state.turn.publication is publication)
++
++            turn_ctx._owns_publication = owns_publication
++            loop = asyncio.get_running_loop()
++            owner_task = asyncio.current_task()
++            publication_context = copy_context()
++
++            def publish_on_loop(bind_side_effects):
++                if publication.set_running_or_notify_cancel():
++                    try:
++                        if worker is None or (owner_task is not None and owner_task.cancelling()):
++                            publication.set_result(False)
++                            return
++                        with worker.cleanup_lock:
++                            accepted = (not worker.timeout_fired.is_set()
++                                        and self._run_agent_track_agent(turn_ctx, bind_side_effects))
++                        publication.set_result(accepted)
++                    except Exception as exc:
++                        publication.set_exception(exc)
++
++            def publish_agent(bind_side_effects):
++                if publication.cancelled():
++                    return False
++                try:
++                    loop.call_soon_threadsafe(publish_on_loop, bind_side_effects, context=publication_context)
++                    return publication.result()
++                except FutureCancelledError:
++                    return False
++
++            turn_ctx._publish_agent = publish_agent
++
+         # Two independent quiet reasons: a muted diagnostic wake (ours) and a scheduled heartbeat.
+         if not (scheduled_heartbeat or turn_ctx.mute_notification_reply):
+             self._run_agent_start_streaming_tts(
+@@ -4601,7 +4693,6 @@
+         log_task = spawn(self._run_agent_write_tool_log(disp.log_queue)) if disp.log_mode_enabled else None
+         # The stream consumer is created inside run_sync; this task polls for it.
+         stream_task = spawn(self._run_agent_stream_consumer_task(turn_ctx.stream_consumer_holder))
+-        tracking_task = spawn(self._run_agent_track_agent(turn_ctx))
+         _interrupt_detected = asyncio.Event()  # shared with backup check
+         interrupt_monitor = spawn(self._run_agent_monitor_for_interrupt(turn_ctx, _interrupt_detected))
+         # Periodic "still working" notifications so the user knows the agent hasn't died.
+@@ -4654,23 +4745,33 @@
+                 turn_ctx._telegram_status.finish(response)
+             if isinstance(response, dict):
+                 response["_notification_reply_muted"] = turn_ctx.mute_notification_reply
++            still_current = turn_ctx._owns_publication or turn_ctx._run_still_current
++            if not still_current():
++                return {"_gateway_ownership_revoked": True}
+             self._run_agent_evict_on_fallback(turn_ctx)
+ 
+             # Interrupted OR queued message (/queue)?
+             result = turn_ctx.result_holder[0]
+             adapter = self._delivery_adapter_for(source)
+             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
+-            pending_event, pending = await self._run_agent_drain_pending(result, adapter, source, session_key)
++            if not still_current():
++                return {"_gateway_ownership_revoked": True}
++            pending_event, pending = await self._run_agent_drain_pending(
++                result, adapter, source, session_key, still_current=still_current,
++            )
++            if not still_current():
++                return {"_gateway_ownership_revoked": True}
+             if pending_event or pending:
+                 return await self._run_agent_queued_followup(
+                     turn_ctx, adapter, pending, pending_event, response, result, stream_task,
+                 )
+         finally:
++            publication.cancel()
+             if turn_ctx._telegram_status is not None:
+                 turn_ctx._telegram_status.finish(response)
+             await self._run_agent_cleanup_turn_tasks(
+                 turn_ctx, progress_task=progress_task, log_task=log_task, interrupt_monitor=interrupt_monitor,
+-                _notify_task=_notify_task, tracking_task=tracking_task, stream_task=stream_task,
++                _notify_task=_notify_task, stream_task=stream_task,
+             )
+ 
+         await self._run_agent_mark_streamed_delivery(response, turn_ctx)
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -859,17 +859,9 @@
+         ctx = self._ctx
+         self._schedule(ctx._status_adapter.send(ctx._status_chat_id, text, metadata=metadata), log_message)
+ 
+-    def _attach_session_title_callback(self, agent, ctx) -> None:
+-        """Wire the platform thread-rename lane onto the agent as `_on_session_title`.
+-
+-        The titler runs in the turn prologue, so attach before the run, not after it.
+-        """
++    def _prepare_session_title_callback(self, agent, ctx):
++        """Resolve the platform rename lane on the worker, where Discord can read SessionDB."""
+         try:
+-            # Gateway auto-title failures are not user-actionable, so never surface them as messages;
+-            # overriding the failure sink keeps CLI on _emit_auxiliary_failure while gateway logs debug.
+-            agent._title_failure_callback = lambda task, exc: logger.debug(
+-                "Gateway auto-title failure suppressed (not user-visible): %s: %s", task, exc,
+-            )
+             session_id = getattr(agent, "session_id", None)
+             runner = self._runner
+             source = runner._recover_discord_auto_thread_source(ctx.source, ctx.session_key)
+@@ -884,11 +876,12 @@
+                 lane = "_schedule_discord_semantic_thread_rename"
+             else:
+                 return
+-            agent._on_session_title = lambda title, title_source: (
++            return lambda title, title_source: (
+                 title_source == "llm" and getattr(runner, lane)(source, session_id, title)
+             )
+         except Exception:
+-            logger.debug("Failed to attach session title callback", exc_info=True)
++            logger.debug("Failed to prepare session title callback", exc_info=True)
++            return None
+ 
+     def _status_callback_sync(self, event_type: str, message: str) -> None:
+         from gateway.run import _prepare_gateway_status_message, _redact_gateway_user_facing_secrets, _send_or_update_status_coro
+@@ -1060,6 +1053,9 @@
+         if not (cache_lock and cache is not None):
+             return out
+         with cache_lock:
++            still_current = ctx._owns_publication or ctx._run_still_current
++            if still_current is not None and not still_current():
++                return out
+             cached = cache.get(ctx.session_key)
+             if not (cached and cached[1] == sig):
+                 return out
+@@ -1172,8 +1168,10 @@
+                 with cache_lock:
+                     # Record the snapshot's session_id with message_count so the cross-process guard
+                     # can skip the meaningless count comparison if the active session_id switches.
+-                    cache[ctx.session_key] = (agent, sig, msg_count, ctx.session_id)
+-                    runner._enforce_agent_cache_cap()
++                    still_current = ctx._owns_publication or ctx._run_still_current
++                    if still_current is None or still_current():
++                        cache[ctx.session_key] = (agent, sig, msg_count, ctx.session_id)
++                        runner._enforce_agent_cache_cap()
+             logger.debug("Created new agent for session %s (sig=%s)", ctx.session_key, sig)
+         return agent, found.reused
+ 
+@@ -1275,19 +1273,20 @@
+         agent.event_callback = ctx._event_callback_sync
+         agent.reasoning_config, agent.service_tier = reasoning_config, runner._service_tier
+         self._merge_turn_request_overrides(agent, turn_route)
+-        # Must-deliver notes for THIS turn ride the current user message (api_content sidecar), never
+-        # the system prompt. Assigned unconditionally so a reused agent never replays a stale note.
+-        agent._gateway_turn_context_notes = "\n\n".join(runner._consume_pending_turn_sidecar_notes(ctx.session_key))
+         agent.background_review_callback, bg_release = self._make_bg_review_callbacks()
+-        # Register the release hook on the adapter so base.py's finally block fires it after the
+-        # main response is delivered.
+-        if ctx._status_adapter and ctx.session_key:
+-            if getattr(type(ctx._status_adapter), "register_post_delivery_callback", None) is not None:
+-                ctx._status_adapter.register_post_delivery_callback(ctx.session_key, bg_release, generation=ctx.run_generation)
+-            else:
+-                pdc = getattr(ctx._status_adapter, "_post_delivery_callbacks", None)
+-                if pdc is not None:
+-                    pdc[ctx.session_key] = bg_release
++
++        def bind_side_effects():
++            # One-shot notes and adapter delivery callbacks belong to the generation published
++            # on the loop. Always reset notes on a reused agent to avoid replaying an older note.
++            agent._gateway_turn_context_notes = "\n\n".join(runner._consume_pending_turn_sidecar_notes(ctx.session_key))
++            if ctx._status_adapter and ctx.session_key:
++                if getattr(type(ctx._status_adapter), "register_post_delivery_callback", None) is not None:
++                    ctx._status_adapter.register_post_delivery_callback(ctx.session_key, bg_release, generation=ctx.run_generation)
++                else:
++                    pdc = getattr(ctx._status_adapter, "_post_delivery_callbacks", None)
++                    if pdc is not None:
++                        pdc[ctx.session_key] = bg_release
++
+         # display.memory_notifications: off | on (generic "💾 Memory updated", default) | verbose.
+         # `display:` present-but-null yields None, not the {} default (same `or {}` guard as
+         # display_config.py / runtime_footer.py).
+@@ -1309,13 +1308,12 @@
+             agent.stream_delta_callback = None
+             agent.interim_assistant_callback = None
+             agent.thinking_progress = False
+-        ctx.agent_holder[0] = agent  # interrupt support
+-        # The titler fires from the turn prologue, so attach the rename lane before the run.
+-        self._attach_session_title_callback(agent, ctx)
+         # Publish turn ownership for /stop, /new, disconnect and shutdown interrupts; older session
+         # processes are outside this baseline and remain alive.
+         agent._gateway_turn_process_task_id, agent._gateway_turn_process_baseline = ctx.process_task_id, ctx.process_baseline
+         ctx.tools_holder[0] = getattr(agent, "tools", None)  # transcript logging
++        ctx.agent_holder[0] = agent  # fully wired for gateway ownership and interruption
++        return bind_side_effects
+ 
+     # ── blocking prompts from the agent thread (approval / clarify) ─────────────────────────
+ 
+@@ -1800,13 +1798,17 @@
+         compacted_in_place = bool(getattr(agent, "_last_compaction_in_place", False)) if agent else False
+         agent_session_id = getattr(agent, 'session_id', ctx.session_id) if agent else ctx.session_id
+         session_was_split = bool(agent and ctx.session_key and agent_session_id != ctx.session_id)
++        offset = 0 if (session_was_split or compacted_in_place) else len(agent_history)
++        still_current = ctx._owns_publication or ctx._run_still_current
++        if still_current is not None and not still_current():
++            return compacted_in_place, agent_session_id, offset
+         if session_was_split:
+             logger.info("Session split detected: %s → %s (compression)", ctx.session_id, agent_session_id)
+             entry = runner.session_store._entries.get(ctx.session_key)
+             persisted = False
+             if entry:
+                 entry_session_id = getattr(entry, "session_id", None)
+-                if not ctx._run_still_current():
++                if still_current is not None and not still_current():
+                     logger.info(
+                         "Skipping session split sync for stale run %s — "
+                         "generation %s is no longer current",
+@@ -1836,11 +1838,10 @@
+                 ):
+                     self._restore_telegram_thread_id_after_split(agent_session_id)
+                 runner._sync_telegram_topic_binding(src, entry, reason="agent-run-compression")
+-        runner._sync_session_model_from_agent(agent_session_id, agent)
+-        # history_offset=0 whenever the agent's message list lost the original history prefix
+-        # (split OR in-place compaction): the returned `messages` is the compacted set, persist all
+-        # of it; slicing past the pre-compaction length would drop everything.
+-        offset = 0 if (session_was_split or compacted_in_place) else len(agent_history)
++        if still_current is None or still_current():
++            runner._sync_session_model_from_agent(agent_session_id, agent, commit_if=still_current)
++        # A split or in-place compaction replaces the history prefix. Offset zero
++        # preserves the entire returned compacted message set.
+         return compacted_in_place, agent_session_id, offset
+ 
+     def _combined_ephemeral_prompt(self) -> str:
+@@ -1956,10 +1957,24 @@
+         agent, reused_cached_agent = self._resolve_turn_agent(
+             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
+         )
+-        if pending_fallback_notice:
+-            # Reuse the in-agent one-shot notice so the pre-agent provider switch is user-visible too.
+-            agent._pending_fallback_notice = pending_fallback_notice
+-        self._wire_turn_agent_callbacks(agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim)
++        title_callback = self._prepare_session_title_callback(agent, ctx)
++
++        def bind_side_effects():
++            if pending_fallback_notice:
++                agent._pending_fallback_notice = pending_fallback_notice
++            agent._title_failure_callback = lambda task, exc: logger.debug(
++                "Gateway auto-title failure suppressed (not user-visible): %s: %s", task, exc,
++            )
++            agent._on_session_title = title_callback
++            bind = self._wire_turn_agent_callbacks(
++                agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim,
++            )
++            bind()
++        if ctx._publish_agent is None:
++            bind_side_effects()
++        elif not ctx._publish_agent(bind_side_effects):
++            return {"final_response": "", "messages": [], "api_calls": 0, "tools": [],
++                    "interrupted": True, "completed": False}
+         agent_history, observed_group_context, history_media_paths = self._load_turn_history(agent, reused_cached_agent)
+         persist_msg, persist_ts = self._prepare_turn_message(agent_history)
+         result = self._run_conversation_with_approval(agent, agent_history, observed_group_context, persist_msg, persist_ts)
+diff --git a/gateway/session_state.py b/gateway/session_state.py
+--- a/gateway/session_state.py
++++ b/gateway/session_state.py
+@@ -24,6 +24,7 @@
+     # redirect re-anchors both to the redirecting message (#115001).
+     event: Any = None
+     ctx: Any = None
++    publication: Any = None  # exact claim for the pending or published executor
+     started_ts: float = 0.0  # 0.0 = not running
+     lease: Any = None  # cross-process active-session slot lease
+     busy_ack_ts: float = 0.0  # debounce; 0.0 = never acked
+@@ -34,7 +35,7 @@
+ 
+     def clear(self) -> None:
+         """Reset the per-turn slot.  The caller pops ``lease`` first to release it."""
+-        self.agent = self.lease = self.event = self.ctx = None
++        self.agent = self.lease = self.event = self.ctx = self.publication = None
+         self.started_ts = self.busy_ack_ts = 0.0
+ 
+ 
+diff --git a/gateway/turn_context.py b/gateway/turn_context.py
+--- a/gateway/turn_context.py
++++ b/gateway/turn_context.py
+@@ -36,6 +36,9 @@
+     repeat_count: list = field(default_factory=lambda: [0])
+     long_tool_hint_fired: list = field(default_factory=lambda: [False])
+     agent_holder: list = field(default_factory=lambda: [None])
++    _publish_agent: Optional[Callable[[Callable[[], None]], bool]] = None
++    _owns_publication: Optional[Callable[[], bool]] = None
++    _publication_accepted: bool = False
+     native_web_turn: list = field(default_factory=lambda: [None])
+     _LONG_TOOL_THRESHOLD_S: float = 30.0
+     _cleanup_progress: bool = False
+diff --git a/hermes_state_sessions.py b/hermes_state_sessions.py
+--- a/hermes_state_sessions.py
++++ b/hermes_state_sessions.py
+@@ -724,13 +724,19 @@
+ 
+     def update_session_meta(
+         self, session_id: str, model_config_json: str, model: Optional[str] = None,
++        *, commit_if: Optional[Callable[[], bool]] = None,
+     ) -> None:
+-        """Update model_config and (COALESCE) optionally model."""
++        """Update model metadata, checking a gateway owner after taking the write transaction."""
+         self.flush_token_counts()  # barrier against queued token deltas — see update_session_model
+-        self._write_sql(
+-            "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
+-            (model_config_json, model, session_id),
+-        )
++
++        def _do(conn):
++            if commit_if is None or commit_if():
++                conn.execute(
++                    "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
++                    (model_config_json, model, session_id),
++                )
++
++        self._execute_write(_do)
+ 
+     def update_system_prompt(self, session_id: str, system_prompt: Optional[str], *, date_ownership: Any = None) -> None:
+         """Store the full assembled system prompt snapshot.
