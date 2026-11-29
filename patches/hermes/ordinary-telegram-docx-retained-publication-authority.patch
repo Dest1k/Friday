@@ -1,0 +1,1279 @@
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -32,7 +32,7 @@
+ from gateway.run_common import _UNSET
+ from gateway.run_inbound_media import (
+     owned_attachment_display_name, owned_attachment_image_reference, owned_attachment_model_path,
+-    rehome_inbound_media,
++    rehome_inbound_media_for_turn,
+ )
+ from gateway.run_plugin_injection import GatewayPluginInjectionMixin
+ from gateway.run_inbound_unauthorized import (
+@@ -44,14 +44,27 @@
+     neutralize_untrusted_inline_text,
+ )
+ from gateway.turn_lease import TurnLeaseTimeoutError
+-from typing import Any, Dict, List, Optional, Tuple
++from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
+ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
+     from gateway.run import GatewayRunner  # noqa: F401
+     from gateway.run_turn_runner import TurnRunner  # noqa: F401
++    from hermes_cli.friday_user_scope import UserScope
+ 
+ # Log-record parity with the origin module.
+ logger = logging.getLogger("gateway.run")
++
++
++_ORDINARY_DOCX_REHOME_SECONDS = 2.0
++
++
++@dataclasses.dataclass(frozen=True)
++class _OrdinaryDocxRehomeOwner:
++    capability: UserScope
++    # Original message id, file id, unique file id, and admitted content digest.
++    attachment: tuple[str, str, str, str]
++    still_current: Callable[[], bool]
++    begin_rehome: Callable[[], float | None]
+ 
+ 
+ def discord_triggering_note(message_id: Any) -> str:
+@@ -1376,6 +1389,119 @@
+         rescued._friday_document_guard = binding
+         event._friday_document_guard = None  # The arriving event is parked; its next dispatch binds afresh.
+ 
++    def _hm_bind_ordinary_docx_rehome(
++        self, event: MessageEvent, source: SessionSource, key: str, generation: int,
++    ) -> _OrdinaryDocxRehomeOwner | None:
++        """Pin the transport owner of the selected direct managed DOCX event."""
++        from gateway.admitted_ingress import admitted_ingress
++        from gateway.platforms.base import SUPPORTED_DOCUMENT_TYPES
++        from gateway.session_identity import identity_of
++        from hermes_cli.friday_user_scope import UserScope
++
++        capability = getattr(source, "_friday_user_scope", None)
++        if (event.source is not source or event.internal or event._ingress_merged
++                or event.message_type != MessageType.DOCUMENT
++                or source.platform != Platform.TELEGRAM or source.chat_type != "dm"
++                or not source.chat_id or source.chat_id != source.user_id
++                or not isinstance(capability, UserScope) or capability.revoked
++                or type(capability.admission_generation) is not int or capability.admission_generation < 1
++                or getattr(event, "_ordinary_dm_ingress_stamp", None) is not None
++                or getattr(event, "_friday_docx_rehome_owner", None) is not None
++                or getattr(event, "_friday_docx_rehome_started", False)):
++            return None
++        raw = event.raw_message
++        document = getattr(raw, "document", None)
++        if document is None:
++            return None
++        docx_mime = SUPPORTED_DOCUMENT_TYPES[".docx"]
++        filename = document.file_name
++        extensionless_docx = (
++            filename and not os.path.splitext(filename)[1]
++            and (document.mime_type or "").lower() == docx_mime
++        )
++
++        claim = self._peek_session_state(key)
++        identity = identity_of(source)
++        transport = self._transport_owner(source)
++        guard_binding = getattr(event, "_friday_document_guard", None)
++        task = asyncio.current_task()
++        if (claim is None or generation < 1 or identity is None or identity.transport_inferred
++                or transport is None or identity.adapter() is not transport[0]
++                or type(guard_binding) is not tuple or len(guard_binding) != 2 or task is None):
++            return None
++        adapter = transport[0]
++        adapter_key, guard = guard_binding
++        if (not isinstance(adapter_key, str) or not adapter_key or not isinstance(guard, asyncio.Event)
++                or adapter._event_session_key(event) != adapter_key):
++            return None
++        bot = adapter._bot
++        route = (source.chat_id, source.user_id, source.thread_id, source.message_id, source.profile)
++        admitted_generation = capability.admission_generation
++
++        def claim_current() -> bool:
++            return (
++                self._peek_session_state(key) is claim
++                and claim.turn.agent is not None and claim.turn.event is event
++                and claim.persistent.run_generation == generation
++                and event.source is source and event.raw_message is raw
++                and raw.document is document and event.message_id == route[3]
++                and not event.internal and not event._ingress_merged
++                and source.platform == Platform.TELEGRAM and source.chat_type == "dm"
++                and (source.chat_id, source.user_id, source.thread_id, source.message_id, source.profile) == route
++                and identity_of(source) is identity and self._transport_owner(source) == transport
++                and getattr(source, "_friday_user_scope", None) is capability
++                and capability.admission_generation == admitted_generation and not capability.revoked
++                and adapter.gateway_runner is self and adapter._bot is bot
++                and getattr(event, "_friday_document_guard", None) is guard_binding
++                and adapter._session_tasks.get(adapter_key) is task and not task.done() and not task.cancelling()
++                and adapter._active_sessions.get(adapter_key) is guard and not guard.is_set()
++            )
++
++        if not claim_current():
++            return None
++        proof = admitted_ingress(event, source, key)
++        if proof is None:
++            return None
++        message = proof["message"]
++        for item in message["media"]:
++            origin = item["origin"]
++            content = item.get("content")
++            cache_docx = Path(item["local_reference"]).suffix.lower() == ".docx"
++            if (origin and content
++                    and (cache_docx or (extensionless_docx and item["mime_type"] == docx_mime))
++                    and origin["message_id"] == message["message_id"]
++                    and origin["file_id"] == document.file_id and origin["file_unique_id"] == document.file_unique_id
++                    and type(content["size_bytes"]) is int and content["size_bytes"] > 0
++                    and re.fullmatch(r"[0-9a-f]{64}", content["sha256"])):
++                attachment = (
++                    message["message_id"], document.file_id, document.file_unique_id, content["sha256"],
++                )
++                break
++        else:
++            return None
++
++        cutoff = None
++
++        def still_current() -> bool:
++            return getattr(event, "_friday_docx_rehome_owner", None) is owner and claim_current()
++
++        def begin_rehome() -> float | None:
++            nonlocal cutoff
++            try:
++                caller = asyncio.current_task()
++            except RuntimeError:
++                return None
++            if caller is not task or not still_current():
++                return None
++            if cutoff is None:
++                cutoff = time.monotonic() + _ORDINARY_DOCX_REHOME_SECONDS
++                event._friday_docx_rehome_started = True
++            return cutoff
++
++        owner = _OrdinaryDocxRehomeOwner(capability, attachment, still_current, begin_rehome)
++        event._friday_docx_rehome_owner = owner
++        return owner
++
+     @atracked("friday-inbound-pending")
+     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
+         """Handle an incoming message from any platform: auth → command check → running-agent
+@@ -1570,6 +1696,7 @@
+             start_reply_clock(source, internal=is_internal)
+         self._persist_active_agents()
+         _run_generation = self._begin_session_run_generation(_quick_key)
++        docx_owner = None
+ 
+         try:
+             if protected_archive:
+@@ -1623,6 +1750,13 @@
+             else:
+                 fifo_delivery = None
+             if not is_internal:  # fail-open plugin consume, inside the claimed slot (#129958)
++                rescued_owner = (
++                    event is not fifo_trigger and dispatch_guard_binding is not None
++                    and getattr(event, "_friday_document_guard", None) is dispatch_guard_binding
++                    and getattr(dispatch_event, "_friday_document_guard", None) is None
++                )
++                if event is dispatch_event or rescued_owner:
++                    docx_owner = self._hm_bind_ordinary_docx_rehome(event, source, _quick_key, _run_generation)
+                 from gateway.run_inbound_consumer import run_post_admission_hook
+                 _consumed, _consumer_reply = await run_post_admission_hook(self, event, source, _quick_key)
+                 if _consumed:
+@@ -1657,6 +1791,8 @@
+                 event._turn_marker_handoff = True
+             return _agent_result
+         finally:
++            if docx_owner is not None and getattr(event, "_friday_docx_rehome_owner", None) is docx_owner:
++                del event._friday_docx_rehome_owner
+             # One-shot restore (/moa, /model --once) must run on EVERY exit path (success,
+             # exception, interrupt); the generation guard makes a displaced turn's finalizer a no-op.
+             if not protected_archive:
+@@ -2074,7 +2210,7 @@
+         follow-up paths so attribution, image enrichment, STT, document notes, reply context and
+         @ references behave the same. Side effect: buffers per-session native image paths when the
+         model supports native vision; the caller consumes that buffer at ``run_conversation``."""
+-        rehome_inbound_media(event)  # before any consumer (vision, STT, document notes) reads media_urls
++        await rehome_inbound_media_for_turn(self, event)
+         _pending_stt_prepared = hasattr(event, "_gateway_pending_stt_text")
+         message_text = (event._gateway_pending_stt_text if _pending_stt_prepared else event.text) or ""
+         # Prefer the caller's resolved session key so this write key matches the consume key at the
+--- a/gateway/run_inbound_consumer.py
++++ b/gateway/run_inbound_consumer.py
+@@ -42,8 +42,8 @@
+             # The normal preprocessing call remains an idempotent recheck.
+             from hermes_cli.friday_user_scope import ordinary_file_scope
+             if ordinary_file_scope() is not None:
+-                from gateway.run_inbound_media import rehome_inbound_media
+-                rehome_inbound_media(event)
++                from gateway.run_inbound_media import rehome_inbound_media_for_turn
++                await rehome_inbound_media_for_turn(runner, event)
+             from gateway.admitted_ingress import admitted_ingress, admitted_ingress_with_telegram_payload
+             from gateway.ordinary_dm_ingress import routed_event, routed_write
+ 
+--- a/gateway/run_inbound_media.py
++++ b/gateway/run_inbound_media.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import logging
+ import hashlib
+ import json
+@@ -9,10 +10,14 @@
+ import re
+ import shutil
+ import stat
++import time
+ import uuid
+-from dataclasses import dataclass
++from contextlib import contextmanager, nullcontext
++from contextvars import Context, copy_context
++from dataclasses import dataclass, field
++from threading import Event
+ from pathlib import Path
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Callable
+ 
+ if TYPE_CHECKING:
+     from gateway.platforms.event import MessageEvent
+@@ -38,6 +43,115 @@
+     sha256: str
+     size_bytes: int
+     source_identity: tuple[int, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class _AttachmentProjection:
++    original_paths: tuple[str, ...]
++    original_text: str | None
++    paths: tuple[str, ...]
++    text: str | None
++    receipts: tuple[tuple[str, dict], ...]
++
++    def apply(self, event, cap):
++        from hermes_cli.friday_user_scope import ScopeDenied
++
++        if tuple(event.media_urls) != self.original_paths or event.text != self.original_text:
++            raise ScopeDenied()
++        event._telegram_media_receipts.update(self.receipts)
++        event.text = self.text
++        event.media_urls = list(self.paths)
++        # This only presents the verified path. It does not grant file access.
++        event._friday_owned_attachment_paths = (cap, frozenset(self.paths))
++
++
++@dataclass(slots=True)
++class _DocxWorkspacePublication:
++    """One publication and its factual outcome, owned by the current admitted event."""
++
++    cutoff: float
++    authorization_context: Context | None
++    check_current: Callable[[], bool]
++    stopped: Event
++    attachment: tuple[str, str, str, str] | None = None
++    attempted: bool = False
++    skipped: bool = False
++    link_attempted: bool = False
++    link_inode: tuple[int, int] | None = None
++    already_present: bool = False
++    parent_synced: bool = False
++    received_created: bool = False
++    directory_synced: bool = False
++    closed: bool = False
++    confirmed: bool = False
++    failure: type[Exception] | None = None
++    event: object | None = None
++    owner: object | None = None
++    evidence: PublishedXLSXInput | None = None
++    directories: tuple[tuple[int, int], tuple[int, int]] | None = None
++    projected_files: tuple[PublishedXLSXInput, ...] = ()
++    file_effects: dict[str, tuple[str, tuple[int, int] | None]] = field(default_factory=dict)
++    verified_files: dict[str, PublishedXLSXInput] = field(default_factory=dict)
++    synced_files: set[str] = field(default_factory=set)
++    projection: _AttachmentProjection | None = None
++
++    def check(self, *, deadline=True):
++        from hermes_cli.friday_user_scope import _ScopeCancelled, _ScopeDeadlineExceeded
++
++        if self.stopped.is_set() or not self.check_current():
++            raise _ScopeCancelled()
++        if deadline and time.monotonic() >= self.cutoff:
++            raise _ScopeDeadlineExceeded()
++
++    @contextmanager
++    def hold(self, event, cap):
++        self.attempted = True
++        self.event, self.owner = event, cap
++        self.check()
++        pending_error = None
++        with cap._retain_workspace_publication(
++            cutoff=self.cutoff, authorization_context=self.authorization_context,
++        ) as check_authority:
++            def check():
++                self.check()
++                check_authority()
++                self.check()
++
++            try:
++                yield check
++            except BaseException as cause:
++                # Native close is a separate observation from the publication.
++                pending_error = cause
++        self.closed = True
++        if pending_error is not None:
++            raise pending_error
++
++    def project(self, event):
++        from hermes_cli.friday_user_scope import ScopeDenied
++
++        if self.event is not event or not self.closed or self.projection is None:
++            raise ScopeDenied()
++        self.check()
++        self.projection.apply(event, self.owner)
++        self.projection = None
++        self.confirmed = True
++
++    def verify(self, event, cap):
++        from hermes_cli.friday_user_scope import ScopeDenied
++
++        if self.event is not event or self.owner is not cap:
++            raise ScopeDenied()
++        if not self.confirmed:
++            raise (self.failure or ScopeDenied)()
++        # The original cutoff covers publication. An already confirmed event
++        # can re-read its pinned bytes under current access without publishing.
++        self.check(deadline=False)
++        if (self.evidence is None or self.directories is None
++                or event.media_urls != [str(evidence.path) for evidence in self.projected_files]
++                or not all(_verify_published_input(cap, evidence, expected_directories=self.directories)
++                           for evidence in self.projected_files)):
++            raise ScopeDenied()
++        self.check(deadline=False)
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -142,10 +256,21 @@
+         os.close(fd)
+ 
+ 
+-def _publish_received(directory, name, data, content, *, capture_path=None, optional_capture=False):
++def _staging_name_matches(directory, name, item):
++    try:
++        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
++    except FileNotFoundError:
++        return False
++    return os.path.samestat(named, os.fstat(item))
++
++
++def _publish_received(directory, name, data, content, *, capture_path=None, optional_capture=False,
++                      private_docx_stage=False, docx_publication=None, primary_docx=False, check_before_link=None):
+     """Publish complete bytes without replacing an existing user file."""
+     from hermes_cli.friday_user_scope import ScopeDenied
+-    temporary = 'incoming_' + uuid.uuid4().hex
++    # The confined reader reserves dot-prefixed names. Keep both names on the same dirfd.
++    prefix = '.friday-docx-' if private_docx_stage else 'incoming_'
++    temporary = prefix + uuid.uuid4().hex
+     item = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600, dir_fd=directory)
+     try:
+@@ -154,13 +279,33 @@
+                 stream.write(data)
+                 stream.flush()
+                 os.fsync(stream.fileno())
++            if private_docx_stage:
++                _owned(os.fstat(item))
++                if not _staging_name_matches(directory, temporary, item):
++                    raise ScopeDenied()
++            if docx_publication is not None:
++                staged_inode = _directory_identity(os.fstat(item))
++                check_before_link()
++                docx_publication.file_effects[name] = ("attempted", staged_inode)
++                if primary_docx:
++                    docx_publication.link_attempted = True
+             created = True
+             try:
+                 os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+             except FileExistsError:
+                 created = False
++                if docx_publication is not None:
++                    docx_publication.file_effects[name] = ('existing', None)
++                    if primary_docx:
++                        docx_publication.already_present = True
++            else:
++                if docx_publication is not None:
++                    docx_publication.file_effects[name] = ("linked", staged_inode)
++                    if primary_docx:
++                        docx_publication.link_inode = staged_inode
+         finally:
+-            os.unlink(temporary, dir_fd=directory)
++            if not private_docx_stage or _staging_name_matches(directory, temporary, item):
++                os.unlink(temporary, dir_fd=directory)
+         # Also verifies an existing deterministic name on retries; never trust an
+         # existing pathname just because its name contains a digest.
+         verified = _verified_bytes(directory, (name,), content, capture_path=capture_path,
+@@ -173,7 +318,18 @@
+                 if not optional_capture:
+                     raise
+                 verified = None
++        if docx_publication is not None and verified is not None:
++            docx_publication.verified_files[name] = verified
++        if primary_docx:
++            docx_publication.evidence = verified
+         os.fsync(directory)
++        if docx_publication is not None:
++            docx_publication.synced_files.add(name)
++        if primary_docx:
++            docx_publication.directory_synced = True
++            if not created:
++                # An unproved existing file is a fact, not a receipt for this event.
++                raise ScopeDenied()
+         if capture_path is not None and verified is not None:
+             return verified, created
+     finally:
+@@ -289,7 +445,8 @@
+         return False
+ 
+ 
+-def _rehome_user_attachments(event, cap):
++def _rehome_user_attachments(event, cap, *, docx_publication=None, require_docx_owner=False,
++                             defer_docx_projection=False):
+     """Admitted native Telegram bytes become ordinary files in this user's home.
+ 
+     Native ingress is captured before changing media paths. Both its SDK-bound
+@@ -302,6 +459,9 @@
+     from gateway.session_identity import identity_of
+     from hermes_cli.friday_user_scope import ScopeDenied, _same_scope, _workspace_directory
+     from hermes_constants import get_routing_process_hermes_home
++    if docx_publication is not None and docx_publication.attempted:
++        docx_publication.verify(event, cap)
++        return
+     source = event.source
+     if getattr(event, '_friday_own_quote_refused', False):
+         raise ScopeDenied()
+@@ -350,11 +510,14 @@
+     original_name = getattr(document, 'file_name', None)
+     declared_mime = getattr(document, 'mime_type', None)
+     docx_mime = SUPPORTED_DOCUMENT_TYPES['.docx']
++    ordinary_direct = (
++        source.chat_type == 'dm' and message['chat_id'] == message['user_id']
++        and getattr(event, '_ordinary_dm_ingress_stamp', None) is None
++    )
+     extensionless_docx = (
+-        source.chat_type == 'dm' and message['chat_id'] == message['user_id']
+-        and isinstance(original_name, str) and original_name and not os.path.splitext(original_name)[1]
++        ordinary_direct and isinstance(original_name, str) and original_name
++        and not os.path.splitext(original_name)[1]
+         and isinstance(declared_mime, str) and declared_mime.lower() == docx_mime
+-        and getattr(event, '_ordinary_dm_ingress_stamp', None) is None
+     )
+     staged = []
+     for raw, item in zip(paths, media):
+@@ -454,98 +617,139 @@
+     # Supplemental observation cannot prevent the ordinary attachment from being admitted.
+     optional_capture = (capture_c06 or capture_docx or capture_d16 or capture_rtf or capture_odt
+                         or observe_pdf or (capture_xlsx and not capture_s14))
++
++    def matches_direct_docx(index):
++        origin = staged[index][4]['origin']
++        return (
++            ordinary_direct and not event.internal and not event._ingress_merged
++            and document is not None and event.message_type.value == 'document'
++            and media[index]['mime_type'] == docx_mime
++            and origin['message_id'] == message['message_id']
++            and origin['file_id'] == document.file_id and origin['file_unique_id'] == document.file_unique_id
++        )
++
++    direct = [index for index in range(len(staged)) if matches_direct_docx(index)]
++    direct_docx = [index for index in direct if staged[index][1].suffix == '.docx']
++    if require_docx_owner and direct_docx and docx_publication is None:
++        raise ScopeDenied()
++    if docx_publication is not None and docx_publication.attachment is not None:
++        if len(direct) != 1:
++            raise ScopeDenied()
++        selected, = direct
++        receipt = staged[selected][4]
++        origin = receipt['origin']
++        attachment = (origin['message_id'], origin['file_id'], origin['file_unique_id'],
++                      receipt['content']['sha256'])
++        if attachment != docx_publication.attachment:
++            raise ScopeDenied()
++        # Keep the existing fallback for verified plain bytes with a misleading
++        # MIME and extensionless display name. No other loss of the target may
++        # route the publication to the generic writer.
++        if not direct_docx and (not extensionless_docx or Path(staged[selected][0]).parent == received):
++            if not docx_publication.skipped:
++                raise ScopeDenied()
++
++    guarded = docx_publication if direct_docx else None
++    primary = None
++    if guarded is not None:
++        if len(direct_docx) != 1 or guarded.skipped:
++            raise ScopeDenied()
++        primary, = direct_docx
++    elif docx_publication is not None:
++        docx_publication.skipped = True
++        if defer_docx_projection:
++            return
+     published_input = None
++    scoped_files = []
+     directories = None
+-    cap.check()
+-    root_fd = _workspace_directory(cap)
+-    try:
++    scope = guarded.hold(event, cap) if guarded is not None else nullcontext(cap.check)
++    with scope as check:
++        check()
++        root_fd = _workspace_directory(cap)
+         try:
+-            os.mkdir('received', mode=0o700, dir_fd=root_fd)
+-        except FileExistsError:
+-            pass
+-        received_fd = os.open('received', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+-        try:
+-            _owned(os.fstat(received_fd), directory=True)
+-            for _, destination, data, content, _ in staged:
+-                cap.check()
+-                published_input = _publish_received(
+-                    received_fd, destination.name, data, content,
+-                    capture_path=destination if capture_xlsx or optional_capture else None,
+-                    optional_capture=optional_capture,
+-                )
+-            cap.check()
+-            # Do not publish a path for a directory exchanged during the copy.
+-            current_fd = _absolute_directory(received)
+             try:
+-                actual, pinned = os.fstat(current_fd), os.fstat(received_fd)
+-                if (actual.st_dev, actual.st_ino) != (pinned.st_dev, pinned.st_ino):
+-                    raise ScopeDenied()
++                os.mkdir('received', mode=0o700, dir_fd=root_fd)
++            except FileExistsError:
++                pass
++            else:
++                if guarded is not None:
++                    guarded.received_created = True
++                    os.fsync(root_fd)
++                    guarded.parent_synced = True
++            received_fd = os.open('received', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
++            try:
++                received_info = os.fstat(received_fd)
++                _owned(received_info, directory=True)
++                if guarded is not None:
++                    guarded.directories = (_directory_identity(os.fstat(root_fd)),
++                                           _directory_identity(received_info))
++                for index, (_, destination, data, content, _) in enumerate(staged):
++                    check()
++                    published_input = _publish_received(
++                        received_fd, destination.name, data, content,
++                        capture_path=destination if guarded is not None or capture_xlsx or optional_capture else None,
++                        optional_capture=optional_capture, private_docx_stage=index in direct_docx,
++                        docx_publication=guarded, primary_docx=index == primary,
++                        check_before_link=check if guarded is not None else None,
++                    )
++                    if guarded is not None:
++                        if published_input is None:
++                            raise ScopeDenied()
++                        scoped_files.append(published_input[0])
++                check()
++                # Do not publish a path for a directory exchanged during the copy.
++                current_fd = _absolute_directory(received)
++                try:
++                    actual, pinned = os.fstat(current_fd), os.fstat(received_fd)
++                    if (actual.st_dev, actual.st_ino) != (pinned.st_dev, pinned.st_ino):
++                        raise ScopeDenied()
++                finally:
++                    os.close(current_fd)
++                if published_input is not None:
++                    try:
++                        current_workspace = _workspace_directory(cap)
++                        try:
++                            named_workspace = os.stat(workspace, follow_symlinks=False)
++                            workspace_info = os.fstat(root_fd)
++                            if (not os.path.samestat(workspace_info, os.fstat(current_workspace))
++                                    or not os.path.samestat(workspace_info, named_workspace)):
++                                raise ScopeDenied()
++                            if guarded is not None:
++                                for evidence in scoped_files:
++                                    leaf = os.stat(evidence.path.name, dir_fd=received_fd, follow_symlinks=False)
++                                    if _file_identity(leaf) != evidence.source_identity:
++                                        raise ScopeDenied()
++                                check()
++                            if (guarded is not None or capture_docx or capture_d16 or capture_rtf
++                                    or capture_odt or observe_pdf or capture_c06):
++                                directories = (_directory_identity(workspace_info), _directory_identity(pinned))
++                        finally:
++                            os.close(current_workspace)
++                    except OSError:
++                        if not optional_capture:
++                            raise
++                        published_input = None
+             finally:
+-                os.close(current_fd)
+-            if published_input is not None:
+-                try:
+-                    current_workspace = _workspace_directory(cap)
+-                    try:
+-                        named_workspace = os.stat(workspace, follow_symlinks=False)
+-                        workspace_info = os.fstat(root_fd)
+-                        if (not os.path.samestat(workspace_info, os.fstat(current_workspace))
+-                                or not os.path.samestat(workspace_info, named_workspace)):
+-                            raise ScopeDenied()
+-                        if capture_docx or capture_d16 or capture_rtf or capture_odt or observe_pdf or capture_c06:
+-                            directories = (_directory_identity(workspace_info), _directory_identity(pinned))
+-                    finally:
+-                        os.close(current_workspace)
+-                except OSError:
+-                    if not optional_capture:
+-                        raise
+-                    published_input = None
++                os.close(received_fd)
+         finally:
+-            os.close(received_fd)
+-    finally:
+-        os.close(root_fd)
++            os.close(root_fd)
++    if guarded is not None:
++        guarded.check()
++        if published_input is None or directories is None or not guarded.directory_synced:
++            raise ScopeDenied()
++        if guarded.directories != directories:
++            raise ScopeDenied()
++        guarded.projected_files = tuple(scoped_files)
++        guarded.projection = _attachment_projection(event, staged, workspace, message)
++        if not defer_docx_projection:
++            guarded.project(event)
++        return
++
+     # Host-only F04 evidence consumes the exact immutable values just verified
+     # above. It never opens a receipt path or changes ordinary presentation.
+     from gateway.ordinary_f04_bridge import capture_verified_ingress
+     capture_verified_ingress(event, proof, staged)
+-    rewritten = []
+-    for index, (raw, destination, _, _, receipt) in enumerate(staged):
+-        rewritten.append(str(destination))
+-        # Keep the origin receipt too. Remapping a verified byte copy lets the
+-        # native producer prove this same event on an idempotent second call.
+-        retained_receipt = {'origin': dict(receipt['origin']), 'content': dict(receipt['content'])}
+-        photo_selection = receipt.get('selected_photo')
+-        if isinstance(photo_selection, dict):
+-            # Preserve the host-only getFile witness across early re-home.
+-            retained_receipt['selected_photo'] = dict(photo_selection)
+-        presentation = receipt.get('presentation')
+-        if isinstance(presentation, dict):
+-            retained_presentation = {}
+-            original_filename = presentation.get('original_filename')
+-            if isinstance(original_filename, str):
+-                retained_presentation['original_filename'] = original_filename
+-            delivery = presentation.get('telegram_delivery')
+-            if delivery in ('photo', 'document'):
+-                retained_presentation['telegram_delivery'] = delivery
+-            if retained_presentation:
+-                retained_receipt['presentation'] = retained_presentation
+-        event._telegram_media_receipts[str(destination)] = retained_receipt
+-        if not event.text:
+-            continue
+-        mime = event.media_types[index] if index < len(event.media_types) else None
+-        if not (mime or "").lower().startswith("image/"):
+-            event.text = event.text.replace(raw, str(destination))
+-        elif receipt['origin']['message_id'] == message.get('reply_to_message_id'):
+-            # Telegram only appends this terminal note for a cached replied-to
+-            # image. Keep the authored text and every other path literal intact.
+-            note = event.text.rsplit("\n\n", 1)[-1]
+-            note_suffix = f"' saved at: {raw}]"
+-            if note.startswith("[Replied-to image '") and note.endswith(note_suffix):
+-                relative = destination.relative_to(workspace).as_posix()
+-                event.text = event.text.removesuffix(note_suffix) + f"' saved at: {relative}]"
+-    event.media_urls = rewritten
+-    # Presentation-only provenance from the verified copy above. Media paths
+-    # and byte receipts keep their absolute identity; this grants no file access.
+-    event._friday_owned_attachment_paths = (cap, frozenset(rewritten))
++    _attachment_projection(event, staged, workspace, message).apply(event, cap)
+     if early_pdf:
+         raw, destination, _, _, _ = staged[0]
+         original = None
+@@ -605,6 +809,47 @@
+         event._friday_published_xlsx_input = None
+ 
+ 
++def _attachment_projection(event, staged, workspace, message):
++    rewritten = []
++    retained = []
++    text = event.text
++    for index, (raw, destination, _, _, receipt) in enumerate(staged):
++        rewritten.append(str(destination))
++        # Keep the origin receipt too. Remapping a verified byte copy lets the
++        # native producer prove this same event on an idempotent second call.
++        retained_receipt = {'origin': dict(receipt['origin']), 'content': dict(receipt['content'])}
++        photo_selection = receipt.get('selected_photo')
++        if isinstance(photo_selection, dict):
++            # Preserve the host-only getFile witness across early re-home.
++            retained_receipt['selected_photo'] = dict(photo_selection)
++        presentation = receipt.get('presentation')
++        if isinstance(presentation, dict):
++            retained_presentation = {}
++            original_filename = presentation.get('original_filename')
++            if isinstance(original_filename, str):
++                retained_presentation['original_filename'] = original_filename
++            delivery = presentation.get('telegram_delivery')
++            if delivery in ('photo', 'document'):
++                retained_presentation['telegram_delivery'] = delivery
++            if retained_presentation:
++                retained_receipt['presentation'] = retained_presentation
++        retained.append((str(destination), retained_receipt))
++        if not text:
++            continue
++        mime = event.media_types[index] if index < len(event.media_types) else None
++        if not (mime or "").lower().startswith("image/"):
++            text = text.replace(raw, str(destination))
++        elif receipt['origin']['message_id'] == message.get('reply_to_message_id'):
++            # Telegram only appends this terminal note for a cached replied-to
++            # image. Keep the authored text and every other path literal intact.
++            note = text.rsplit("\n\n", 1)[-1]
++            note_suffix = f"' saved at: {raw}]"
++            if note.startswith("[Replied-to image '") and note.endswith(note_suffix):
++                relative = destination.relative_to(workspace).as_posix()
++                text = text.removesuffix(note_suffix) + f"' saved at: {relative}]"
++    return _AttachmentProjection(tuple(event.media_urls), event.text, tuple(rewritten), text, tuple(retained))
++
++
+ def _directory_identity(info):
+     return info.st_dev, info.st_ino
+ 
+@@ -876,7 +1121,96 @@
+     return relative
+ 
+ 
+-def rehome_inbound_media(event: MessageEvent) -> None:
++async def rehome_inbound_media_for_turn(runner, event: MessageEvent) -> None:
++    """Share the original managed DOCX publication across the two turn consumers."""
++    from gateway.run_inbound import _OrdinaryDocxRehomeOwner
++    from hermes_cli.friday_user_scope import (
++        ScopeDenied, _ScopeCancelled, _ScopePrivacyUnavailable, ordinary_file_scope, policy,
++    )
++
++    owner = getattr(event, '_friday_docx_rehome_owner', None)
++    publication = getattr(event, '_friday_docx_workspace_publication', None)
++    if owner is None:
++        if publication is not None or getattr(event, '_friday_docx_rehome_started', False):
++            raise ScopeDenied()
++        rehome_inbound_media(event, require_docx_owner=True)
++        return
++    if type(owner) is not _OrdinaryDocxRehomeOwner:
++        raise ScopeDenied()
++    cutoff = owner.begin_rehome()
++    if cutoff is None:
++        raise _ScopeCancelled()
++    if publication is None:
++        publication = _DocxWorkspacePublication(cutoff, None, owner.still_current, Event(), owner.attachment)
++        event._friday_docx_workspace_publication = publication
++    elif (type(publication) is not _DocxWorkspacePublication
++          or publication.check_current is not owner.still_current or publication.cutoff != cutoff
++          or publication.attachment != owner.attachment):
++        raise ScopeDenied()
++
++    def run():
++        if publication.failure is not None and not publication.confirmed:
++            raise publication.failure()
++        if publication.skipped:
++            return
++        if ordinary_file_scope() is not owner.capability:
++            raise ScopeDenied()
++        if not (publication.attempted or publication.skipped):
++            publication.check()
++
++            def capture_configuration():
++                if policy(owner.capability.authorization_home) is None:
++                    raise ScopeDenied()
++                return copy_context()
++
++            try:
++                publication.authorization_context = runner._under_authorization_profile(
++                    event.source, capture_configuration,
++                )
++            except Exception:  # health: allow BLE001 -- Do not expose configuration errors or credentials.
++                publication.failure = _ScopePrivacyUnavailable
++                raise _ScopePrivacyUnavailable() from None
++        try:
++            rehome_inbound_media(
++                event, docx_publication=publication, require_docx_owner=True, defer_docx_projection=True,
++            )
++        finally:
++            publication.authorization_context = None
++
++    worker = asyncio.create_task(asyncio.to_thread(run))
++    try:
++        await asyncio.shield(worker)
++    except asyncio.CancelledError:
++        publication.stopped.set()
++        # The worker owns descriptors and can have crossed link. Wait for its
++        # cooperative stop and recorded result before the turn gives up custody.
++        while not worker.done():
++            try:
++                await asyncio.shield(worker)
++            except asyncio.CancelledError:
++                continue
++            except Exception:
++                break
++        if worker.done() and not worker.cancelled():
++            worker.exception()
++        publication.projection = None
++        raise
++    if not owner.still_current():
++        publication.projection = None
++        raise _ScopeCancelled()
++    if publication.skipped:
++        rehome_inbound_media(event, require_docx_owner=True)
++    elif publication.projection is not None:
++        try:
++            publication.project(event)
++        except ScopeDenied as cause:
++            publication.failure = type(cause)
++            publication.projection = None
++            raise
++
++
++def rehome_inbound_media(event: MessageEvent, *, docx_publication=None, require_docx_owner=False,
++                         defer_docx_projection=False) -> None:
+     """Move adapter-cached attachments into the ACTIVE profile's ``cache/`` and repoint the event.
+ 
+     An authenticated ordinary user instead receives verified, private workspace
+@@ -889,16 +1223,34 @@
+     routed scope at the shared preprocessing choke point (every adapter, every media kind); a no-op
+     when the active home is the launch home, and idempotent (a moved entry is no longer under it).
+     """
+-    if not event.media_urls:
++    from hermes_cli.friday_user_scope import (
++        ScopeDenied, _ScopeCancelled, _ScopeDeadlineExceeded, _ScopePrivacyUnavailable, ordinary_file_scope,
++    )
++    if docx_publication is not None and type(docx_publication) is not _DocxWorkspacePublication:
++        raise ScopeDenied()
++    if not event.media_urls and not (docx_publication is not None and docx_publication.attempted):
+         return
+-    from hermes_cli.friday_user_scope import ordinary_file_scope, ScopeDenied
+     cap = ordinary_file_scope()
+     if cap is not None:
+         try:
+-            _rehome_user_attachments(event, cap)
++            _rehome_user_attachments(
++                event, cap, docx_publication=docx_publication, require_docx_owner=require_docx_owner,
++                defer_docx_projection=defer_docx_projection,
++            )
++        except ScopeDenied as cause:
++            if docx_publication is not None and docx_publication.attempted and not docx_publication.confirmed:
++                kind = type(cause)
++                docx_publication.failure = kind if kind in (
++                    _ScopeCancelled, _ScopeDeadlineExceeded, _ScopePrivacyUnavailable,
++                ) else ScopeDenied
++            raise
+         except (OSError, ValueError, TypeError, KeyError, AttributeError):
++            if docx_publication is not None and docx_publication.attempted and not docx_publication.confirmed:
++                docx_publication.failure = ScopeDenied
+             raise ScopeDenied() from None
+         return
++    if docx_publication is not None and docx_publication.attempted:
++        raise ScopeDenied()
+     from hermes_constants import get_hermes_home, get_routing_process_hermes_home, hermes_home_key
+     active, launch = Path(get_hermes_home()), Path(get_routing_process_hermes_home())
+     if hermes_home_key(active) == hermes_home_key(launch):
+--- a/hermes_cli/friday_native_state.py
++++ b/hermes_cli/friday_native_state.py
+@@ -119,15 +119,27 @@
+ 
+ 
+ class RetainedStateTransaction:
+-    def __init__(self, state, *, cutoff, lock_deadline, lock_budget):
+-        from hermes_cli.plugins_state import _thread_state_lock, _PLUGIN_STATE_LOCKS_GUARD, _PLUGIN_STATE_LOCKS
++    """Hold native state for one synchronous operation.
++
++    Strict reads require a provisioned Friday store and the original cutoff.
++    The existing state remains pinned until the context closes.
++    """
++
++    def __init__(self, state, *, cutoff, lock_deadline, lock_budget, strict_existing=False):
++        from hermes_cli.plugins_state import (
++            LockAcquisitionBudget, _thread_state_lock, _PLUGIN_STATE_LOCKS_GUARD, _PLUGIN_STATE_LOCKS,
++        )
++
++        if type(strict_existing) is not bool:
++            raise ValueError("strict_existing must be a boolean")
+         self.state = state
+         self.cutoff = cutoff
+         self.lock_deadline = lock_deadline
+         self.lock_budget = lock_budget
+-        self.directory = Path(state.data_dir)
++        self.strict_existing = strict_existing
++        if not strict_existing:
++            self.directory = self._state_directory()
+         self.namespace = state._data_namespace
+-        self.path = self.directory / "state.json"
+         self.dirfd = self.lockfd = self.oldfd = self.newfd = None
+         self.stage = "BEFORE_OPEN"
+         self.replaced = False
+@@ -142,7 +154,6 @@
+         self.final_generation = None
+         self.final_encoded = None
+         self._thread_state_lock = _thread_state_lock
+-        from hermes_cli.plugins_state import LockAcquisitionBudget
+         for value in (cutoff, lock_deadline):
+             if value is not None and (type(value) not in (float, int) or not math.isfinite(value)):
+                 raise ValueError("native cutoff must be a finite original monotonic timestamp")
+@@ -151,17 +162,28 @@
+ 
+         if os.name != "posix":
+             raise RuntimeError("native_commit_POSIX_required")
++        if strict_existing:
++            if cutoff is None:
++                raise ValueError("strict native state requires the original cutoff")
++            if time.monotonic() >= cutoff:
++                raise TimeoutError("original_native_store_cutoff")
++            self.lock_deadline = cutoff if lock_deadline is None else min(cutoff, lock_deadline)
++            self.directory = self._state_directory()
++        self.path = self.directory / "state.json"
+         if not self.directory.is_absolute() or self.directory.resolve() != self.directory:
+             raise PermissionError("native_directory_alias_refused")
+-        with _thread_state_lock(_PLUGIN_STATE_LOCKS_GUARD, lock_deadline, lock_budget):
++        with _thread_state_lock(_PLUGIN_STATE_LOCKS_GUARD, self.lock_deadline, lock_budget):
+             self.thread_lock = _PLUGIN_STATE_LOCKS.setdefault(
+                 str(self.path.with_name(".state.json.lock").resolve(strict=False)),
+                 __import__("threading").RLock())
+ 
++    def _state_directory(self):
++        return Path(self.state.directory_storage_readonly if self.strict_existing else self.state.data_dir)
++
+     def check(self):
+         if self.cutoff is not None and time.monotonic() >= self.cutoff:
+             raise TimeoutError("original_native_store_cutoff")
+-        if self.state._data_namespace != self.namespace or Path(self.state.data_dir) != self.directory:
++        if self.state._data_namespace != self.namespace or self._state_directory() != self.directory:
+             raise PermissionError("native_namespace_changed")
+         if self.dirfd is not None:
+             now = os.stat(self.directory, follow_symlinks=False)
+@@ -173,6 +195,44 @@
+             _private(info, 0o600)
+             if identity(info) != self.facts["lock_inode"]:
+                 raise PermissionError("native_lock_inode_changed")
++        if self.strict_existing and "previous_signature" in self.facts:
++            self._check_previous_state(self.facts["previous_signature"])
++
++    def _check_previous_state(self, signature):
++        opened = os.fstat(self.oldfd)
++        named = os.stat("state.json", dir_fd=self.dirfd, follow_symlinks=False)
++        _private(opened, 0o600)
++        _private(named, 0o600)
++        if _state_signature(opened) != signature or _state_signature(named) != signature:
++            raise PermissionError("native_state_inode_changed")
++
++    def _read_previous_state(self):
++        from hermes_cli.plugins_state import _decode_storage
++
++        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
++        if self.strict_existing:
++            flags |= os.O_NONBLOCK
++        try:
++            self.oldfd = os.open("state.json", flags, dir_fd=self.dirfd)
++        except FileNotFoundError:
++            if self.strict_existing:
++                raise
++            self.data = {}
++            self.facts["previous_inode"] = None
++            return
++        before = os.fstat(self.oldfd)
++        _private(before, 0o600)
++        raw = self.read_exact(self.oldfd, self.state.quota_bytes)
++        signature = _state_signature(before)
++        self._check_previous_state(signature)
++        if before.st_size != len(raw):
++            raise PermissionError("native_state_inode_changed")
++        self.data = _decode_storage(raw, strict_json=self.strict_existing)
++        if type(self.data) is not dict:
++            raise ValueError("native_state_root_not_object")
++        self.facts["previous_inode"] = identity(before)
++        self.facts["previous_signature"] = signature
++        self.facts["previous_sha256"] = hashlib.sha256(raw).hexdigest()
+ 
+     def __enter__(self):
+         from hermes_cli.plugins_state import _acquisition_scope, _lock_remaining
+@@ -180,11 +240,15 @@
+         self.thread_scope.__enter__()
+         try:
+             self.check()
+-            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
++            if self.strict_existing:
++                lock_flags = os.O_RDONLY | os.O_NONBLOCK
++            else:
++                self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
++                lock_flags = os.O_RDWR | os.O_CREAT
+             self.dirfd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+             di = os.fstat(self.dirfd); _private(di, 0o700, True)
+             self.facts["directory"] = identity(di)
+-            self.lockfd = os.open(".state.json.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
++            self.lockfd = os.open(".state.json.lock", lock_flags | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                   0o600, dir_fd=self.dirfd)
+             li = os.fstat(self.lockfd); _private(li, 0o600)
+             self.facts["lock_inode"] = identity(li)
+@@ -192,10 +256,13 @@
+             current = (self.facts["directory"], self.facts["lock_inode"])
+             if old is not None and old != current:
+                 raise PermissionError("native_birth_namespace_or_lock_changed")
+-            self.state._native_namespaces[str(self.directory)] = current
++            if not self.strict_existing:
++                self.state._native_namespaces[str(self.directory)] = current
+             with _acquisition_scope(self.lock_deadline, self.lock_budget) as acquire_end:
+                 while True:
+                     self.check()
++                    if self.strict_existing:
++                        _lock_remaining(acquire_end)
+                     try:
+                         fcntl.flock(self.lockfd, fcntl.LOCK_EX | (fcntl.LOCK_NB if acquire_end is not None else 0))
+                         break
+@@ -206,25 +273,7 @@
+             self.stage = "LOCKED"
+             self.check()
+             self.storage_inventory()
+-            try:
+-                self.oldfd = os.open("state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.dirfd)
+-            except FileNotFoundError:
+-                self.data = {}
+-                self.facts["previous_inode"] = None
+-            else:
+-                oi = os.fstat(self.oldfd); _private(oi, 0o600)
+-                raw = self.read_exact(self.oldfd, self.state.quota_bytes)
+-                oi_after = os.fstat(self.oldfd)
+-                named = os.stat("state.json", dir_fd=self.dirfd, follow_symlinks=False)
+-                if (_state_signature(named) != _state_signature(oi)
+-                        or _state_signature(oi_after) != _state_signature(oi) or oi_after.st_size != len(raw)):
+-                    raise PermissionError("native_state_inode_changed")
+-                self.data = json.loads(raw.decode("utf-8-sig"))
+-                if type(self.data) is not dict:
+-                    raise ValueError("native_state_root_not_object")
+-                self.facts["previous_inode"] = identity(oi)
+-                self.facts["previous_signature"] = _state_signature(oi)
+-                self.facts["previous_sha256"] = hashlib.sha256(raw).hexdigest()
++            self._read_previous_state()
+             meta = self.data.get(META, {"schema": META, "generation": 0})
+             if (type(meta) is not dict or set(meta) != {"schema", "generation"}
+                     or meta["schema"] != META or type(meta["generation"]) is not int
+@@ -304,6 +353,8 @@
+         return history_names, history_bytes
+ 
+     def journal(self, kind, body, *, exact_readback=False):
++        if self.strict_existing:
++            raise PermissionError("strict native state is read-only")
+         self.check()
+         if kind not in {"unknown", "candidate"} or type(body) is not bytes or len(body) > MAX_JOURNAL:
+             raise ValueError("native_journal_schema_or_quota")
+@@ -371,6 +422,8 @@
+ 
+     def replace(self, key, value, *, expected_value=None, compare=False, journals=(),
+                 ingress_payloads=None, ordinary_receipt_selection: str | None = None):
++        if self.strict_existing:
++            raise PermissionError("strict native state is read-only")
+         self.check()
+         if ingress_payloads is not None and (
+                 type(self) is not RetainedStateTransaction or self.state._plugin_id != "friday_rework"
+@@ -500,6 +553,11 @@
+     def __exit__(self, kind, error, traceback):
+         if error is not None:
+             self.primary = error
++        elif self.strict_existing:
++            try:
++                self.check()
++            except BaseException as exc:
++                self.primary = exc
+         # A failed temporary write remains private uncertain evidence; never
+         # unlink a pathname after closure or turn rename visibility into success.
+         self._close()
+--- a/hermes_cli/friday_user_scope.py
++++ b/hermes_cli/friday_user_scope.py
+@@ -5,13 +5,14 @@
+ This source seam does not authorize installation or workers/network execution.
+ """
+ from contextlib import contextmanager, asynccontextmanager
+-from contextvars import ContextVar
++from contextvars import Context, ContextVar
+ from dataclasses import dataclass, field
+ import hashlib
+ import json
+ import os
+ from pathlib import Path
+ import stat
++from threading import current_thread
+ 
+ from hermes_cli.friday_product_access import principal_id, profile_name, text
+ 
+@@ -219,6 +220,9 @@
+         return _ScopePrivacyUnavailable() if self._revoked_after_privacy_failure else ScopeDenied()
+ 
+     def check(self):
++        return self._check_access()
++
++    def _check_access(self, read_locked_access=None):
+         # Revocation is sticky for this retained capability; a later enable does
+         # not resume an old turn/job or reset any existing task budget.
+         try:
+@@ -234,7 +238,8 @@
+                 raise ScopeDenied()
+             from hermes_cli.friday_product_access import current_access, access_policy
+             with authority(self.authorization_home):
+-                access = current_access()['users'].get(self.key)
++                read_access = current_access if read_locked_access is None else read_locked_access
++                access = read_access()['users'].get(self.key)
+                 accounts = access_policy()['accounts']
+             if (not access or access['enabled'] is not True
+                     or type(self.admission_generation) is not int or self.admission_generation < 1
+@@ -265,6 +270,81 @@
+             return self
+         except Exception as cause:  # health: allow BLE001 -- Revoke on any authority failure; config/plugin exceptions may contain secrets.
+             raise self._revoke(cause) from None
++
++    @contextmanager
++    def _retain_workspace_publication(self, *, cutoff, authorization_context):
++        """Protect a synchronous Telegram publication using this admitted scope."""
++        from hermes_cli.config import current_config_storage_cached, require_current_config_storage_cached
++        from hermes_cli.friday_native_state import NativeCommitUncertain, RetainedStateTransaction
++        from hermes_cli.friday_product_access import KEY, validate_access
++        from hermes_cli.plugins_state import PluginState
++        from hermes_constants import get_hermes_home
++
++        if (type(self) is not UserScope or self.principal[0] != 'telegram'
++                or _CURRENT.get() is not self or get_hermes_home() != self.home
++                or type(authorization_context) is not Context):
++            raise ScopeDenied()
++        worker = (os.getpid(), current_thread())
++        config_path = self.authorization_home / 'config.yaml'
++        pending_error = None
++        active = True
++        with authority(self.authorization_home):
++            try:
++                config = authorization_context.run(current_config_storage_cached, config_path)
++            except (OSError, ValueError):
++                raise _ScopePrivacyUnavailable() from None
++
++            try:
++                with RetainedStateTransaction(
++                    PluginState('friday_rework'), cutoff=cutoff, lock_deadline=None,
++                    lock_budget=None, strict_existing=True,
++                ) as transaction:
++                    def read_locked_access():
++                        return validate_access(transaction.data.get(KEY))
++
++                    def check_config():
++                        with require_current_config_storage_cached(config_path):
++                            with authority(self.home):
++                                self._check_access(read_locked_access)
++                            if current_config_storage_cached(config_path) is not config:
++                                raise self._revoke(_ScopePrivacyUnavailable())
++
++                    def check():
++                        if (not active or (os.getpid(), current_thread()) != worker
++                                or _CURRENT.get() is not self or get_hermes_home() != self.home):
++                            raise ScopeDenied()
++                        with authority(self.authorization_home):
++                            try:
++                                transaction.check()
++                                authorization_context.run(check_config)
++                                transaction.check()
++                            except TimeoutError:
++                                raise _ScopeDeadlineExceeded() from None
++                            except ScopeDenied:
++                                raise
++                            except Exception as cause:  # health: allow BLE001 -- Close on authority or storage drift.
++                                raise self._revoke(cause) from None
++                        return self
++
++                    with authority(self.home):
++                        try:
++                            check()
++                            yield check
++                        except BaseException as cause:
++                            # Let native close check its own custody instead of
++                            # reporting an ordinary caller exception as a write.
++                            pending_error = cause
++                        finally:
++                            active = False
++            except Exception as cause:  # health: allow BLE001 -- Preserve scope's closed failure vocabulary.
++                if pending_error is not None and not isinstance(pending_error, Exception):
++                    raise pending_error from _ScopePrivacyUnavailable()
++                primary = cause.primary if isinstance(cause, NativeCommitUncertain) else cause
++                if isinstance(primary, TimeoutError):
++                    raise _ScopeDeadlineExceeded() from None
++                raise self._revoke(primary) from None
++        if pending_error is not None:
++            raise pending_error
+ 
+     def _require_owner_identity(self, owner, ingress):
+         self.check()
+--- a/hermes_cli/plugins_state.py
++++ b/hermes_cli/plugins_state.py
+@@ -11,7 +11,7 @@
+ import stat
+ import threading
+ import time
+-from contextlib import contextmanager, nullcontext
++from contextlib import contextmanager
+ from pathlib import Path
+ from typing import Any, Dict, Mapping
+ 
+@@ -141,8 +141,13 @@
+             self._acquiring = False
+ 
+ 
++@contextmanager
+ def _acquisition_scope(deadline, budget):
+-    return budget.acquiring() if budget is not None else nullcontext(deadline)
++    if budget is None:
++        yield deadline
++    else:
++        with budget.acquiring() as budget_deadline:
++            yield budget_deadline if deadline is None else min(deadline, budget_deadline)
+ 
+ 
+ def _lock_remaining(deadline):
+@@ -300,6 +305,14 @@
+     raise ValueError("invalid_storage_readonly_constant")
+ 
+ 
++def _decode_storage(raw: bytes, *, strict_json: bool):
++    value = raw.decode("utf-8-sig")
++    if strict_json:
++        return json.loads(value, object_pairs_hook=_unique_storage_object,
++                          parse_constant=_invalid_storage_constant)
++    return json.loads(value)
++
++
+ class PluginState:
+     """Atomic, quota-bounded JSON key/value state owned by one plugin."""
+ 
+@@ -374,13 +387,6 @@
+ 
+         def signature(info):
+             return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+-
+-        def decode(raw):
+-            value = raw.decode("utf-8-sig")
+-            if strict_json:
+-                return json.loads(value, object_pairs_hook=_unique_storage_object,
+-                                  parse_constant=_invalid_storage_constant)
+-            return json.loads(value)
+ 
+         def decoded_result(data, raw, directory_info, lock_info, file_info):
+             if with_identity:
+@@ -442,7 +448,7 @@
+                                 if len(raw) > self.quota_bytes:
+                                     raise ValueError("storage_readonly_state_quota")
+                                 if not decode_after_unlock:
+-                                    data = decode(raw)
++                                    data = _decode_storage(raw, strict_json=strict_json)
+                                 after = os.fstat(statefd); private(after)
+                                 linked = os.stat("state.json", dir_fd=dirfd, follow_symlinks=False); private(linked)
+                                 if signature(before) != signature(after) or signature(after) != signature(linked):
+@@ -471,7 +477,7 @@
+ 
+         # Descriptor checks above bind the exact bytes; these matching named
+         # identities detect drift during off-lock validation.
+-        data = decode(raw)
++        data = _decode_storage(raw, strict_json=strict_json)
+         if not isinstance(data, dict):
+             raise ValueError("storage_readonly_state_root_not_object")
+         result = decoded_result(data, raw, di, li, after)
