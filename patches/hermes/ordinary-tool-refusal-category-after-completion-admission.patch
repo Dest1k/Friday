@@ -1,0 +1,429 @@
+--- a/agent/terminal_approval_batch.py
++++ b/agent/terminal_approval_batch.py
+@@ -279,7 +279,7 @@
+ 
+     def is_terminal(call):
+         pc = _parse_tool_call(agent, call, flatten_probe=True)
+-        return pc.name == "terminal" and pc.parse_error is None
++        return pc.name == "terminal" and pc.rejection is None
+ 
+     for _, run in groupby(calls, key=is_terminal):
+         yield list(run)
+@@ -298,7 +298,7 @@
+     # Never prepare across a nonterminal barrier; leave mixed segments and
+     # malformed calls with the established sequential path.
+     ids = [pc.ref(task_id).call_id for pc in parsed]
+-    if (any(pc.name != "terminal" or pc.parse_error is not None for pc in parsed)
++    if (any(pc.name != "terminal" or pc.rejection is not None for pc in parsed)
+             or not all(ids) or len(set(ids)) != len(ids)):
+         yield
+         return
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -166,7 +166,18 @@
+     so ``except Exception`` handlers in the middleware chain can't swallow it."""
+ 
+ 
+-def _parse_tool_arguments(raw_arguments: Any) -> tuple[dict, Optional[str]]:
++@dataclass(frozen=True)
++class _EarlyToolRejection:
++    result: str
++    error_type: str
++    error_message: str
++
++
++_INVALID_TOOL_ARGUMENTS = "invalid_tool_arguments"
++_INVALID_TOOL_ARGUMENTS_MESSAGE = "Tool arguments must be a valid JSON object"
++
++
++def _parse_tool_arguments(raw_arguments: Any) -> tuple[dict, _EarlyToolRejection | None]:
+     """Parse model-emitted arguments without repairing or coercing them."""
+     try:
+         arguments = json.loads(raw_arguments)
+@@ -174,9 +185,13 @@
+         arguments = None
+     if isinstance(arguments, dict):
+         return arguments, None
+-    return {}, json.dumps(
+-        {"error": "Invalid tool arguments", "message": "Tool arguments must be a valid JSON object; tool was not executed."},
+-        ensure_ascii=False,
++    return {}, _EarlyToolRejection(
++        json.dumps(
++            {"error": "Invalid tool arguments", "message": f"{_INVALID_TOOL_ARGUMENTS_MESSAGE}; tool was not executed."},
++            ensure_ascii=False,
++        ),
++        _INVALID_TOOL_ARGUMENTS,
++        _INVALID_TOOL_ARGUMENTS_MESSAGE,
+     )
+ 
+ 
+@@ -310,10 +325,10 @@
+         )
+         return result
+ 
+-    def emit_invalid_arguments(self, agent, result: str) -> None:
++    def emit_early_rejection(self, agent, rejection: _EarlyToolRejection) -> None:
+         self.emit_post(
+-            agent, result, trace=[],
+-            status="error", error_type="invalid_tool_arguments", error_message="Tool arguments must be a valid JSON object",
++            agent, rejection.result, trace=[], status="error",
++            error_type=rejection.error_type, error_message=rejection.error_message,
+         )
+ 
+ 
+@@ -452,7 +467,7 @@
+     name: str
+     args: dict
+     middleware_trace: list
+-    parse_error: Optional[str]
++    rejection: _EarlyToolRejection | None
+     scope_block: Optional[str]
+ 
+     def ref(self, task_id: str) -> _ToolCallRef:
+@@ -461,18 +476,25 @@
+ 
+ def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _ParsedCall:
+     name = _canonical_tool_name(tool_call.function.name)
+-    args, parse_error = _parse_tool_arguments(tool_call.function.arguments)
+-    scope_block = None
+-    if parse_error is None:
+-        from hermes_cli.friday_user_scope import guard_tool, check_agent, ScopeDenied, ordinary_tool_error_json
+-        try:
+-            check_agent(agent)
+-            guard_tool(name, args)
+-        except ScopeDenied as cause:
+-            return _ParsedCall(tool_call, name, args, [], ordinary_tool_error_json("product_user_scope_refused", cause=cause) or "product_user_scope_refused", None)
+-    if parse_error is None:
+-        name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
+-    return _ParsedCall(tool_call, name, args, [], parse_error, scope_block)
++    args, rejection = _parse_tool_arguments(tool_call.function.arguments)
++    if rejection is not None:
++        return _ParsedCall(tool_call, name, args, [], rejection, None)
++
++    from hermes_cli.friday_user_scope import (
++        PUBLIC_TOOL_REFUSAL_COPY, ScopeArgumentError, ScopeDenied, check_agent, guard_tool,
++        ordinary_tool_error_json, scope_denial_error_type,
++    )
++    try:
++        check_agent(agent)
++        guard_tool(name, args)
++    except ScopeDenied as cause:
++        code = "product_user_scope_refused"
++        result = ordinary_tool_error_json(code, cause=cause) or code
++        message = "Invalid tool arguments." if isinstance(cause, ScopeArgumentError) else PUBLIC_TOOL_REFUSAL_COPY
++        return _ParsedCall(tool_call, name, args, [], _EarlyToolRejection(result, scope_denial_error_type(cause), message), None)
++
++    name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
++    return _ParsedCall(tool_call, name, args, [], None, scope_block)
+ 
+ 
+ @dataclass
+@@ -1497,8 +1519,8 @@
+         self.timeout_s = timeout_s
+         self.results: list[Optional[_ToolOutcome]] = [None] * len(parsed_calls)
+         for i, pc in enumerate(parsed_calls):
+-            if pc.parse_error is not None:
+-                self.results[i] = _ToolOutcome(pc.ref(effective_task_id), pc.parse_error, 0.0, True, True)
++            if pc.rejection is not None:
++                self.results[i] = _ToolOutcome(pc.ref(effective_task_id), pc.rejection.result, 0.0, True, True)
+         self.gate = _StartOrderGate(_start_order_gate_timeout(timeout_s))
+         self.authorization_gate = _ConcurrentToolAuthorizationGate()
+         self.timed_out_indices: set[int] = set()
+@@ -1675,7 +1697,7 @@
+ 
+     def run(self) -> None:
+         """Dispatch the runnable calls on a daemon pool and wait for the batch."""
+-        runnable = [i for i, pc in enumerate(self.parsed_calls) if pc.parse_error is None]
++        runnable = [i for i, pc in enumerate(self.parsed_calls) if pc.rejection is None]
+         if not runnable:
+             return
+         deadline = time.monotonic() + self.timeout_s if self.timeout_s is not None else None
+@@ -1737,8 +1759,8 @@
+             # Blocked after middleware/terminal hooks is not a proof that the
+             # whole call had no effects. Preserve unknown for that boundary.
+             effect_disposition = "unknown" if blocked else None
+-            if pc.parse_error is not None:
+-                ref.emit_invalid_arguments(agent, r.result)
++            if pc.rejection is not None:
++                ref.emit_early_rejection(agent, pc.rejection)
+         committed = _commit_tool_result(
+             agent, messages, ref, function_result,
+             budget=budget, tool_duration=tool_duration, is_error=is_error, blocked=blocked,
+@@ -1940,11 +1962,11 @@
+     return _append_skipped_tool_results(agent, messages, remaining, effective_task_id, **skip_kwargs)
+ 
+ 
+-def _append_invalid_arguments_result(agent, messages: list, ref: _ToolCallRef, parse_error: str) -> bool:
+-    """Emit + append the parse-error result for a call whose arguments were not a JSON object."""
+-    ref.emit_invalid_arguments(agent, parse_error)
+-    messages.append(make_tool_result_message(ref.name, parse_error, ref.call_id, effect_disposition="unknown"))
+-    return _flush_session_db_after_tool_progress(agent, messages, stage=f"invalid tool arguments {ref.name}")
++def _append_early_rejection_result(agent, messages: list, ref: _ToolCallRef, rejection: _EarlyToolRejection) -> bool:
++    """Publish a terminal observation and a conservative result without dispatching."""
++    ref.emit_early_rejection(agent, rejection)
++    messages.append(make_tool_result_message(ref.name, rejection.result, ref.call_id, effect_disposition="unknown"))
++    return _flush_session_db_after_tool_progress(agent, messages, stage=f"early tool rejection {ref.name}")
+ 
+ 
+ def _run_sequential_call(
+@@ -2084,12 +2106,12 @@
+     with caller_scope:
+         pc = _parse_tool_call(agent, tool_call, flatten_probe=True)
+         ref = pc.ref(effective_task_id)
+-        if pc.parse_error is not None:
++        if pc.rejection is not None:
+             from hermes_cli.friday_cli_caller import publish_original, CallerUnconfirmed
+             with publish_original(agent, ref.call_id) as span:
+-                if not _append_invalid_arguments_result(agent, messages, ref, pc.parse_error):
++                if not _append_early_rejection_result(agent, messages, ref, pc.rejection):
+                     if span is not None:
+-                        raise CallerUnconfirmed("invalid_arguments_canonical_flush_FAILED")
++                        raise CallerUnconfirmed("early_tool_rejection_canonical_flush_FAILED")
+                     return False
+             return True
+     
+--- a/hermes_cli/friday_user_scope.py
++++ b/hermes_cli/friday_user_scope.py
+@@ -6,7 +6,7 @@
+ """
+ from contextlib import contextmanager, asynccontextmanager
+ from contextvars import ContextVar
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ import hashlib
+ import json
+ import os
+@@ -73,6 +73,18 @@
+         super().__init__('product_user_scope_refused')
+ 
+ 
++class _ScopeCancelled(ScopeDenied):
++    pass
++
++
++class _ScopeDeadlineExceeded(ScopeDenied):
++    pass
++
++
++class _ScopePrivacyUnavailable(ScopeDenied):
++    pass
++
++
+ class ScopeArgumentError(ScopeDenied):
+     """Known pure input validation failure; all unhandled consumers still deny.
+ 
+@@ -106,6 +118,19 @@
+             **({'hint': self.hint} | self.feedback))
+ 
+ 
++def scope_denial_error_type(cause):
++    """Closed diagnostic classification for a pre-dispatch ScopeDenied."""
++    if isinstance(cause, ScopeArgumentError):
++        return 'invalid_tool_arguments'
++    if isinstance(cause, _ScopeCancelled):
++        return 'user_interrupt'
++    if isinstance(cause, _ScopeDeadlineExceeded):
++        return 'tool_timeout'
++    if isinstance(cause, _ScopePrivacyUnavailable):
++        return 'privacy_boundary_unavailable'
++    return 'product_user_scope_refused'
++
++
+ def _owner_uid():
+     """Refuse unsupported owner verification; names cannot prove numeric ownership."""
+     getuid = getattr(os, 'getuid', None)
+@@ -181,10 +206,17 @@
+     directory_identity: tuple
+     admission_generation: int = None
+     revoked: bool = False
++    _revoked_after_privacy_failure: bool = field(default=False, init=False, repr=False, compare=False)
+ 
+     @property
+     def key(self):
+         return principal_id(*self.principal)
++
++    def _revoke(self, cause):
++        self.revoked = True
++        if isinstance(cause, _ScopePrivacyUnavailable) or not isinstance(cause, ScopeDenied):
++            self._revoked_after_privacy_failure = True
++        return _ScopePrivacyUnavailable() if self._revoked_after_privacy_failure else ScopeDenied()
+ 
+     def check(self):
+         # Revocation is sticky for this retained capability; a later enable does
+@@ -231,9 +263,8 @@
+                 if (self.home / name).exists() or (self.home / name).is_symlink():
+                     _private(self.home / name)
+             return self
+-        except Exception:  # health: allow BLE001 -- Revoke on any authority failure; config/plugin exceptions may contain secrets.
+-            self.revoked = True
+-            raise ScopeDenied() from None
++        except Exception as cause:  # health: allow BLE001 -- Revoke on any authority failure; config/plugin exceptions may contain secrets.
++            raise self._revoke(cause) from None
+ 
+     def _require_owner_identity(self, owner, ingress):
+         self.check()
+@@ -603,17 +634,17 @@
+             or not delegation_visible(delegated.get('authority'))):
+         raise ScopeDenied()
+     if delegated.get('cancelled') is True:
+-        raise ScopeDenied()
++        raise _ScopeCancelled()
+     parent = delegated['parent']
+     check_agent(parent)
+     hard = getattr(parent, '_hard_interrupt_requested', None)
+     if (getattr(parent, '_interrupt_requested', False)
+             or (hard is not None and hard.is_set())):
+         delegated['cancelled'] = True
+-        raise ScopeDenied()
++        raise _ScopeCancelled()
+     deadline = delegated['deadline']
+     if deadline is not None and time.monotonic() >= deadline:
+-        raise ScopeDenied()
++        raise _ScopeDeadlineExceeded()
+ 
+ 
+ @contextmanager
+@@ -745,9 +776,8 @@
+     try:
+         connection.execute('PRAGMA query_only=ON')
+         _check_database_rows(cap, connection)
+-    except (ScopeDenied, sqlite3.Error, ValueError, TypeError, AttributeError):
+-        cap.revoked = True
+-        raise ScopeDenied() from None
++    except (ScopeDenied, sqlite3.Error, ValueError, TypeError, AttributeError) as cause:
++        raise cap._revoke(cause) from None
+     finally:
+         connection.close()
+ 
+@@ -770,9 +800,8 @@
+                     or account != {'schema': 'friday.account_origin.v1', 'platform': cap.principal[0],
+                                    'transport_profile': cap.principal[1], 'account_id': cap.principal[2]}):
+                 raise ScopeDenied()
+-    except (ScopeDenied, ValueError, TypeError, AttributeError):
+-        cap.revoked = True
+-        raise ScopeDenied() from None
++    except (ScopeDenied, ValueError, TypeError, AttributeError) as cause:
++        raise cap._revoke(cause) from None
+ 
+ 
+ def provision_new_home(authorization_home, binding, native_config, *, publish=True, verify=None):
+--- a/hermes_cli/observability/shared_metrics_contract.py
++++ b/hermes_cli/observability/shared_metrics_contract.py
+@@ -1592,7 +1592,8 @@
+ }
+ _TOOL_ERROR_TYPES = {
+     **dict.fromkeys(("keyboard_interrupt", "tool_interrupted", "user_interrupt"), "interrupted"),
+-    "invalid_tool_arguments": "invalid_arguments", "thread_missing_result": "exception",
++    "invalid_tool_arguments": "invalid_arguments", "product_user_scope_refused": "blocked",
++    "thread_missing_result": "exception",
+     "tool_error": "tool_error", "tool_result_contract": "contract_violation",
+     "tool_timeout": "timeout",
+ }
+--- a/tests/agent/test_privacy_effect_semantics.py
++++ b/tests/agent/test_privacy_effect_semantics.py
+@@ -232,10 +232,11 @@
+ def test_native_no_dispatch_branches_and_return_sidecar_are_exact(native):
+     ns = dict(make_tool_result_message=lambda name, content, cid, **kw:
+         dict(role='tool', tool_name=name, content=content, tool_call_id=cid, **kw),
+-        _ToolCallRef=object, _flush_session_db_after_tool_progress=lambda *a,**kw:True)
+-    execute(nodes('agent/tool_executor.py', ['_append_invalid_arguments_result']), ns)
++        _ToolCallRef=object, _EarlyToolRejection=object, _flush_session_db_after_tool_progress=lambda *a,**kw:True)
++    execute(nodes('agent/tool_executor.py', ['_append_early_rejection_result']), ns)
+     rows=[]
+-    ns['_append_invalid_arguments_result'](NS(), rows, NS(name='write_file',call_id='c',emit_invalid_arguments=lambda *a:None), 'invalid')
++    ns['_append_early_rejection_result'](NS(), rows,
++        NS(name='write_file',call_id='c',emit_early_rejection=lambda *a:None), NS(result='refusal'))
+     assert native['classifier']([call()]+rows)  # terminal hook already ran
+     finalizer=nodes('agent/turn_finalizer.py',['finalize_turn'])[0]
+     update=next(n for n in ast.walk(finalizer) if isinstance(n,ast.Call)
+--- a/tests/agent/test_run_agent.py
++++ b/tests/agent/test_run_agent.py
+@@ -14,7 +14,7 @@
+ from logging.handlers import RotatingFileHandler
+ from pathlib import Path
+ from types import SimpleNamespace
+-from unittest.mock import AsyncMock, MagicMock, patch
++from unittest.mock import AsyncMock, MagicMock, call as mock_call, patch
+ 
+ import pytest
+ from agent.codex_responses_adapter import _normalize_codex_response
+@@ -1701,6 +1701,79 @@
+         assert post_call["tool_call_id"] == "c1"
+         assert post_call["status"] == "error"
+         assert post_call["error_type"] == "invalid_tool_arguments"
++
++    @pytest.mark.parametrize("executor", ["_execute_tool_calls_sequential", "_execute_tool_calls_concurrent"])
++    @pytest.mark.parametrize(
++        ("case", "private_type", "metric_class"),
++        [
++            ("authority", "product_user_scope_refused", "blocked"),
++            ("cancelled", "user_interrupt", "interrupted"),
++            ("parent_cancelled", "user_interrupt", "interrupted"),
++            ("deadline", "tool_timeout", "timeout"),
++            ("privacy", "privacy_boundary_unavailable", "exception"),
++            ("validation", "invalid_tool_arguments", "invalid_arguments"),
++        ],
++    )
++    def test_early_scope_diagnostic_is_private_and_never_dispatches(
++        self, agent, monkeypatch, caplog, executor, case, private_type, metric_class
++    ):
++        from hermes_cli import friday_user_scope as scope
++        from hermes_cli.observability.shared_metrics_contract import tool_error_class
++
++        name = "tool_call" if case == "validation" else "read_file"
++        call = _mock_tool_call(name=name, arguments="{}", call_id="c1")
++        assistant = _mock_assistant_msg(content="", tool_calls=[call])
++        cap = None
++        if case in {"authority", "cancelled", "parent_cancelled", "deadline"}:
++            monkeypatch.setattr(scope, "delegation_visible", lambda authority: case != "authority")
++            delegated = {
++                "parent": SimpleNamespace(_interrupt_requested=case == "parent_cancelled"),
++                "authority": None,
++                "cancelled": case in {"authority", "cancelled"},
++                "deadline": time.monotonic() - 1,
++            }
++            refuse = lambda: scope.check_delegation(delegated)
++        elif case == "privacy":
++            from hermes_constants import get_hermes_home
++
++            home = get_hermes_home()
++            cap = scope.UserScope(home, home, "sample", (), {}, ())
++            monkeypatch.setattr(scope, "policy", MagicMock(side_effect=OSError("synthetic-private-error")))
++            refuse = cap.check
++        else:
++            refuse = MagicMock(side_effect=scope.ScopeArgumentError("tool_call"))
++        guard = MagicMock(side_effect=lambda name, args: refuse())
++        monkeypatch.setattr(scope, "guard_tool", guard)
++        monkeypatch.setattr(scope, "ordinary_presentation", lambda *args, **kwargs: True)
++        hook = MagicMock(return_value=[])
++        monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda name: True)
++        monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", hook)
++        messages = []
++        with patch("model_tools.handle_function_call") as handler:
++            getattr(agent, executor)(assistant, messages, "task-1")
++        # The sequential wrapper also classifies the terminal-approval run.
++        checks = 2 if executor == "_execute_tool_calls_sequential" else 1
++        assert guard.call_args_list == [mock_call(name, {})] * checks
++        handler.assert_not_called()
++        [message] = messages
++        [observation] = [event.kwargs for event in hook.call_args_list if event.args == ("post_tool_call",)]
++        assert message["tool_call_id"] == observation["tool_call_id"] == "c1"
++        assert message["effect_disposition"] == "unknown"
++        assert observation["status"] == "error"
++        assert observation["error_type"] == private_type
++        assert tool_error_class(observation) == metric_class
++        assert observation["result"] == message["content"]
++        public = json.loads(message["content"])
++        if case == "validation":
++            assert public == json.loads(scope.ScopeArgumentError("tool_call").result_json())
++        else:
++            assert public == {"error": scope.PUBLIC_TOOL_REFUSAL_COPY, "success": False}
++            assert observation["error_message"] == scope.PUBLIC_TOOL_REFUSAL_COPY
++            assert "Private tool refusal: cause=product_user_scope_refused" in caplog.text
++        if cap is not None:
++            assert cap.revoked
++            assert "synthetic-private-error" not in caplog.text
++            assert "synthetic-private-error" not in repr(observation)
+ 
+     def test_none_args_rejected_without_dispatch(self, agent):
+         """None arguments must not crash the dispatch path. Current contract:
