@@ -1,0 +1,336 @@
+diff --git a/gateway/ordinary_dm_ingress.py b/gateway/ordinary_dm_ingress.py
+index 7a03c73de4449654272aa4f66f2e23999290defc..d385e5c3222e51060ced2c35c2fd8beda7cba938 100644
+--- a/gateway/ordinary_dm_ingress.py
++++ b/gateway/ordinary_dm_ingress.py
+@@ -138,6 +138,7 @@ class OrdinaryDMIngressOutcomes:
+         self._seal = object()
+         self._built = {}
+         self._held = set()
++        self._capacity_dropped = set()
+         self._commits = {}
+         self._admissions = None
+         self._receipt_source = None
+@@ -385,18 +386,38 @@ class OrdinaryDMIngressOutcomes:
+                         or event._ingress_merged and claimed is None):
+                     self.lost("ingress_unbound_held_event")
+             return
++        record = self._built[update]
++        if (record.event_ref() is not event or event._ingress_merged
++                or not self._selected_source(event.source)
++                or event.platform_update_id != update or event._ingress_update_id != update):
++            self.lost("ingress_unbound_or_merged_held_event")
++            return
+         if dropped:
+-            self.lost("ingress_selected_held_queue_overflow")
+-        if update not in self._held:
++            if update in self._capacity_dropped:
++                return
++            from plugins.platforms.telegram.telegram_ingress import message_provenance
++
++            wire = self._wire()
++            if (update not in self._held or record.handoff != "unstarted" or update in self._commits
++                    or wire is None or update not in wire["target_update_ids"]
++                    or not message_provenance(self.adapter, event)):
++                self.lost("ingress_selected_held_queue_overflow_unproved")
++                return
++            self._held.remove(update)
++            self._capacity_dropped.add(update)
++        elif update in self._capacity_dropped:
++            self.lost("ingress_capacity_dropped_event_reentered")
++            return
++        elif update not in self._held:
+             self._held.add(update)
+-            self._revision += 1
+-            self._changed.set()
+-        if self._built[update].event_ref() is not event or event._ingress_merged:
+-            self.lost("ingress_unbound_or_merged_held_event")
++        else:
++            return
++        self._revision += 1
++        self._changed.set()
+ 
+     def select(self, event, source, identity, session_key):
+         update = self._stamp(event)
+-        if update is None or not self._wire():
++        if update is None or update in self._capacity_dropped or not self._wire():
+             return None
+         record = self._built[update]
+         if (record.event_ref() is not event or event.internal
+@@ -429,7 +450,7 @@ class OrdinaryDMIngressOutcomes:
+ 
+     def handoff(self, event):
+         update = self._stamp(event)
+-        if update is None or self._wire() is None:
++        if update is None or update in self._capacity_dropped or self._wire() is None:
+             return None
+         record = self._built[update]
+         if record.event_ref() is not event or record.handoff != "unstarted":
+@@ -593,10 +614,13 @@ class OrdinaryDMIngressOutcomes:
+         if wire is None:
+             return {"state": "UNKNOWN", "reason": self._unknown}
+         ids = wire["target_update_ids"]
+-        missing = tuple(update for update in ids if update not in self._commits and update not in self._held)
++        capacity_dropped = tuple(update for update in ids if update in self._capacity_dropped)
++        capacity = {"capacity_dropped_update_ids": capacity_dropped} if capacity_dropped else {}
++        missing = tuple(update for update in ids if update not in self._commits and update not in self._held
++                        and update not in self._capacity_dropped)
+         if wire["state"] != "LOCAL_WIRE_CLOSED" or missing:
+             return {"state": "UNKNOWN", "reason": "ingress_window_or_dispositions_incomplete",
+-                    "missing_update_ids": missing}
++                    "missing_update_ids": missing, **capacity}
+         return {
+             "state": "OBSERVED_PENDING_CALLER_CLOSURE",
+             "claim_sha256": self.claim.claim_sha256,
+@@ -608,6 +632,7 @@ class OrdinaryDMIngressOutcomes:
+             "held_update_ids": tuple(update for update in ids if update in self._held),
+             "committed_pairs": tuple(self._commits[update] for update in ids if update in self._commits),
+             "admissions": self._admissions,
++            **capacity,
+         }
+ 
+     def _settlement_state(self):
+@@ -623,6 +648,8 @@ class OrdinaryDMIngressOutcomes:
+         updates = wire["target_update_ids"]
+         if not updates:
+             return "EMPTY"
++        if any(update in self._capacity_dropped for update in updates):
++            return "CAPACITY_DROPPED"
+         if any(update in self._held for update in updates):
+             return "HELD"
+         if self._admissions is None or any(
+diff --git a/plugins/platforms/telegram/telegram_held_inbound.py b/plugins/platforms/telegram/telegram_held_inbound.py
+index 4b87d1c77c4848465c553633a644fa3a9c520996..74ffc0b63e0df8e1c557780e66be6efc9b83a5fc 100644
+--- a/plugins/platforms/telegram/telegram_held_inbound.py
++++ b/plugins/platforms/telegram/telegram_held_inbound.py
+@@ -3,7 +3,11 @@ redispatched on reconnect, and handed to the adapter that replaces this one (#13
+ 
+ import asyncio
+ import logging
++import time
+ import weakref
++from copy import copy
++from dataclasses import dataclass
++from datetime import timedelta
+ from typing import Optional
+ 
+ from gateway.ordinary_dm_ingress import held_event, lost_ingress
+@@ -11,6 +15,30 @@ from gateway.platforms.event import MessageEvent
+ from gateway.platforms.helpers import cancel_task
+ 
+ logger = logging.getLogger("plugins.platforms.telegram.adapter")
++_CAPACITY_DROP_COPY = "Запрос снят с очереди из-за переполнения."
++
++
++@dataclass
++class _HeldCapacityOrigin:
++    """Original receipt binding for local reporting after the transport ref moves."""
++
++    adapter_ref: weakref.ReferenceType
++    event_ref: weakref.ReferenceType[MessageEvent]
++    bot_id: str
++    update_id: str
++    receipt_stamp: Optional[float] = None
++
++    def accepted(self, event: MessageEvent) -> bool:
++        from .update_admission import RECEIPT_TTL_SECONDS
++
++        update_id = int(self.update_id)
++        if (self.event_ref() is not event or event.internal or event._ingress_merged
++                or event.platform_update_id != update_id or event._ingress_update_id != update_id):
++            return False
++        original = self.adapter_ref()
++        if self.receipt_stamp is None and original is not None:
++            self.receipt_stamp = original._seen_update_ids.get(f"{self.bot_id}:{self.update_id}")
++        return self.receipt_stamp is not None and self.receipt_stamp > time.time() - RECEIPT_TTL_SECONDS
+ 
+ 
+ class TelegramHeldInboundMixin:
+@@ -44,7 +72,8 @@ class TelegramHeldInboundMixin:
+         the event is wrong: by the time we reach enqueue/flush, python-telegram-bot has already acked the
+         update and advanced the offset — silent permanent loss, no log, no error.
+         """
+-        held_event(self, event)
++        if getattr(event, "_telegram_held_capacity_dropped", False):
++            return
+         if self._is_permanent_fatal():
+             logger.warning(
+                 "[Telegram] Discarding inbound under non-retryable fatal (%s, %d chars)", where, len(getattr(event, "text", None) or ""))
+@@ -53,6 +82,7 @@ class TelegramHeldInboundMixin:
+         target = successor() if successor is not None else None
+         if target is not None:  # retired by a runner rebuild (#132829)
+             self._accept_update()  # the claim being dispatched is ours, not the successor's
++            self._remember_held_capacity_origin(event)
+             target._adopt_held_event(event, where=f"{where}-forwarded", schedule=schedule)
+             return
+         held = getattr(self, "_held_inbound_events", None)
+@@ -63,11 +93,15 @@ class TelegramHeldInboundMixin:
+         max_n = int(getattr(self, "HELD_INBOUND_MAX", 64) or 64)
+         while len(held) >= max_n:
+             dropped = held.pop(0)
++            dropped._telegram_held_capacity_dropped = True
+             held_event(self, dropped, dropped=True)
++            self._report_held_capacity_drop(dropped)
+             logger.warning(
+                 "[Telegram] Held-inbound queue full (%d); dropping oldest (%d chars)", max_n, len(getattr(dropped, "text", None) or ""))
+         held.append(event)
+         self._accept_update()
++        held_event(self, event)
++        self._remember_held_capacity_origin(event)
+         logger.warning(
+             "[Telegram] Holding inbound (%s, %d chars, queue=%d)%s", where, len(getattr(event, "text", None) or ""), len(held),
+             " - will redispatch on reconnect" if self._should_drop_delayed_delivery() else (" - scheduling redispatch" if schedule else ""))
+@@ -75,6 +109,143 @@ class TelegramHeldInboundMixin:
+         if schedule and not self._should_drop_delayed_delivery():
+             self._schedule_held_inbound_redispatch()
+ 
++    def _ordinary_held_route(self, event: MessageEvent, *, read_only: bool = False):
++        from gateway.external_word_intent import is_external_word_request
++        from gateway.ordinary_f06_intent import selected as is_selected_f06
++        from hermes_cli.friday_user_scope import UserScope
++        from .telegram_ingress import message_provenance
++
++        source = copy(event.source) if read_only else event.source
++        if read_only and (scope := getattr(source, "_friday_user_scope", None)) is not None:
++            source._friday_user_scope = copy(scope)
++        runner = getattr(self, "gateway_runner", None)
++        if (runner is None or source.chat_type != "dm" or source.is_bot
++                or source.user_id != source.chat_id
++                or getattr(event, "_preserve_native_origin", False)
++                or is_external_word_request(event) or is_selected_f06(event)):
++            return None
++        proof = message_provenance(self, event)
++        if not proof:
++            return None
++        if read_only:
++            # Teardown can salvage a native batch after the runner has removed its adapter.
++            # The original source and SDK message still identify the receipt writer.
++            receiver = getattr(source, "_transport_adapter_ref", None)
++            if receiver is None or receiver() is not self:
++                return None
++        else:
++            owner = runner._transport_owner(source)
++            if owner is None or owner[0] is not self:
++                return None
++        identity = self._canonicalize(source)
++        if (identity is None or identity.adapter() is not self
++                or not runner._is_user_authorized_for_source(source, allow_adapter_delegation=False)):
++            return None
++        scope = getattr(source, "_friday_user_scope", None)
++        return proof if isinstance(scope, UserScope) and scope.principal[2] == proof["bot_id"] else None
++
++    def _remember_held_capacity_origin(self, event: MessageEvent) -> None:
++        if (getattr(event, "_telegram_held_adopted", False) or event.raw_message is None
++                or getattr(event, "_telegram_held_capacity_origin", None) is not None):
++            return
++        try:
++            proof = self._ordinary_held_route(event, read_only=True)
++            if proof is not None:
++                event._telegram_held_capacity_origin = _HeldCapacityOrigin(
++                    weakref.ref(self), weakref.ref(event), proof["bot_id"], proof["platform_update_id"],
++                )
++        except Exception as exc:
++            logger.info("[Telegram] Held capacity origin unresolved (%s)", type(exc).__name__)
++
++    def _report_held_capacity_drop(self, event: MessageEvent) -> None:
++        """Keep the exact local outcome even if the original reply route is down."""
++        from .update_admission import RECEIPT_TTL_SECONDS
++
++        try:
++            adopted = getattr(event, "_telegram_held_adopted", False)
++            if adopted:
++                origin = getattr(event, "_telegram_held_capacity_origin", None)
++                if origin is None or not origin.accepted(event):
++                    return
++                bot_id, update_id = origin.bot_id, origin.update_id
++            else:
++                proof = self._ordinary_held_route(event)
++                if proof is None:
++                    return
++                bot_id, update_id = proof["bot_id"], proof["platform_update_id"]
++                key = f"{bot_id}:{update_id}"
++                stamp = self._seen_update_ids.get(key)
++                if stamp is None or stamp <= time.time() - RECEIPT_TTL_SECONDS:
++                    return  # Only the already consumed evictee has an exact intake binding.
++            logger.warning(
++                "[Telegram] Held capacity dropped (bot=%s, update=%s)", bot_id, update_id,
++                extra={"telegram_held_capacity_bot_id": bot_id, "telegram_held_capacity_update_id": update_id},
++            )
++            if adopted:
++                return
++            lease = getattr(self, "_receipt_writer_lease", None)
++            if not self.is_connected or lease is None or not lease.accepts(self._app):
++                return
++            tasks = self._background_tasks
++            task = asyncio.get_running_loop().create_task(
++                self._send_held_capacity_notice(event, proof, key, stamp, lease),
++            )
++            tasks.add(task)
++            task.add_done_callback(tasks.discard)
++        except Exception as exc:
++            logger.info("[Telegram] Held capacity observation unresolved (%s)", type(exc).__name__)
++
++    async def _send_held_capacity_notice(self, event, proof, key, stamp, lease) -> None:
++        from agent.estop import is_engaged
++        from telegram import ReplyParameters
++        from telegram.error import RetryAfter
++        from .adapter import _TEXT_SEND_DEADLINE
++        from .update_admission import RECEIPT_TTL_SECONDS
++
++        try:
++            async with asyncio.timeout(_TEXT_SEND_DEADLINE):
++                pending = self._update_receipt_flush
++                if pending is not None:
++                    await asyncio.shield(pending)
++                chat_id = proof["chat_id"]
++                async with self._chat_send_lock(chat_id):
++                    delay = self._chat_outbound_slot_remaining(chat_id)
++                    if delay > 0:
++                        await asyncio.sleep(delay)
++                    runner = self.gateway_runner
++                    if (self._receipt_writer_lease is not lease or not lease.accepts(self._app)
++                            or self._update_receipts_dirty
++                            or self._seen_update_ids.get(key) != stamp or stamp <= time.time() - RECEIPT_TTL_SECONDS
++                            or not self.is_connected or self._teardown_started or self._send_path_degraded
++                            or self._reply_to_mode == "off" or runner._draining or runner._external_drain_active
++                            or is_engaged() or self._send_flood_cooldown_remaining(chat_id) is not None
++                            or getattr(event, "_telegram_held_adopted", False)
++                            or getattr(event, "_telegram_capacity_notice_attempted", False)
++                            or self._ordinary_held_route(event) != proof):
++                        return
++                    event._telegram_capacity_notice_attempted = True
++                    self._hold_chat_outbound_slot(chat_id)
++                    lease.claims += 1
++                    try:
++                        await self._bot.send_message(
++                            chat_id=int(chat_id), text=_CAPACITY_DROP_COPY,
++                            message_thread_id=int(proof["thread_id"]) if proof["thread_id"] else None,
++                            reply_parameters=ReplyParameters(
++                                message_id=int(proof["message_id"]), allow_sending_without_reply=False),
++                            **self._notification_kwargs(None),
++                        )
++                    except RetryAfter as exc:
++                        wait = exc.retry_after
++                        self._record_send_flood_cooldown(
++                            chat_id, wait.total_seconds() if isinstance(wait, timedelta) else float(wait),
++                        )
++                        raise
++                    finally:
++                        lease.claims -= 1
++                        lease.finish_if_settled()
++        except Exception as exc:
++            logger.info("[Telegram] Held capacity notice unresolved (%s)", type(exc).__name__)
++
+     def adopt_held_inbound(self, predecessor: "TelegramHeldInboundMixin") -> None:
+         """Take over the hold queue of the instance the runner just replaced with us (#132829): it only
+         drains on its own ``_mark_connected``, which never comes; later holds there forward here."""
+@@ -90,6 +261,10 @@ class TelegramHeldInboundMixin:
+ 
+     def _adopt_held_event(self, event: MessageEvent, *, where: str, schedule: bool) -> None:
+         """Hold a predecessor's event here; only the transport ref moves (profile/authz stay as resolved)."""
++        origin = getattr(event, "_telegram_held_capacity_origin", None)
++        if origin is not None:
++            origin.accepted(event)  # Retain the original receipt before its adapter can be reclaimed.
++        event._telegram_held_adopted = True
+         if getattr(event, "source", None) is not None:
+             event.source._transport_adapter_ref = weakref.ref(self)
+         self._hold_inbound_event(event, where=where, schedule=schedule)
