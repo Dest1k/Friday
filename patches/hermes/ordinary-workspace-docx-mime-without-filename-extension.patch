@@ -1,0 +1,68 @@
+--- a/gateway/run_inbound_media.py
++++ b/gateway/run_inbound_media.py
+@@ -273,6 +273,22 @@
+     event._trueconf_published_files = (route, tuple((str(dest), receipt) for dest, _, _, receipt in staged))
+ 
+ 
++def _has_docx_parts(data):
++    """Recognize the Word container of MIME-classified bytes without extracting it."""
++    from io import BytesIO
++    from zipfile import BadZipFile, ZipFile
++
++    if not data.startswith(b"PK\x03\x04"):
++        return False
++    required = {"[Content_Types].xml", "_rels/.rels", "word/document.xml"}
++    try:
++        with ZipFile(BytesIO(data)) as package:
++            names = package.namelist()
++            return all(names.count(name) == 1 for name in required)
++    except (BadZipFile, NotImplementedError, UnicodeDecodeError):
++        return False
++
++
+ def _rehome_user_attachments(event, cap):
+     """Admitted native Telegram bytes become ordinary files in this user's home.
+ 
+@@ -282,6 +298,7 @@
+     there is no new file permission, cache allowlist or session-only read grant.
+     """
+     from gateway.admitted_ingress import admitted_ingress
++    from gateway.platforms.base import SUPPORTED_DOCUMENT_TYPES
+     from gateway.session_identity import identity_of
+     from hermes_cli.friday_user_scope import ScopeDenied, _same_scope, _workspace_directory
+     from hermes_constants import get_routing_process_hermes_home
+@@ -329,6 +346,16 @@
+     own_document = (getattr(reply, 'document', None) is not None
+                     and getattr(sender, 'is_bot', None) is True
+                     and str(getattr(sender, 'id', '')) == message['bot_id'])
++    document = getattr(getattr(event, 'raw_message', None), 'document', None)
++    original_name = getattr(document, 'file_name', None)
++    declared_mime = getattr(document, 'mime_type', None)
++    docx_mime = SUPPORTED_DOCUMENT_TYPES['.docx']
++    extensionless_docx = (
++        source.chat_type == 'dm' and message['chat_id'] == message['user_id']
++        and isinstance(original_name, str) and original_name and not os.path.splitext(original_name)[1]
++        and isinstance(declared_mime, str) and declared_mime.lower() == docx_mime
++        and getattr(event, '_ordinary_dm_ingress_stamp', None) is None
++    )
+     staged = []
+     for raw, item in zip(paths, media):
+         if (len(raw) > 4096 or any(ord(c) < 32 for c in raw) or str(Path(raw)) != raw
+@@ -376,6 +403,9 @@
+             data = _verified_bytes(root_fd, relative, content)
+         finally:
+             os.close(root_fd)
++        if (extensionless_docx and root == cache and origin['message_id'] == message['message_id']
++                and item['mime_type'] == docx_mime and _has_docx_parts(data)):
++            destination = destination.with_suffix('.docx')
+         if own_document and origin['message_id'] == message['reply_to_message_id']:
+             from gateway.run_plugin_delivery import delivered_document_pin
+             try:
+@@ -386,7 +416,6 @@
+                 event._friday_own_quote_refused = True
+                 raise ScopeDenied() from None
+         staged.append((raw, destination, data, content, receipt))
+-    document = getattr(getattr(event, 'raw_message', None), 'document', None)
+     from gateway.ordinary_dm_ingress import selected_d05_publication, selected_xlsx_publication
+     from gateway.ordinary_f04_xlsx import original_scan_publication, selected_publication as selected_f04_xlsx
+     capture_s14 = selected_xlsx_publication(event)
