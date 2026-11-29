@@ -1,0 +1,1488 @@
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -17,12 +17,16 @@
+ from contextlib import suppress
+ from datetime import datetime
+ from enum import Enum
++from hashlib import sha256
+ from pathlib import Path
+ from typing import Any, Callable, Dict, Optional, cast
+ 
+ from agent.i18n import t
+ from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
+-from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
++from gateway.platforms.base import (
++    BasePlatformAdapter, SendResult, _OrdinaryFifoTextAuthority, _mark_notify_metadata,
++    _ordinary_document_batch_confirmed,
++)
+ from gateway.platforms.event import MessageEvent, MessageType
+ from gateway.session import SessionEntry, SessionSource
+ from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
+@@ -135,6 +139,70 @@
+     if not platform and any(evt.get(field) for field in ("chat_id", "chat_type", "thread_id")):
+         return ""
+     return str(evt.get("origin_session_id") or session_key or "").strip()
++
++
++@dataclasses.dataclass(slots=True)
++class _QueuedDocumentOutcome:
++    """Native file results for the admitted source that opened the queued chain."""
++
++    source: SessionSource
++    adapter: BasePlatformAdapter
++    turn: tuple
++    run: tuple
++    inbound_id: str
++    response_sha256: str
++    selected: tuple[str, ...]
++    dropped: tuple
++    visible_text: str
++    visible_sha256: str
++    route: tuple = dataclasses.field(init=False)
++    scope: object = dataclasses.field(init=False)
++    results: dict[str, SendResult] = dataclasses.field(default_factory=dict)
++    text_sha256: Optional[str] = None
++
++    @classmethod
++    def capture(cls, response, source, adapter, turn, run, inbound_id):
++        """Freeze file intent and visible text before sending any part of the response."""
++        dropped = []
++        with adapter._media_delivery_scope(source):
++            files, _ = adapter.extract_media(response, dropped=dropped)
++            files = BasePlatformAdapter.filter_media_delivery_paths(files, dropped=dropped)
++            visible = BasePlatformAdapter.strip_media_directives_for_display(response).strip()
++        selected = tuple(dict.fromkeys(path for path, _ in files))
++        if not selected and not dropped:
++            return None
++        return cls(source, adapter, turn, run, inbound_id, sha256(response.strip().encode()).hexdigest(),
++                   selected, tuple(dropped), visible, sha256(visible.encode()).hexdigest())
++
++    def __post_init__(self):
++        self.route = self._source_route(self.source)
++        self.scope = self.source._friday_user_scope
++
++    @staticmethod
++    def _source_route(source):
++        return (source.platform, source.chat_id, source.chat_type, source.user_id,
++                source.thread_id, source.profile)
++
++    def owns(self, source, adapter, turn, run, inbound_id):
++        return (source is self.source and adapter is self.adapter and turn is self.turn
++                and getattr(source, "_friday_document_turn", None) is turn
++                and getattr(source, "_friday_document_run", None) == run == self.run
++                and str(source.message_id) == inbound_id == self.inbound_id
++                and getattr(source, "_friday_user_scope", None) is self.scope
++                and self._source_route(source) == self.route)
++
++    def matches(self, source, adapter, turn, run, inbound_id, response):
++        return (self.owns(source, adapter, turn, run, inbound_id)
++                and isinstance(response, str)
++                and sha256(response.strip().encode()).hexdigest() == self.response_sha256)
++
++    @property
++    def confirmed(self) -> bool:
++        return (bool(self.selected) and not self.dropped and self.results.keys() == set(self.selected)
++                and _ordinary_document_batch_confirmed(self.results.values(), len(self.selected)))
++
++    def text_confirmed(self) -> bool:
++        return self.visible_sha256 in (self.text_sha256, sha256(b"").hexdigest())
+ 
+ 
+ class GatewayNotificationsMixin:
+@@ -362,7 +430,8 @@
+         return switched
+ 
+     async def _deliver_media_from_response(
+-        self, response: str, event: MessageEvent, adapter, thread_metadata: Optional[Dict[str, Any]] = None
++        self, response: str, event: MessageEvent, adapter, thread_metadata: Optional[Dict[str, Any]] = None,
++        *, queued_documents: Optional[_QueuedDocumentOutcome] = None,
+     ) -> Optional[bool]:
+         """Deliver explicit MEDIA: tags from an already-streamed response.
+ 
+@@ -383,34 +452,35 @@
+             from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
+             managed_telegram = (event.source.platform == Platform.TELEGRAM
+                                 and getattr(event.source, "_friday_user_scope", None) is not None)
+-            dropped = []
+-            with adapter._media_delivery_scope(event.source):
+-                if managed_telegram:
+-                    media_files, cleaned = adapter.extract_media(response, dropped=dropped)
+-                else:
+-                    media_files, cleaned = adapter.extract_media(response)
+-                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=dropped)
+-            requested = bool(media_files or dropped)
++            if queued_documents is not None:
++                paths = queued_documents.selected
++                dropped = queued_documents.dropped
++                receipts = queued_documents.results
++            else:
++                dropped = []
++                with adapter._media_delivery_scope(event.source):
++                    if managed_telegram:
++                        media_files, cleaned = adapter.extract_media(response, dropped=dropped)
++                    else:
++                        media_files, cleaned = adapter.extract_media(response)
++                    media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=dropped)
++                paths = list(dict.fromkeys(path for path, _ in media_files))
++                receipts = {}
++            requested = bool(paths or dropped)
+             from gateway.run_plugin_delivery import deliver_ordinary_files, notify_unavailable_ordinary_attachments
+-            paths = list(dict.fromkeys(path for path, _ in media_files))
+-            receipts = []
+             with adapter._media_delivery_scope(event.source):
+                 if await deliver_ordinary_files(
+-                    adapter, event.source, paths, record_delivery=receipts.append if managed_telegram else None,
++                    adapter, event.source, paths,
++                    record_document=receipts.__setitem__ if managed_telegram else None,
+                 ):
+                     if managed_telegram and dropped:
+                         await notify_unavailable_ordinary_attachments(adapter, event.source)
+                     if not requested:
+                         return None
+-                    if not paths or dropped or len(receipts) != len(paths):
+-                        return False
+-                    return (
+-                        all(item.success is True and item.message_id
+-                            and isinstance(item.raw_response, dict)
+-                            and item.raw_response.get("state") == "DELIVERED"
+-                            for item in receipts)
+-                        and len({item.message_id for item in receipts}) == len(paths)
+-                    )
++                    return (bool(paths) and not dropped and receipts.keys() == set(paths)
++                            and _ordinary_document_batch_confirmed(receipts.values(), len(paths)))
++            if queued_documents is not None:
++                return False
+             # Strip image URLs (parity with the non-streaming chain); no extract_local_files here.
+             # Do NOT deduplicate explicit MEDIA tags against prior turns here (#73771). This rescan is
+             # already EXPLICIT-ONLY (see docstring): a MEDIA: directive in the final streamed reply is the
+@@ -460,6 +530,7 @@
+         text_already_delivered: bool = False, deliver_media: bool = True, stream_consumer=None,
+         session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
+         still_current: Optional[Callable[[], bool]] = None,
++        *, queued_documents: Optional[_QueuedDocumentOutcome] = None,
+     ) -> bool:
+         """Deliver a queued response using the normal text+attachment split.
+ 
+@@ -468,17 +539,43 @@
+         ``event_message_id`` reply anchor); see ``_send_queued_final_text``. Without a key the send
+         stays unledgered.
+ 
+-        Returns whether the caller may treat this turn's final as delivered. True: the stream had
+-        already delivered it, the reconcile edit landed, the send succeeded, or there was nothing
+-        textual to send. False: the send was REFUSED (flood control, dead transport) — the caller
+-        must leave the normal completion send as the fallback, or the user gets nothing. A connector
+-        DECLINE returns True: that destination is not approved and must not be re-sent."""
++        True suppresses the ordinary completion fallback. Managed attachment turns retain
++        their separate text and file outcomes for final status. A connector decline also
++        suppresses fallback. Other refused sends return False to preserve the existing
++        completion send path."""
+         from gateway.run import _strip_response_attachments_for_direct_send
++
+         if still_current is not None and not still_current():
+             return False
+-        if not text_already_delivered:
+-            text_content = _strip_response_attachments_for_direct_send(response, adapter)
+-            if text_content:
++        if queued_documents is not None and text_already_delivered:
++            matcher = getattr(stream_consumer, "delivered_final_matches", None)
++            with suppress(Exception):
++                if callable(matcher) and matcher(response) is True:
++                    queued_documents.text_sha256 = queued_documents.visible_sha256
++        if (not text_already_delivered
++                and getattr(stream_consumer, "ordinary_native_preview_unconfirmed", False) is not True
++                and getattr(stream_consumer, "ordinary_split_delivery_started", False) is not True):
++            text_content = (queued_documents.visible_text if queued_documents is not None
++                            else _strip_response_attachments_for_direct_send(response, adapter))
++            if text_content and queued_documents is not None:
++                try:
++                    if (getattr(stream_consumer, "message_id", None)
++                            or getattr(stream_consumer, "already_sent", False)
++                            or getattr(stream_consumer, "ordinary_native_preview_started", False)):
++                        await self._edit_queued_document_preview(
++                            adapter, source, stream_consumer, text_content, queued_documents,
++                            inbound_message_id, still_current,
++                        )
++                    else:
++                        await self._send_queued_final_text(
++                            adapter, source, text_content, metadata, event_message_id, session_key,
++                            inbound_message_id, still_current=still_current, queued_documents=queued_documents,
++                        )
++                except Exception:
++                    # An exception can follow a transport effect. Keep independent file outcomes and
++                    # never offer this managed text to the ordinary completion fallback again.
++                    logger.warning("Managed queued document text delivery is unconfirmed.")
++            elif text_content:
+                 # Reconcile-by-edit first: a stream-sealed message already carries most of the answer;
+                 # a plain send here would duplicate it.
+                 _reconciled = False
+@@ -528,17 +625,62 @@
+         # they succeeded — mirrors the ``not agent_result.get("failed")`` completed-turn guard.
+         if not deliver_media or (still_current is not None and not still_current()):
+             return True
++        media_options = {"queued_documents": queued_documents} if queued_documents is not None else {}
+         await self._deliver_media_from_response(
+             response, MessageEvent(text="", source=source, message_id=event_message_id), adapter,
+-            thread_metadata=metadata,
++            thread_metadata=metadata, **media_options,
+         )
+         return True
++
++    @staticmethod
++    def _ordinary_document_text_authority(adapter, source, owns_turn):
++        from gateway.run_plugin_delivery import _ordinary_authority
++        from hermes_cli.friday_user_scope import ScopeDenied
++
++        _, _, _, route, check_origin = _ordinary_authority(adapter, source)
++        native = route["source"]
++
++        def owns_text():
++            try:
++                check_origin()
++            except (ScopeDenied, ValueError, OSError, RuntimeError):
++                return False
++            return owns_turn()
++
++        return _OrdinaryFifoTextAuthority(
++            adapter, getattr(adapter, "_bot", None), owns_text,
++            native["chat_id"], None if native["thread_id"] == "1" else native["thread_id"],
++            native["message_id"])
++
++    def _queued_document_text_authority(self, adapter, source, queued_documents, inbound_message_id, still_current):
++        def owns_turn():
++            return ((still_current is None or still_current()) and queued_documents.owns(
++                source, adapter, queued_documents.turn, queued_documents.run, inbound_message_id))
++
++        return self._ordinary_document_text_authority(adapter, source, owns_turn)
++
++    async def _edit_queued_document_preview(
++        self, adapter, source, stream_consumer, text_content, queued_documents, inbound_message_id, still_current,
++    ):
++        preview = getattr(stream_consumer, "ordinary_native_preview", None)
++        edit = getattr(adapter, "edit_ordinary_document_preview", None)
++        if (not preview or preview[0] is not adapter or not callable(edit)
++                or getattr(stream_consumer, "_turn_split_delivery", False)):
++            return
++        with adapter._media_delivery_scope(source):
++            authority = self._queued_document_text_authority(
++                adapter, source, queued_documents, inbound_message_id, still_current,
++            )
++            result = await edit(preview[1], text_content, authority=authority)
++            if result.success:
++                queued_documents.text_sha256 = sha256(text_content.encode()).hexdigest()
+ 
+     async def _send_queued_final_text(
+         self, adapter, source: SessionSource, text_content: str, metadata: Optional[Dict[str, Any]],
+         event_message_id: Optional[str], session_key: Optional[str],
+         inbound_message_id: Optional[str] = None,
+         *, still_current: Optional[Callable[[], bool]] = None,
++        queued_documents: Optional[_QueuedDocumentOutcome] = None,
+     ):
+         """Send a queued-lane final through the same ledger bracket as the normal final
+         (``send_final_ledgered``). This lane used to call ``adapter.send`` bare and discard the
+@@ -549,10 +691,23 @@
+         inbound id the ledger falls back to the event's own (empty) message id. Adapters without
+         the base contract and sends without a session key keep the plain send."""
+         if session_key and isinstance(adapter, BasePlatformAdapter):
+-            result, _ = await adapter.send_final_ledgered(
+-                MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
+-                session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id,
+-                still_current=still_current)
++            policy = {}
++            scope = adapter._media_delivery_scope(source) if queued_documents is not None else contextlib.nullcontext()
++            with scope:
++                if queued_documents is not None:
++                    policy["ownership"] = self._queued_document_text_authority(
++                        adapter, source, queued_documents, inbound_message_id, still_current,
++                    )
++                    policy["defer_turn_marker_release"] = True
++                result, delivery_adapter = await adapter.send_final_ledgered(
++                    MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
++                    session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id,
++                    still_current=still_current, **policy)
++            if queued_documents is not None and delivery_adapter is adapter:
++                from gateway.delivery_ledger import delivery_acknowledged
++
++                if delivery_acknowledged("telegram", result):
++                    queued_documents.text_sha256 = sha256(text_content.encode()).hexdigest()
+         else:
+             result = await adapter.send(source.chat_id, text_content, metadata=metadata)
+         if not getattr(result, "success", False):
+--- a/gateway/run_plugin_delivery.py
++++ b/gateway/run_plugin_delivery.py
+@@ -896,11 +896,13 @@
+         return False
+ 
+ 
+-async def deliver_ordinary_files(adapter, source, paths, *, record_delivery=None, caption=None):
++async def deliver_ordinary_files(adapter, source, paths, *, record_delivery=None,
++                                 record_document=None, caption=None):
+     """Shared managed final-MEDIA dispatcher for streaming and ordinary replies.
+ 
+     Unmanaged native profiles continue through their original media branches.
+     All managed local media keeps immutable bytes by using native documents.
++    record_document observes each Telegram document separately from any user notice.
+     """
+     from hermes_cli.friday_user_scope import ordinary_file_source
+     admitted = getattr(source, '_friday_user_scope', None)
+@@ -934,6 +936,8 @@
+     outcome_count = len(paths) if not pair_kwargs else 1
+     for index, path in enumerate(paths, 1):
+         result = await deliver_ordinary_document(adapter, source, path, caption=caption, **pair_kwargs)
++        if record_document is not None:
++            record_document(path, result)
+         if record_delivery is not None: record_delivery(result)
+         if not result.success and result.error != 'gateway_document_caption_rejected':
+             # A requested file's outcome is an ordinary reply, independently of
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -26,7 +26,7 @@
+ from gateway.config import Platform
+ from gateway.external_word_intent import is_external_word_request
+ from gateway.media_repair import repair_explicit_computer_use_media_paths
+-from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, _RecoveredTurnReply
++from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, _OrdinaryFifoTextOwnerLost, _RecoveredTurnReply
+ from gateway.platforms.event import MessageEvent
+ from gateway.response_filters import (
+     display_kind_for_event, is_intentional_silence_response, is_machinery_display_kind,
+@@ -2011,6 +2011,8 @@
+             response = ""
+ 
+         adapter = self._delivery_adapter_for(source)
++        preview_text_unknown = (agent_result.get("_status_ordinary_preview_text_unknown") is True
++                                or agent_result.get("_status_ordinary_split_text_incomplete") is True)
+         if getattr(event, "_ordinary_dm_ingress_stamp", None) is not None:
+             from gateway.ordinary_d05_writer import prepare as _prepare_d05_writer
+             _prepare_d05_writer(self, event, source, session_entry.session_id, session_key,
+@@ -2020,23 +2022,24 @@
+             getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
+         )
+         if not isinstance(response, _RecoveredTurnReply) and not _streaming_tts_done and self._should_send_voice_reply(
+-            event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
++            event, response, agent_messages, already_sent=preview_text_unknown or bool(agent_result.get("already_sent")),
+         ):
+             await self._send_voice_reply(event, response)
+ 
+         # Streamed responses still need MEDIA: files delivered (chunks carry the tags verbatim). Never
+         # skip when the agent failed: the error text is new content streaming didn't show.
+-        if agent_result.get("already_sent") and not agent_result.get("failed"):
++        if (preview_text_unknown or agent_result.get("already_sent")) and not agent_result.get("failed"):
+             document_turn = None
+             if source.platform == Platform.TELEGRAM and getattr(source, "_friday_user_scope", None) is not None:
+                 document_turn = getattr(source, "_friday_document_turn", None)
+             # The queued-follow-up lane uploads this response's attachments itself; re-scanning here
+             # would upload every file a second time.
++            queued_media = bool(agent_result.get("media_already_delivered"))
+             documents_confirmed = None
+-            if response and adapter and not agent_result.get("media_already_delivered"):
++            if response and adapter and not queued_media:
+                 documents_confirmed = await self._deliver_media_from_response(response, event, adapter)
+             # Streaming delivered the body, but the footer was held back (`not already_sent` gate).
+-            if _footer_line and adapter:
++            if _footer_line and adapter and not preview_text_unknown:
+                 try:
+                     await adapter.send(source.chat_id, _footer_line, metadata=self._event_thread_metadata(event, source))
+                 except Exception as _e:
+@@ -2044,17 +2047,42 @@
+             # Return None so the body isn't sent twice; stash the delivered text on the event for the
+             # /loop and /goal hooks that read the return value.
+             with suppress(Exception):
+-                event._streamed_final_response = str(response or "")
++                queued_documents = None
++                queued_turn = None
++                if (queued_media and "queued_terminal_inbound_id" not in agent_result
++                        and source.platform == Platform.TELEGRAM and event.source is source
++                        and getattr(source, "_friday_user_scope", None) is not None):
++                    from gateway.run_notifications import _QueuedDocumentOutcome
++
++                    token = getattr(event, "_gateway_active_turn_token", None)
++                    turn = getattr(source, "_friday_document_turn", None)
++                    run = (session_key, run_generation)
++                    if (token and turn == (session_key, token)
++                            and getattr(source, "_friday_document_run", None) == run
++                            and self._is_session_run_current(session_key, run_generation)
++                            and event.message_id and str(event.message_id) == str(source.message_id)):
++                        queued_turn = turn
++                        outcome = getattr(source, "_friday_queued_document_outcome", None)
++                        if (isinstance(outcome, _QueuedDocumentOutcome)
++                                and outcome.matches(source, self._delivery_adapter_for(source), turn, run,
++                                                    str(event.message_id), response)):
++                            queued_documents = outcome
++                            documents_confirmed = outcome.confirmed
++                # The selected attachments can be gone by the time the final status is recorded.
++                if documents_confirmed is None and agent_result.get("_queued_documents_selected") is True:
++                    documents_confirmed = False
++                if not preview_text_unknown:
++                    event._streamed_final_response = str(response or "")
+                 streamed = str(response or "").strip()
+                 visible = BasePlatformAdapter.strip_media_directives_for_display(streamed).strip()
+                 has_media = isinstance(documents_confirmed, bool)
+-                if document_turn is not None and adapter is None:
++                if document_turn is not None and adapter is None and not has_media:
+                     from gateway.platforms.base import _deliverable_tag_spans
+ 
+                     has_media = bool(_deliverable_tag_spans(streamed))
+-                    if not has_media:
++                    if not has_media and not preview_text_unknown:
+                         return None
+-                if not has_media:
++                if not has_media and adapter:
+                     dropped = []
+                     if source.platform == Platform.TELEGRAM and getattr(source, "_friday_user_scope", None) is not None:
+                         with adapter._media_delivery_scope(source):
+@@ -2066,14 +2094,25 @@
+                 text_confirmed = not visible or (
+                     agent_result.get("_status_stream_text_sha256") == sha256(visible.encode()).hexdigest()
+                 )
+-                event._status_streamed_final_confirmed = not _footer_line and (
+-                    not has_media or (documents_confirmed is True and text_confirmed)
+-                )
++                if queued_documents is not None:
++                    text_confirmed = queued_documents.text_confirmed() or (
++                        agent_result.get("_status_stream_text_sha256") == queued_documents.visible_sha256
++                    )
++                selected_response_confirmed = documents_confirmed is True and text_confirmed
++                event._status_streamed_final_confirmed = not preview_text_unknown and not _footer_line and (
++                    not has_media or selected_response_confirmed)
+                 # The adapter receives an empty response for this streamed turn.
+                 # Carry the late document verdict to its processing-complete hook too.
+-                if (has_media and documents_confirmed is not True and document_turn is not None
++                if has_media and queued_turn is not None and not selected_response_confirmed:
++                    source._friday_incomplete_document_turn = queued_turn
++                elif (not queued_media and has_media and documents_confirmed is not True and document_turn is not None
+                         and getattr(event, "source", None) is source
+                         and getattr(source, "_friday_document_turn", None) is document_turn):
++                    source._friday_incomplete_document_turn = document_turn
++                if (preview_text_unknown and document_turn is not None and event.source is source
++                        and getattr(source, "_friday_document_turn", None) is document_turn
++                        and getattr(event, "_gateway_active_turn_token", None) == document_turn[1]
++                        and self._is_session_run_current(session_key, run_generation)):
+                     source._friday_incomplete_document_turn = document_turn
+             return None
+ 
+@@ -2969,11 +3008,52 @@
+             float(getattr(scfg, "fresh_final_after_seconds", 0.0) or 0.0)
+             if source.platform == Platform.TELEGRAM else 0.0
+         )
++        managed_preview = (source.platform == Platform.TELEGRAM
++                           and getattr(source, "_friday_document_route", None) is not None
++                           and getattr(source, "_friday_document_guard", None) is not None)
++        preview_editor = stream_owner = None
++        if managed_preview:
++            turn = getattr(source, "_friday_document_turn", None)
++            run = getattr(source, "_friday_document_run", None)
++            bot = getattr(adapter, "_bot", None)
++            scope = getattr(source, "_friday_user_scope", None)
++
++            def owns_preview():
++                return (turn is not None and run is not None and bot is not None and scope is not None
++                        and getattr(source, "_friday_document_turn", None) is turn
++                        and getattr(source, "_friday_document_run", None) is run
++                        and getattr(source, "_friday_user_scope", None) is scope
++                        and getattr(adapter, "_bot", None) is bot)
++
++            def stream_owner(candidate):
++                if candidate is not adapter:
++                    return False
++                try:
++                    with adapter._media_delivery_scope(source):
++                        authority = self._ordinary_document_text_authority(adapter, source, owns_preview)
++                        authority.require_current(adapter)
++                except (_OrdinaryFifoTextOwnerLost, ValueError, OSError, RuntimeError):
++                    return False
++                return True
++
++            async def preview_editor(preview, content, *, finalize, record_receipt):
++                from gateway.delivery_ledger import telegram_text_sdk_owner, telegram_text_send_scope
++
++                with (adapter._media_delivery_scope(source),
++                      telegram_text_send_scope(True, sdk_owner=telegram_text_sdk_owner())):
++                    authority = self._ordinary_document_text_authority(adapter, source, owns_preview)
++                    return await adapter.edit_ordinary_document_preview(
++                        preview, content, authority=authority, finalize=finalize, record_receipt=record_receipt,
++                    )
++
+         _consumer_cfg = StreamConsumerConfig(
+             edit_interval=scfg.edit_interval, buffer_threshold=scfg.buffer_threshold,
+             cursor=_effective_cursor,
+             fresh_final_after_seconds=_fresh_final_secs, transport=scfg.transport or "edit",
+             chat_type=getattr(source, "chat_type", "") or "",
++            fence_ordinary_telegram_preview=managed_preview,
++            ordinary_telegram_preview_editor=preview_editor,
++            ordinary_telegram_stream_owner=stream_owner,
+         )
+         return _consumer_cfg, _pause_typing_before_finalize
+ 
+@@ -4098,6 +4178,9 @@
+         _already_streamed = self._run_agent_stream_confirmed_final_delivery(
+             _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")),
+         )
++        preview_text_unknown = getattr(_sc, "ordinary_native_preview_unconfirmed", False) is True
++        split_text_incomplete = (getattr(_sc, "ordinary_split_delivery_started", False) is True
++                                 and not _already_streamed)
+         # Same silence predicate as the normal path, else this branch leaks the literal marker.
+         if self._is_intentional_silence(_delivery_result, first_response):
+             if silence_allowed(turn_ctx.persist_user_display_kind, turn_ctx.reply_expected):
+@@ -4115,7 +4198,31 @@
+                 _already_streamed = False
+         # Failed turns deliver their text but never their attachments (completed-turn parity).
+         _deliver_media = not _delivery_result.get("failed")
++        queued_documents = None
+         if first_response:
++            if isinstance(result, dict):
++                if preview_text_unknown:
++                    result["_status_ordinary_preview_text_unknown"] = True
++                if split_text_incomplete:
++                    result["_status_ordinary_split_text_incomplete"] = True
++            from gateway.run_notifications import _QueuedDocumentOutcome
++
++            source = turn_ctx.source
++            turn = getattr(source, "_friday_document_turn", None)
++            run = (session_key, turn_ctx.run_generation)
++            if (_deliver_media and source.platform == Platform.TELEGRAM
++                    and getattr(source, "_friday_user_scope", None) is not None
++                    and isinstance(adapter, BasePlatformAdapter)
++                    and isinstance(turn, tuple) and len(turn) == 2 and turn[0] == session_key and turn[1]
++                    and getattr(source, "_friday_document_run", None) == run
++                    and turn_ctx.inbound_message_id and turn_ctx.inbound_message_id == str(source.message_id)):
++                with suppress(Exception):
++                    queued_documents = _QueuedDocumentOutcome.capture(
++                        first_response, source, adapter, turn, run, turn_ctx.inbound_message_id,
++                    )
++                if queued_documents is not None:
++                    source._friday_queued_document_outcome = queued_documents
++            media_options = {"queued_documents": queued_documents} if queued_documents is not None else {}
+             logger.info(
+                 "Queued follow-up for session %s: final text delivery confirmed; delivering explicit media before continuing."
+                 if _already_streamed else
+@@ -4131,7 +4238,7 @@
+                     # The text send records a delivery-ledger obligation under this key, keyed on
+                     # the raw inbound id (the anchor above is only the reply target).
+                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
+-                    still_current=still_current,
++                    still_current=still_current, **media_options,
+                 )
+             except Exception as e:
+                 logger.warning("Failed to send first response before queued message: %s", e)
+@@ -4143,19 +4250,37 @@
+                 # fallback just delivered — the #81052 duplicate. A REFUSED send reports False, and
+                 # the completion send stays the fallback so the user is not left with nothing.
+                 if _text_delivered and isinstance(result, dict):
+-                    result["already_sent"] = True
+-                    # The queued lane already uploaded this response's MEDIA: attachments; without
+-                    # this the completion path's already_sent rescan uploads every file twice.
++                    if not (preview_text_unknown or split_text_incomplete):
++                        result["already_sent"] = True
++                    # The queued lane owns these attachments. The flag fences replay regardless of
++                    # their outcome. Receipt evidence stays on the originating source through recursion.
+                     result["media_already_delivered"] = _deliver_media
++                    if queued_documents is not None:
++                        result["_queued_documents_selected"] = True
++                        if (not (queued_documents.confirmed and queued_documents.text_confirmed())
++                                and (still_current is None or still_current())
++                                and queued_documents.matches(source, self._delivery_adapter_for(source), turn, run,
++                                                             turn_ctx.inbound_message_id, first_response)):
++                            source._friday_incomplete_document_turn = turn
+         if still_current is not None and not still_current():
+             return
+         # Release deferred bg-review notifications: pop (no double-fire in base.py's finally) and call.
+         _bg_cb = self._pop_post_delivery_callback(adapter, session_key, turn_ctx.run_generation)
+         if callable(_bg_cb):
+-            with suppress(Exception):
+-                _bg_result = _bg_cb()
+-                if inspect.isawaitable(_bg_result):
+-                    await _bg_result
++            if queued_documents is not None:
++                confirmed = (not (preview_text_unknown or split_text_incomplete) and queued_documents.matches(source, adapter, turn, run,
++                                                       turn_ctx.inbound_message_id, first_response)
++                             and queued_documents.confirmed and queued_documents.text_confirmed())
++                await adapter._run_post_delivery_callback(
++                    _bg_cb, delivery_receipt="confirmed" if confirmed else "unknown",
++                )
++            elif preview_text_unknown or split_text_incomplete:
++                await adapter._run_post_delivery_callback(_bg_cb, delivery_receipt="unknown")
++            else:
++                with suppress(Exception):
++                    _bg_result = _bg_cb()
++                    if inspect.isawaitable(_bg_result):
++                        await _bg_result
+ 
+     async def _run_agent_queued_followup(
+         self, turn_ctx: TurnContext, adapter: Any, pending: Optional[str], pending_event: Any,
+@@ -4440,6 +4565,19 @@
+         ``response["already_sent"]`` and log ``ok``. A returned failure logs ``fail_result`` as
+         ``(session, error)`` and an exception logs ``fail_exc`` as ``(session, exc)``; either way
+         ``already_sent`` stays unset so the normal final send delivers the content."""
++        if getattr(getattr(_sc, "cfg", None), "fence_ordinary_telegram_preview", False) is True:
++            confirmed = False
++            with suppress(Exception):
++                with _sc.adapter._media_delivery_scope(source):
++                    visible = BasePlatformAdapter.strip_media_directives_for_display(content).strip()
++                confirmed = await _sc._edit_ordinary_existing(visible, finalize=True, is_turn_final=True)
++            if confirmed:
++                response["already_sent"] = True
++                response["_status_stream_text_sha256"] = sha256(visible.encode()).hexdigest()
++                logger.info(*ok)
++            else:
++                response["_status_ordinary_preview_text_unknown"] = True
++            return
+         try:
+             _res = await _sc.adapter.edit_message(
+                 chat_id=source.chat_id, message_id=_sc.message_id, content=content, finalize=True,
+@@ -4462,6 +4600,9 @@
+         record) keeps legacy trust."""
+         _sc, source, session_key = turn_ctx.stream_consumer_holder[0], turn_ctx.source, turn_ctx.session_key
+         if not isinstance(response, dict) or response.get("failed"):
++            return
++        if getattr(_sc, "ordinary_native_preview_unconfirmed", False) is True:
++            response["_status_ordinary_preview_text_unknown"] = True
+             return
+         _final = response.get("final_response") or ""
+         _is_empty_sentinel = not _final or _final == "(empty)"
+@@ -4488,14 +4629,27 @@
+         _stale_finalized = _content_delivered and _recorded_final_match is False
+         if _stale_finalized:
+             _content_delivered = False
+-        # Plugin hooks may append content after streaming finished — then send the final version.
++        # A transform may change media directives while leaving the acknowledged body intact.
+         _transformed = bool(response.get("response_transformed"))
++        _needs_transformed_edit = _transformed
++        if (_transformed and _content_delivered and _recorded_final_match is True
++                and source.platform == Platform.TELEGRAM
++                and getattr(getattr(_sc, "cfg", None), "fence_ordinary_telegram_preview", False) is True):
++            # Require the final payload's own ACK, since the broader matcher also accepts commentary.
++            _needs_transformed_edit = _sc._delivered_final_text != _sc._display_payload(_final)
+         # Suppress the normal send only when the actual final reply reached the user.
+         _streamed = self._run_agent_stream_confirmed_final_delivery(_sc, _final, previewed=_previewed)
+         if _is_empty_sentinel:
+             return
+         _sk = session_key or "?"
+-        if not _transformed and (_streamed or _content_delivered):
++        if (getattr(_sc, "ordinary_split_delivery_started", False) is True
++                and (_needs_transformed_edit or _recorded_final_match is not True
++                     or not (_streamed or _content_delivered))):
++            # A confirmed split prefix remains visible. Completion may settle the selected files,
++            # but the ordinary full-body fallback would repeat already acknowledged text.
++            response["_status_ordinary_split_text_incomplete"] = True
++            return
++        if not _needs_transformed_edit and (_streamed or _content_delivered):
+             logger.info(
+                 "Suppressing normal final send for session %s: final delivery already confirmed (streamed=%s previewed=%s content_delivered=%s).",
+                 _sk, _streamed, _previewed, _content_delivered,
+@@ -4526,8 +4680,8 @@
+                     "Stale streamed finalize detected for session %s with no editable message; delivering complete response via normal final send (#71643).",
+                     _sk,
+                 )
+-        elif _transformed and _sc is not None:
+-            # Transformed after streaming: edit the streamed message instead of sending a duplicate.
++        elif _needs_transformed_edit and _sc is not None:
++            # Edit the existing streamed message to show the transformed text.
+             if _sc.message_id:
+                 await self._run_agent_edit_streamed_message(
+                     _sc, source, response, response["final_response"], _sk=_sk,
+--- a/gateway/stream_consumer.py
++++ b/gateway/stream_consumer.py
+@@ -18,15 +18,17 @@
+ import threading
+ import time
+ import uuid
++from collections import deque
+ from dataclasses import dataclass
+-from typing import Any, Callable, Optional
++from typing import Any, Awaitable, Callable, Optional
+ 
+ from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
+-from gateway.platforms.base import _custom_unit_to_cp
++from gateway.platforms.base import SendResult, _custom_unit_to_cp
+ from gateway.config import (
+     DEFAULT_STREAMING_EDIT_INTERVAL as _DEFAULT_STREAMING_EDIT_INTERVAL,
+     DEFAULT_STREAMING_BUFFER_THRESHOLD as _DEFAULT_STREAMING_BUFFER_THRESHOLD,
+     DEFAULT_STREAMING_CURSOR as _DEFAULT_STREAMING_CURSOR)
++from gateway.delivery_ledger import telegram_text_no_effect
+ from gateway.response_filters import (
+     is_intentional_silence_response as _is_intentional_silence_response,
+     is_partial_silence_marker as _is_partial_silence_marker)
+@@ -74,6 +76,9 @@
+     # (progressive editMessageText).  "off" is handled by the gateway.
+     transport: str = "edit"
+     chat_type: str = ""  # originating chat type; gates platform-specific drafts
++    fence_ordinary_telegram_preview: bool = False
++    ordinary_telegram_preview_editor: Optional[Callable[..., Awaitable[SendResult]]] = None
++    ordinary_telegram_stream_owner: Optional[Callable[[Any], bool]] = None
+ 
+ 
+ @dataclass
+@@ -195,6 +200,8 @@
+         # ``_stream_ledger`` mirrors ``_accumulated`` but is NOT truncated when
+         # overflow splits seal head chunks (reconcilable turn-final payload).
+         self._accumulated = self._stream_ledger = ""
++        self._pending_split_heads: deque[str] = deque()
++        self._split_reply_to_id = self._initial_reply_to_id
+         self._last_sent_text = ""    # skip redundant edits
+         self._fallback_final_send = False
+         self._fallback_prefix = ""
+@@ -271,6 +278,11 @@
+     final_response_sent = property(lambda self: self._final_response_sent)
+     message_id = property(lambda self: self._message_id)
+     final_content_delivered = property(lambda self: self._final_content_delivered)
++
++    @property
++    def ordinary_split_delivery_started(self) -> bool:
++        """The current ordinary Telegram segment has confirmed, sealed heads."""
++        return self.cfg.fence_ordinary_telegram_preview and self._turn_split_delivery
+ 
+     async def _notify_before_finalize(self) -> None:
+         """Run the pre-finalize hook exactly once, swallowing hook errors."""
+@@ -412,13 +424,13 @@
+     def flush_pending_sync(self, timeout: float = 5.0) -> bool:
+         """Block the agent worker thread until everything queued so far is delivered:
+         ``(_FLUSH, Event)`` barrier — run() drains earlier items (FIFO), finalizes the
+-        segment, sets the event.  False on timeout (consumer task may not be running)."""
++        segment, sets the event. False on timeout or if the consumer could not finish delivery."""
+         evt = threading.Event()
+         try:
+             self._queue.put((_FLUSH, evt))
+         except Exception:
+             return False
+-        return evt.wait(timeout=max(0.0, float(timeout)))
++        return evt.wait(timeout=max(0.0, float(timeout))) and not getattr(evt, "delivery_incomplete", False)
+ 
+     def _reopen_seed_pending(self) -> bool:
+         """Native stream, reopen requested after a boundary, nothing open yet."""
+@@ -440,12 +452,13 @@
+             logger.debug("on_new_message callback error", exc_info=True)
+ 
+     @staticmethod
+-    def _signal_flush(flush_event) -> None:
++    def _signal_flush(flush_event, *, delivered: bool = True) -> None:
+         """Wake a thread blocked in flush_pending_sync(), swallowing errors.  Every loop path
+         that consumed a ``_FLUSH`` barrier (incl. early ``continue``) must call this; a
+         missed set stalls the caller for the full timeout."""
+         if flush_event is not None:
+             with contextlib.suppress(Exception):
++                flush_event.delivery_incomplete = not delivered
+                 flush_event.set()
+ 
+     def _reset_segment_state(self, *, preserve_no_edit: bool = False) -> None:
+@@ -545,6 +558,7 @@
+         """Async task that drains the queue and edits the platform message."""
+         self._len_fn, self._safe_limit = self._resolve_length_budget()
+         await self._start_transports()
++        active_flush = None
+         try:
+             while True:
+                 # Session reset (/new, /stop): abandon rather than deliver stale deltas.
+@@ -552,6 +566,7 @@
+                     await self._abandon_native_stream()
+                     return
+                 tick = self._drain_queue()
++                active_flush = tick.flush_event
+ 
+                 # Boundary produces its own finalize and resets state, so it must
+                 # run before got_done/segment_break processing.
+@@ -567,12 +582,17 @@
+                     # A bare intentional-silence marker (NO_REPLY / [SILENT]): the
+                     # gateway's whole-response filter runs too late for a streamed
+                     # preview, so retract it here instead of finalizing.
+-                    if _is_intentional_silence_response(self._clean_for_display(self._accumulated)):
++                    silence_text = self._accumulated
++                    if self._pending_split_heads or self.ordinary_split_delivery_started:
++                        silence_text = self._stream_ledger
++                    if (not self.ordinary_native_preview_unconfirmed
++                            and _is_intentional_silence_response(self._clean_for_display(silence_text))):
+                         await self._suppress_silence_marker()
+                         return
+ 
+                 if self._should_edit(tick) and (
+-                    self._accumulated or (self._use_native_streaming and self._tool_progress_active)
++                    self._accumulated or self._pending_split_heads
++                    or (self._use_native_streaming and self._tool_progress_active)
+                 ):
+                     # Seal first: it clears the message id, so a remainder still over the limit
+                     # is split again below. A plain first send would let the adapter split it and
+@@ -581,22 +601,39 @@
+                     await self._seal_overflow_heads()
+                     # Overflow split.  Native streaming bypasses this: the adapter
+                     # truncates against the stream protocol's own limit.
+-                    if not self._use_native_streaming and self._first_send_overflows():
++                    if (not self._use_native_streaming and self._first_send_overflows()
++                            and not self.ordinary_native_preview_unconfirmed):
+                         if await self._split_first_send(tick):
+                             return
+-                        if self._first_send_overflows():
+-                            # A head send failed: keep the full text for the fallback final, and
+-                            # skip the boundary reset below that would clear it.
+-                            self._signal_flush(tick.flush_event)
++                        if self._pending_split_heads:
++                            # A proved-unsent preamble is incomplete at this boundary.
++                            # Release the barrier as failed and keep later segments independent.
++                            if tick.got_segment_break or tick.commentary_text is not None:
++                                if self.ordinary_native_preview_unconfirmed:
++                                    return
++                                if tick.commentary_text is not None:
++                                    await self._deliver_commentary(tick.commentary_text)
++                                else:
++                                    self._reset_segment_state()
++                                self._signal_flush(active_flush, delivered=False)
++                                active_flush = None
++                            await asyncio.sleep(0.05)
+                             continue
+                     # The split tail goes out now, so a commentary or tool boundary drained in
+                     # this tick still lands after it instead of being dropped.
+-                    await self._push_update(tick)
++                    if self.cfg.fence_ordinary_telegram_preview and not self._run_still_current():
++                        return
++                    if not self.ordinary_native_preview_unconfirmed:
++                        await self._push_update(tick)
+ 
+                 if tick.got_done:
+                     await self._finalize_turn(tick)
+                     return
+ 
++                flush_delivered = True
++                if self.cfg.fence_ordinary_telegram_preview and active_flush is not None:
++                    flush_delivered = (not self.ordinary_native_preview_unconfirmed
++                                       and (tick.update_visible or not self._clean_for_display(self._accumulated).strip()))
+                 if tick.commentary_text is not None:
+                     await self._deliver_commentary(tick.commentary_text)
+                 if tick.got_segment_break:
+@@ -605,7 +642,8 @@
+                 # Done last so the waiter unblocks only once everything queued
+                 # before the barrier is on screen.
+                 if tick.got_flush:
+-                    self._signal_flush(tick.flush_event)
++                    self._signal_flush(active_flush, delivered=flush_delivered)
++                    active_flush = None
+ 
+                 await asyncio.sleep(0.05)  # Small yield to not busy-loop
+ 
+@@ -614,6 +652,7 @@
+         except Exception as e:
+             logger.error("Stream consumer error: %s", e)
+         finally:
++            self._signal_flush(active_flush, delivered=not self.cfg.fence_ordinary_telegram_preview)
+             self._wake_flush_waiters()
+ 
+     # ── run() collaborators ─────────────────────────────────────────────
+@@ -624,8 +663,10 @@
+         # Shares the guarded ladder with the fallback path: a git pull while the gateway
+         # runs can pair new consumer code with an old in-memory adapter lacking
+         # message_len_fn_for_chat (#72628), which then falls back to message_len_fn.
+-        len_fn, _ = self._fallback_len_budget()
+-        return len_fn, max(500, self._raw_message_limit() - len_fn(self.cfg.cursor) - 100)
++        len_fn, raw_limit = self._fallback_len_budget()
++        if not self.cfg.fence_ordinary_telegram_preview:
++            raw_limit = self._raw_message_limit()
++        return len_fn, max(500, raw_limit - len_fn(self.cfg.cursor) - 100)
+ 
+     async def _start_transports(self) -> None:
+         """Resolve native/draft transport; native wins (adapters declaring it can't edit).
+@@ -693,14 +734,16 @@
+     def _adopt_final_text(self, final_raw: str) -> None:
+         """Adopt the authoritative final (see finish()) as the finalize content — only if this
+         consumer streamed something (a no-stream turn keeps the gateway's final-send
+-        ownership).  Split delivery: wholesale adoption would repeat sealed heads, refusing
+-        makes the gateway resend the ENTIRE body — so append only the suffix when the final
+-        strictly prefix-extends the ledger."""
+-        if not (self._accumulated or self._message_id or self._last_sent_text):
++        ownership). A final that extends a split delivery's ledger contributes only the
++        new suffix, preserving the text carried by the sealed heads."""
++        if not (self._accumulated or self._message_id or self._last_sent_text
++                or self._pending_split_heads or self.ordinary_split_delivery_started):
+             return
+         if not self._turn_split_delivery:
+             final_payload = self._clean_for_display(final_raw)
+-            if final_payload and final_payload != self._clean_for_display(self._accumulated):
++            current = self._stream_ledger if self._pending_split_heads else self._accumulated
++            if final_payload and final_payload != self._clean_for_display(current):
++                self._pending_split_heads.clear()
+                 self._accumulated = final_raw
+                 self._stream_ledger = final_raw
+             return
+@@ -708,6 +751,11 @@
+         if ledger and final_raw.startswith(ledger) and len(final_raw) > len(ledger):
+             self._accumulated += final_raw[len(ledger):]
+             self._stream_ledger = final_raw
++        elif (self.ordinary_split_delivery_started
++              and self._clean_for_display(final_raw).strip() != self._clean_for_display(ledger).strip()):
++            # A rewrite cannot replace already confirmed heads. Stop before sending stale text.
++            self._pending_split_heads.clear()
++            self._accumulated = ""
+ 
+     async def _eager_reopen_seed(self) -> None:
+         """Eager re-seed after a clarify answer (gate re-checked: state may have advanced).
+@@ -728,6 +776,8 @@
+ 
+     def _should_edit(self, tick: "_Tick") -> bool:
+         """Decide whether this tick flushes an edit/frame."""
++        if self.ordinary_native_preview_unconfirmed:
++            return False
+         if not tick.is_interim:
+             return True
+         if self.cfg.buffer_only:
+@@ -737,6 +787,8 @@
+             should_edit = bool(self._accumulated) or self._tool_progress_active
+         else:
+             elapsed = time.monotonic() - self._last_edit_time
++            if self._pending_split_heads:
++                return elapsed >= self._current_edit_interval
+             # buffer_threshold is a codepoint debounce heuristic, not a
+             # platform-limit check (_len_fn is for overflow).  It must not
+             # override an active flood backoff: while a refusal is being
+@@ -753,14 +805,16 @@
+         """No message to edit yet and the buffer overflows: seal only the head chunks; the
+         tail stays in _accumulated as the active preview later deltas edit in place.
+         True when the turn finished here (the run loop returns)."""
+-        chunks = self._truncate_for_stream(self._accumulated, self._safe_limit, self._len_fn)
+-        if len(chunks) <= 1:
+-            # Malformed/legacy adapter result must still be splittable.
+-            chunks = self._split_text_chunks(self._accumulated, self._safe_limit, self._len_fn)
++        if self.cfg.fence_ordinary_telegram_preview:
++            return await self._split_ordinary_first_send(tick)
++
++        chunks = self._first_send_chunks()
+         reply_to = self._initial_reply_to_id
+         heads_delivered = len(chunks) > 1
+         for chunk in chunks[:-1]:
+             new_id = await self._send_new_chunk(chunk, reply_to, final=tick.got_done)
++            if self.ordinary_native_preview_unconfirmed:
++                return tick.got_done
+             if new_id is None or new_id == reply_to:
+                 heads_delivered = False  # keep the full text intact for the gateway fallback
+                 break
+@@ -769,9 +823,7 @@
+         if heads_delivered:
+             # truncate_message suffixes multi-chunk output with " (n/n)"; the tail is the LIVE
+             # preview later deltas extend, so a kept indicator ends up embedded mid-reply.
+-            tail = chunks[-1]
+-            indicator = f" ({len(chunks)}/{len(chunks)})"
+-            self._accumulated = tail[: -len(indicator)] if tail.endswith(indicator) else tail
++            self._accumulated = self._first_send_tail(chunks)
+             # Flag BEFORE the tail send: fresh-final replaces every tracked preview
+             # with one message, which is only valid while the active message holds
+             # the whole answer — deleting sealed heads drops delivered text.
+@@ -796,11 +848,75 @@
+             self._fallback_prefix = ""
+         return False
+ 
++    def _first_send_chunks(self) -> list[str]:
++        chunks = self._truncate_for_stream(self._accumulated, self._safe_limit, self._len_fn)
++        if len(chunks) <= 1:
++            # Malformed/legacy adapter result must still be splittable.
++            return self._split_text_chunks(self._accumulated, self._safe_limit, self._len_fn)
++        return chunks
++
++    @staticmethod
++    def _first_send_tail(chunks: list[str]) -> str:
++        indicator = f" ({len(chunks)}/{len(chunks)})"
++        return chunks[-1].removesuffix(indicator)
++
++    async def _split_ordinary_first_send(self, tick: "_Tick") -> bool:
++        """Commit each confirmed head once and leave pending heads ahead of the live tail."""
++        while self._first_send_overflows():
++            if not self._pending_split_heads:
++                chunks = self._first_send_chunks()
++                if len(chunks) > 1:
++                    self._pending_split_heads.extend(chunks[:-1])
++                    self._accumulated = self._first_send_tail(chunks)
++                else:
++                    # A split that trimmed trailing breaks may contain just one sendable head.
++                    self._pending_split_heads.extend(chunks)
++                    self._accumulated = ""
++                if not self._pending_split_heads:
++                    break
++
++            chunk = self._clean_for_display(self._pending_split_heads[0])
++            if not chunk.strip():
++                self._pending_split_heads.popleft()
++                continue
++
++            if not self._run_still_current():
++                return True
++            metadata = self._metadata_for_send(final=tick.got_done, expect_edits=not tick.got_done)
++            options = dict(chat_id=self.chat_id, content=chunk, reply_to=self._split_reply_to_id,
++                           metadata=metadata)
++            result = await self._send_stream_text(**options)
++            if (not tick.is_interim and telegram_text_no_effect(result)
++                    and self._run_still_current()):
++                result = await self._send_stream_text(**options)
++            self._last_edit_time = time.monotonic()
++            if self.ordinary_native_preview_unconfirmed or not result.success:
++                return tick.got_done
++
++            message_id = str(result.message_id)
++            if (message_id == self._split_reply_to_id
++                    or message_id in self._segment_preview_message_ids):
++                self._ordinary_native_preview_unconfirmed = True
++                return tick.got_done
++            self._pending_split_heads.popleft()
++            raw = result.raw_response if isinstance(result.raw_response, dict) else {}
++            message_ids = raw.get("message_ids")
++            self._split_reply_to_id = str(message_ids[-1]) if message_ids else message_id
++            self._turn_split_delivery = True
++            self._already_sent = True
++            self._track_preview_ids_from_result(result)
++            self._notify_new_message()
++        if tick.got_done and not self._accumulated and self.ordinary_split_delivery_started:
++            await self._notify_before_finalize()
++            self._mark_final_delivered(record=self._stream_ledger)
++            return True
++        return False
++
+     def _overflows(self) -> bool:
+         return self._len_fn(self._accumulated) > self._safe_limit
+ 
+     def _first_send_overflows(self) -> bool:
+-        return self._message_id is None and self._overflows()
++        return self._message_id is None and (bool(self._pending_split_heads) or self._overflows())
+ 
+     async def _seal_overflow_heads(self) -> None:
+         """Existing message overflowing: seal it with the head, start a new message for the rest."""
+@@ -814,7 +930,7 @@
+             # rich-text pass now.  is_turn_final=False: a split head is not the
+             # answer, so fresh-final must not mark the turn delivered on it.
+             ok = await self._send_or_edit(chunk, finalize=True, is_turn_final=False)
+-            if self._fallback_final_send or not ok:
++            if self.ordinary_native_preview_unconfirmed or self._fallback_final_send or not ok:
+                 break  # keep the full text intact for the fallback final send
+             self._accumulated = self._accumulated[split_at:].lstrip("\n")
+             self._message_id = None
+@@ -874,6 +990,8 @@
+ 
+     async def _finalize_edit_path(self, tick: "_Tick") -> None:
+         """Edit-transport finalize (the non-native got_done branches, in priority order)."""
++        if self.ordinary_native_preview_unconfirmed:
++            return
+         if self._fallback_final_send:
+             await self._send_fallback_final(self._accumulated)
+         elif self._final_response_sent:
+@@ -890,7 +1008,7 @@
+             # The edit may exhaust flood strikes → fallback mode: send the unsent tail.
+             if not await self._finalize_edit(self._accumulated) and self._fallback_final_send:
+                 await self._send_fallback_final(self._accumulated)
+-        elif not self._already_sent:
++        elif not self._already_sent or self.ordinary_split_delivery_started:
+             # Retry after the finalize tick failed.  finalize=True keeps stream-is-the-
+             # message adapters out of the draft-frame branch, whose dedupe against the
+             # last UNSEALED frame would report success with no transport call.
+@@ -931,8 +1049,8 @@
+         # If the segment-break edit or send didn't land (flood control / fallback mode, or a
+         # failed first send of a split tail with no message id yet), _accumulated holds unseen
+         # pre-boundary text — flush it before the reset clears it.
+-        if (self._accumulated and not tick.update_visible
+-                and self._message_id != "__no_edit__"):
++        if (not self.cfg.fence_ordinary_telegram_preview and self._accumulated and not tick.update_visible
++                and not self.ordinary_native_preview_unconfirmed and self._message_id != "__no_edit__"):
+             await self._flush_segment_tail_on_edit_failure()
+         self._reset_segment_state(preserve_no_edit=True)
+ 
+@@ -941,6 +1059,9 @@
+         platforms apply formatting; is_turn_final=False because this handler owns the flags.
+         Only a successful edit confirms delivery — a partial send may be just "Let me
+         search…", not the answer."""
++        if self.cfg.fence_ordinary_telegram_preview and (
++                self.ordinary_native_preview_unconfirmed or not self._run_still_current()):
++            return
+         best_effort_ok = False
+         if self._accumulated and self._message_id:
+             with contextlib.suppress(Exception):
+@@ -960,7 +1081,7 @@
+             while True:
+                 item = self._queue.get_nowait()
+                 if isinstance(item, tuple) and len(item) == 2 and item[0] is _FLUSH:
+-                    self._signal_flush(item[1])
++                    self._signal_flush(item[1], delivered=not self.cfg.fence_ordinary_telegram_preview)
+ 
+     @staticmethod
+     # Strip MEDIA:<path> tags before display. Uses the shared anchored MEDIA_TAG_CLEANUP_RE from
+--- a/gateway/stream_consumer_fallback.py
++++ b/gateway/stream_consumer_fallback.py
+@@ -24,7 +24,7 @@
+         if not text.strip():
+             return reply_to_id
+         try:
+-            result = await self.adapter.send(
++            result = await self._send_stream_text(
+                 chat_id=self.chat_id, content=text, reply_to=reply_to_id,
+                 metadata=self._metadata_for_send(final=final, expect_edits=not final))
+             if not (result.success and result.message_id):
+@@ -230,11 +230,11 @@
+             kwargs["reply_to"] = reply_to
+         result = None
+         for attempt in range(2):
+-            result = await self.adapter.send(**kwargs)
++            result = await self._send_stream_text(**kwargs)
+             if getattr(result, "success", False):
+                 break
+             retry_delay = self._fallback_flood_retry_delay(result)
+-            if attempt or retry_delay is None:
++            if attempt or retry_delay is None or self.ordinary_native_preview_unconfirmed:
+                 break  # non-flood error, long flood wait, or second failure
+             raw = getattr(result, "raw_response", None)
+             if isinstance(raw, dict) and raw.get("partial_overflow"):
+@@ -326,7 +326,7 @@
+             # Interim: must never seal a native stream (see _send_commentary).
+             _md = dict(self.metadata) if self.metadata else {}
+             _md["_interim_send"] = True
+-            result = await self.adapter.send(chat_id=self.chat_id, content=tail, metadata=_md)
++            result = await self._send_stream_text(chat_id=self.chat_id, content=tail, metadata=_md)
+             if result.success:
+                 self._already_sent = True
+         except Exception as e:
+--- a/gateway/stream_consumer_transport.py
++++ b/gateway/stream_consumer_transport.py
+@@ -11,7 +11,11 @@
+ import time
+ from typing import Any, Optional
+ 
++from gateway.delivery_ledger import (
++    delivery_acknowledged, telegram_text_no_effect, telegram_text_sdk_owner, telegram_text_send_scope,
++)
+ from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
++from gateway.platforms.base import SendResult
+ from gateway.stream_consumer_fences import ensure_closed_code_fences
+ from hermes_cli.observability.shared_metrics_gateway import stops_reply_clock
+ 
+@@ -218,6 +222,79 @@
+         """A real (editable, deletable) preview message id is on screen."""
+         return bool(self._message_id) and self._message_id != "__no_edit__"
+ 
++    @property
++    def ordinary_native_preview(self):
++        """Return the native preview ACK only while its message remains the active edit target."""
++        receipt = getattr(self, "_ordinary_native_preview", None)
++        if receipt is not None and str(receipt[1].message_id) == str(self._message_id):
++            return receipt
++        return None
++
++    @property
++    def ordinary_native_preview_started(self) -> bool:
++        """A first native send may have taken effect even before its ACK arrived."""
++        return getattr(self, "_ordinary_native_preview_started", False)
++
++    @property
++    def ordinary_native_preview_unconfirmed(self) -> bool:
++        return getattr(self, "_ordinary_native_preview_unconfirmed", False)
++
++    async def _send_stream_text(self, *, capture_preview: bool = False, **options):
++        """Submit a stream body or chunk, preserving a possibly committed Telegram send."""
++        if self.ordinary_native_preview_unconfirmed:
++            return SendResult(success=False, error="ordinary_preview_unconfirmed", retryable=False)
++        prior_send = self.ordinary_native_preview_started
++        if capture_preview and callable(getattr(type(self.adapter), "send_preview_with_receipt", None)):
++            self._ordinary_native_preview = None
++            self._ordinary_native_preview_started = True
++
++            def record_receipt(adapter, message):
++                self._ordinary_native_preview = (adapter, message)
++
++            send = self.adapter.send_preview_with_receipt
++            options["record_receipt"] = record_receipt
++        else:
++            send = self.adapter.send
++        if not self.cfg.fence_ordinary_telegram_preview:
++            return await send(**options)
++
++        self._ordinary_native_preview_started = True
++        self._ordinary_native_preview_unconfirmed = True
++        owner = self.cfg.ordinary_telegram_stream_owner
++        prior_sdk_owner = sdk_owner = telegram_text_sdk_owner()
++        if owner is not None:
++            if not self._run_still_current() or not owner(self.adapter):
++                return SendResult(success=False, error="delivery_owner_changed", retryable=False)
++            matches_route = self.adapter._bind_text_sdk_route(
++                options["chat_id"], options.get("reply_to"), options.get("metadata"))
++
++            def sdk_owner(candidate, route, chunk_index):
++                return (self._run_still_current() and owner(candidate) and matches_route(route, chunk_index)
++                        and (prior_sdk_owner is None or prior_sdk_owner(candidate, route, chunk_index)))
++
++        with telegram_text_send_scope(True, sdk_owner=sdk_owner):
++            result = await send(**options)
++            raw = result.raw_response if isinstance(result.raw_response, dict) else {}
++            # Markdown formatting can split one consumer head into several Telegram messages.
++            # The adapter only attaches this exact remainder when delivery of it is ruled out.
++            if (owner is not None and not result.success and raw.get("partial_overflow") is True
++                    and raw.get("undelivered_chunks") and raw.get("delivered_message_ids")
++                    and self._run_still_current() and owner(self.adapter)):
++                resumed = await self.adapter._resume_partial_send(
++                    options["chat_id"], result, reply_to=options.get("reply_to"), metadata=options.get("metadata"))
++                if resumed is not None:
++                    result = resumed
++        if owner is not None and (not self._run_still_current() or not owner(self.adapter)):
++            return SendResult(success=False, error="delivery_owner_changed", retryable=False)
++        if telegram_text_no_effect(result):
++            self._ordinary_native_preview_started = prior_send
++            self._ordinary_native_preview_unconfirmed = False
++        elif delivery_acknowledged("telegram", result):
++            self._ordinary_native_preview_unconfirmed = False
++        elif getattr(result, "success", False):
++            return SendResult(success=False, error="ordinary_preview_unconfirmed", retryable=False)
++        return result
++
+     def _should_send_fresh_final(self) -> bool:
+         """True when fresh-final is enabled and a real preview has been visible ≥ threshold.
+ 
+@@ -281,7 +358,7 @@
+             return False
+         stale_ids = self._stale_preview_ids()
+         try:
+-            result = await self.adapter.send(
++            result = await self._send_stream_text(
+                 chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=True))
+         except Exception as e:
+             logger.debug("Fresh-final send failed, falling back to edit: %s", e)
+@@ -340,6 +417,7 @@
+         # carried — _end_segment sees update_visible=True and resets the segment.
+         preamble_finalize = finalize and not is_turn_final
+         if (self._message_id is None and len(visible_stripped) < self._MIN_NEW_MSG_CHARS
++                and not self.ordinary_split_delivery_started
+                 and (preamble_finalize or (self.cfg.cursor and self.cfg.cursor in text))):
+             # Mid-stream: accumulate more.  Segment-break finalize: dropped (see above).
+             return True
+@@ -362,7 +440,11 @@
+                     # A failed send disabled edits: a preview sent now could never be updated and
+                     # would stay on screen truncated next to the final reply. Send only the final.
+                     return False
+-                return await self._first_send(text, finalize=finalize)
++                sent = await self._first_send(text, finalize=finalize)
++                if sent and self.cfg.fence_ordinary_telegram_preview and finalize and is_turn_final:
++                    # A fresh final has an ACK already; a second SDK edit can only weaken it.
++                    self._final_response_sent = True
++                return sent
+             if not self._edit_supported:
+                 return False  # edits unsupported; fallback path sends the final
+             return await self._edit_existing(text, finalize=finalize, is_turn_final=is_turn_final)
+@@ -457,9 +539,16 @@
+                 "declined this destination for this run"
+             )
+             return False
+-        result = await self.adapter.send(
++        if (not finalize and self.cfg.ordinary_telegram_stream_owner is not None
++                and not self.adapter._fits_editable_text_preview(text)):
++            # A formatted multi-message send has no native receipt for a single editable preview.
++            # Leave the text buffered for the next split or the final send.
++            return False
++        metadata = self._metadata_for_send(final=finalize, expect_edits=not finalize)
++        result = await self._send_stream_text(
+             chat_id=self.chat_id, content=text, reply_to=self._initial_reply_to_id,
+-            metadata=self._metadata_for_send(final=finalize, expect_edits=not finalize))
++            metadata=metadata, capture_preview=True,
++        )
+         if not result.success:
+             self._edit_supported = False
+             return False
+@@ -477,6 +566,8 @@
+ 
+     async def _edit_existing(self, text: str, *, finalize: bool, is_turn_final: bool) -> bool:
+         """Edit the live preview (or replace it via fresh-final when finalizing)."""
++        if self.cfg.fence_ordinary_telegram_preview:
++            return await self._edit_ordinary_existing(text, finalize=finalize, is_turn_final=is_turn_final)
+         # REQUIRES_EDIT_FINALIZE adapters need the finalize=True edit even when
+         # unchanged; everyone else short-circuits.
+         if text == self._last_sent_text and not (finalize and self._adapter_requires_finalize):
+@@ -494,6 +585,8 @@
+             prefers_fresh or (not has_prefers_hook and self._should_send_fresh_final())
+         ) and await self._try_fresh_final(text, is_turn_final=is_turn_final):
+             return True
++        if self.ordinary_native_preview_unconfirmed:
++            return False
+         result = await self._edit_message(message_id=self._message_id, content=text,
+                                           finalize=finalize)
+         if not result.success:
+@@ -520,6 +613,36 @@
+         else:
+             self._last_sent_text = text
+         self._flood_strikes = 0
++        return True
++
++    async def _edit_ordinary_existing(self, text: str, *, finalize: bool, is_turn_final: bool) -> bool:
++        if self.ordinary_native_preview_unconfirmed:
++            return False
++        receipt = self.ordinary_native_preview
++        editor = self.cfg.ordinary_telegram_preview_editor
++        # Even a thrown exception may follow a committed edit. Keep the fence until
++        # a native ACK proves the exact body on the original preview.
++        self._ordinary_native_preview_unconfirmed = True
++        if not receipt or receipt[0] is not self.adapter or editor is None or not self._run_still_current():
++            return False
++
++        def record_receipt(adapter, message):
++            self._ordinary_native_preview = (adapter, message)
++
++        result = await editor(receipt[1], text, finalize=finalize, record_receipt=record_receipt)
++        if result.success is not True:
++            if not finalize and telegram_text_no_effect(result):
++                self._ordinary_native_preview_unconfirmed = False
++            return False
++        self._ordinary_native_preview_unconfirmed = False
++        if isinstance(result.raw_response, dict) and result.raw_response.get("skipped"):
++            return True
++        self._last_sent_text = text
++        self._flood_strikes = 0
++        if finalize and is_turn_final:
++            # The regular Telegram consumer asks for a redundant finalize. This exact in-place
++            # ACK already settles the final body, so the next phase should only record it.
++            self._final_response_sent = True
+         return True
+ 
+     def _enter_fallback_mode(self, prefix: str) -> None:
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -4331,6 +4331,14 @@
+         async with self._chat_send_lock(chat_id):
+             return await self._send_text_locked(chat_id, content, reply_to, metadata)
+ 
++    def _fits_editable_text_preview(self, content: str) -> bool:
++        return utf16_len(self.format_message(content)) <= self.MAX_MESSAGE_LENGTH
++
++    async def send_preview_with_receipt(self, chat_id, content, reply_to, metadata, *, record_receipt):
++        """Expose the native single-message ACK to the stream that requested an editable preview."""
++        metadata = {**(metadata or {}), "_telegram_preview_receipt": record_receipt}
++        return await self.send(chat_id, content, reply_to=reply_to, metadata=metadata)
++
+     async def _send_external_word_hold(self, runner, event, source, binding) -> None:
+         from agent.estop import is_engaged
+         from gateway.external_word_intent import HOLD_REPLY, hold_dispatch_clear, hold_generation_current
+@@ -4469,6 +4477,11 @@
+                 return self._with_partial_send(outcome, chunks[len(delivered) - prior:], delivered)
+             msg, used_thread_fallback = outcome
+             delivered.append(str(msg.message_id))
++        record_preview = (metadata or {}).get("_telegram_preview_receipt")
++        if (prior == 0 and len(chunks) == 1 and not used_thread_fallback and callable(record_preview)
++                and TELEGRAM_AVAILABLE and isinstance(msg, Message)):
++            with contextlib.suppress(Exception):
++                record_preview(self, msg)
+         await self._retrigger_typing(chat_id, metadata)
+         return SendResult(
+             success=True, message_id=delivered[0] if delivered else None,
+@@ -4513,6 +4526,8 @@
+                 return await self._send_chunks(chat_id, list(undelivered), delivered, reply_to, metadata, error_types)
+             except Exception as e:
+                 classified = self._classify_send_exception(e, error_types)
++                if telegram_text_send_fenced():
++                    classified.retryable = self._text_no_effect_exception(e)
+                 return self._with_partial_send(
+                     classified, list(undelivered)[len(delivered) - prior:], delivered, tail_certain=classified.retryable)
+ 
+@@ -4543,6 +4558,82 @@
+                     self._status_message_ids.pop(stale, None)
+             self._status_message_ids[key] = str(result.message_id)
+         return result
++
++    def _ordinary_preview_message_id(self, preview, authority):
++        if not TELEGRAM_AVAILABLE or not isinstance(preview, Message):
++            return None
++        with contextlib.suppress(AttributeError, RuntimeError, TypeError, ValueError):
++            if (type(preview.message_id) is int and preview.message_id > 0
++                    and str(preview.chat.id) == authority.chat_id and preview.get_bot() is authority.bot
++                    and preview.from_user.is_bot is True and preview.from_user.id == authority.bot.id
++                    and getattr(preview, "direct_messages_topic", None) is None
++                    and self._message_thread_id_for_send(preview.message_thread_id)
++                    == self._message_thread_id_for_send(authority.thread_id)
++                    and preview.reply_to_message.chat.id == preview.chat.id
++                    and str(preview.reply_to_message.message_id) == authority.reply_to):
++                return preview.message_id
++        return None
++
++    async def edit_ordinary_document_preview(
++        self, preview, content: str, *, authority, finalize: bool = True, record_receipt=None,
++    ) -> SendResult:
++        """Edit only the native preview owned by the current ordinary reply."""
++        if not isinstance(authority, _OrdinaryFifoTextAuthority):
++            return SendResult(success=False, error="delivery_owner_changed")
++        message_id = self._ordinary_preview_message_id(preview, authority)
++        if message_id is None:
++            return SendResult(success=False, error="ordinary_preview_unbound")
++        if not content.strip() or utf16_len(content) > self.MAX_MESSAGE_LENGTH:
++            return SendResult(success=False, error="ordinary_preview_edit_unsupported")
++
++        from telegram.error import BadRequest
++
++        def acknowledges(reply, text, *, markdown):
++            return (self._ordinary_preview_message_id(reply, authority) == message_id
++                    and (reply.text_markdown_v2 if markdown else reply.text) == text)
++
++        async def edit(text, *, markdown):
++            async def submit():
++                # Ownership is checked after scheduling the deadline's SDK task.
++                authority.require_current(self)
++                kwargs = {"parse_mode": ParseMode.MARKDOWN_V2} if markdown else {}
++                return await authority.bot.edit_message_text(
++                    chat_id=normalize_telegram_chat_id(authority.chat_id), message_id=message_id, text=text, **kwargs)
++
++            try:
++                reply = await _await_with_thread_deadline(
++                    submit(), timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)
++            except BadRequest as exc:
++                if not str(exc).casefold().startswith("message is not modified"):
++                    raise
++                reply = preview
++            return reply if acknowledges(reply, text, markdown=markdown) else None
++
++        try:
++            authority.require_current(self)
++            if not finalize and self._chat_outbound_slot_remaining(authority.chat_id) > 0:
++                return SendResult(success=True, message_id=str(message_id), raw_response={"skipped": True})
++            self._hold_chat_outbound_slot(authority.chat_id)
++            if finalize:
++                try:
++                    acknowledged = await edit(self.format_message(content), markdown=True)
++                except BadRequest as exc:
++                    if not str(exc).casefold().startswith(("can't parse entities", "message is too long")):
++                        raise
++                    acknowledged = await edit(_strip_mdv2(content), markdown=False)
++            else:
++                acknowledged = await edit(content, markdown=False)
++            authority.require_current(self)
++        except _OrdinaryFifoTextOwnerLost:
++            return SendResult(success=False, error="delivery_owner_changed")
++        except Exception as exc:
++            result = SendResult(success=False, error="ordinary_preview_edit_unconfirmed")
++            return _ordinary_text_unsent(result) if self._text_no_effect_exception(exc) else result
++        if acknowledged is None:
++            return SendResult(success=False, error="ordinary_preview_edit_unconfirmed")
++        if record_receipt is not None:
++            record_receipt(self, acknowledged)
++        return SendResult(success=True, message_id=str(message_id))
+ 
+     async def _edit_text(self, chat_id: str, message_id: str, text: str, parse_mode: Any = None) -> None:
+         """``editMessageText`` with normalized ids; ``parse_mode=None`` sends plain text."""
+--- a/tests/gateway/test_stream_consumer.py
++++ b/tests/gateway/test_stream_consumer.py
+@@ -9,6 +9,36 @@
+ from agent.think_scrubber import THINK_TAG_NAMES
+ from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+ 
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("proved_unsent", [False, True])
++async def test_ordinary_telegram_final_retries_only_proved_no_effect(proved_unsent):
++    from gateway.delivery_ledger import telegram_text_send_fenced
++    from gateway.platforms.base import SendResult
++
++    attempts = []
++
++    class TelegramPreview:
++        MAX_MESSAGE_LENGTH = 4096
++
++        async def send_preview_with_receipt(self, *, content, **kwargs):
++            assert telegram_text_send_fenced()
++            attempts.append(content)
++            if len(attempts) == 1:
++                return SendResult(success=False, raw_response={"telegram_text_no_effect": proved_unsent})
++            return SendResult(success=True, message_id="42")
++
++    consumer = GatewayStreamConsumer(
++        TelegramPreview(), "123", StreamConsumerConfig(cursor="", fence_ordinary_telegram_preview=True),
++    )
++    text = "Two requested documents are ready."
++    consumer.on_delta(text)
++    consumer.finish(text)
++    await consumer.run()
++
++    assert attempts == [text] * (2 if proved_unsent else 1)
++    assert consumer.ordinary_native_preview_unconfirmed is not proved_unsent
++    assert consumer.final_content_delivered is proved_unsent
+ 
+ 
+ 
