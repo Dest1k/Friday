@@ -44,17 +44,23 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
     No exception text, arbitrary class/function/file names, locals, credentials,
     task content or principal identifiers. Failure never withholds owned stop.
     """
+    import hashlib
+    import logging
     import os
     import stat
     import secrets
     import sys
+    writing = False
     try:
         phases = {'controller_cleanup', 'host_cleanup', 'reconcile', 'executor_submit',
                   'await_start', 'wait_observation', 'runtime_check', 'stop_requested',
                   'observe', 'notify_finished'}
         reference = row.get('existing_task_id')
+        worker_kind = row.get('worker_kind')
+        if type(worker_kind) is not str or worker_kind not in ('dsh', 'a0'):
+            worker_kind = None
         if control is None:
-            if (row.get('worker_kind') != 'dsh' or phase not in phases
+            if (worker_kind is None or phase not in phases
                     or type(reference) is not str
                     or not re.fullmatch(r'native-[0-9a-f]{64}', reference)):
                 return False
@@ -80,7 +86,8 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
                  AssociationLockBusy: 'association_lock_busy',
                  json.JSONDecodeError: 'json_decode_error'}
         for module, name, label in (('adapters.dsh', 'AdapterError', 'dsh_adapter_error'),
-                                   ('controller', 'ControllerError', 'controller_error')):
+                                    ('adapters.a0_config', 'A0Error', 'a0_adapter_error'),
+                                    ('controller', 'ControllerError', 'controller_error')):
             loaded = sys.modules.get(__package__ + '.' + module)
             cls = vars(loaded).get(name) if loaded is not None else None
             if isinstance(cls, type): known[cls] = label
@@ -91,6 +98,7 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
         root = Path(__file__).absolute().parent
         modules = ('host.py', 'controller.py', 'associations.py', 'host_record.py',
                    'host_runtime.py', 'supervision.py', 'adapters/dsh.py',
+                   'adapters/a0.py', 'adapters/a0_config.py', 'adapters/a0_native.py',
                    'adapters/contract.py', 'results.py', 'result_tool.py', 'artifacts.py')
         allowed = {str(root/name): name for name in modules}
         for name in ('friday_cli_caller', 'friday_user_scope', 'friday_cli_work',
@@ -117,11 +125,25 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
             if cause is None: cause = BaseException.__context__.__get__(cursor)
             if cause is None or id(cause) in seen: break
             seen.add(id(cause)); causes.append(location(cause, 4)); cursor = cause
+        worker_request = None
+        correlation = row.get('host', {}).get('binding', {}).get('correlation')
+        if worker_kind is not None and type(correlation) is dict:
+            from .admission import CALL_FIELDS
+
+            if set(correlation) == set(CALL_FIELDS):
+                values = [correlation[key] for key in CALL_FIELDS]
+                if all(type(value) is str and bool(value.strip()) and '\x00' not in value
+                       and len(value.encode('utf-8')) <= 512 for value in values):
+                    # Same ordered native call identity as the request record.
+                    worker_request = hashlib.sha256(json.dumps(
+                        values, ensure_ascii=False, separators=(',', ':'),
+                    ).encode()).hexdigest()
         native = row.get('native') or {}
         invocation = native.get('invocation_id')
         if type(invocation) is not str or not re.fullmatch('[0-9a-f]{32}', invocation):
             invocation = None
         value = {'schema': 'friday.worker-async-failure.v1', 'reference': reference,
+                 'worker_kind': worker_kind, 'worker_request_sha256': worker_request,
                  'invocation_id': invocation, 'phase': phase,
                  **primary, 'causes': causes,
                  'observed_unix': time.time(), 'observed_monotonic': time.monotonic(),
@@ -130,8 +152,10 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
             value.update(schema='friday.worker-control-failure.v1', **control)
         data = (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
         if len(data) > 4096: return False
+        writing = True
         directory = Path(directory)
-        if not directory.is_absolute() or directory.resolve() != directory: return False
+        if not directory.is_absolute() or directory.resolve() != directory:
+            raise PermissionError('worker_diagnostic_directory_unproved')
         parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         temporary = '.worker-failure-' + secrets.token_hex(16)
         created = False
@@ -141,7 +165,7 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
             info = os.fstat(parent)
             if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
                     or identity(directory.lstat()) != identity(info)):
-                return False
+                raise PermissionError('worker_diagnostic_directory_unproved')
             name = record_name
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                          0o600, dir_fd=parent)
@@ -150,9 +174,17 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
                 os.fchmod(stream.fileno(), 0o600)
                 if stream.write(data) != len(data): raise OSError('short_diagnostic_write')
                 stream.flush(); os.fsync(stream.fileno())
-            if identity(directory.lstat()) != identity(info): return False
+            if identity(directory.lstat()) != identity(info):
+                raise PermissionError('worker_diagnostic_directory_unproved')
             # Link a complete fsynced inode once. Never replace earlier evidence.
-            os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            try:
+                os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            except FileExistsError:
+                existing = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if (not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid()
+                        or stat.S_IMODE(existing.st_mode) != 0o600):
+                    raise
+                return False  # The existing observation is immutable.
             os.fsync(parent)
             return True
         finally:
@@ -161,26 +193,35 @@ def _record_async_failure(directory, row, phase, error, *, control=None):
             finally:
                 os.close(parent)
     except BaseException:
+        if writing:
+            try:
+                logging.getLogger(__name__).warning("worker_failure_observation_write_failed")
+            except BaseException:
+                pass
         return False
 
 
-def _record_request_failure(directory, phase, error, *, public_error, task_id=None, session_id=None):
+def _record_request_failure(directory, phase, error, *, public_error, task_id=None, session_id=None,
+                            worker_kind=None, row=None):
     """Write bounded private refusal metadata; never grant authority or retry.
 
     The caller retains the original public refusal. No exception text, task
     arguments, environment, raw principal or path is serialized.
     """
     import hashlib
+    import logging
     import os
+    import re
     import secrets
     import stat
     import sys
+    writing = False
     try:
         admission_phases = {'state_directory', 'request', 'owner', 'user_scope',
                             'native_match', 'cli_correlation', 'scope_owner'}
         setup_phases = {'availability', 'existing_job', 'runtime_configuration',
                         'runtime_check', 'runtime_binding', 'retained_input_source',
-                        'association_claim', 'input_staging', 'scheduler'}
+                        'association_claim', 'input_staging', 'a0_capability', 'scheduler'}
         if ((public_error == 'unproved_admission' and phase not in admission_phases)
                 or (public_error == 'worker_not_available' and phase not in setup_phases)
                 or public_error not in {'unproved_admission', 'worker_not_available'}):
@@ -209,10 +250,15 @@ def _record_request_failure(directory, phase, error, *, public_error, task_id=No
         cls = vars(loaded).get('ScopeDenied') if loaded is not None else None
         if isinstance(cls, type):
             known[cls] = 'scope_denied'
+        loaded = sys.modules.get(__package__ + '.adapters.a0_config')
+        cls = vars(loaded).get('A0Error') if loaded is not None else None
+        if isinstance(cls, type):
+            known[cls] = 'a0_adapter_error'
         root = Path(__file__).absolute().parent
         allowed = {str(root/name): name for name in
                    ('host.py', 'boundary.py', 'admission.py', 'associations.py', 'results.py',
-                    'host_runtime.py', 'inputs.py', 'adapters/dsh.py')}
+                    'host_runtime.py', 'inputs.py', 'adapters/dsh.py',
+                    'adapters/a0.py', 'adapters/a0_config.py', 'adapters/a0_native.py')}
         for name in ('friday_user_scope', 'friday_cli_work', 'plugins_state'):
             loaded = sys.modules.get('hermes_cli.' + name)
             path = vars(loaded).get('__file__') if loaded is not None else None
@@ -227,7 +273,17 @@ def _record_request_failure(directory, phase, error, *, public_error, task_id=No
                 frames.append({'module': module, 'line': tb.tb_lineno})
                 frames = frames[-8:]
             tb = tb.tb_next
+        if type(worker_kind) is not str or worker_kind not in ('dsh', 'a0'):
+            worker_kind = None
+        reference = None
+        if native and type(row) is dict and row.get('worker_kind') == worker_kind:
+            binding = row.get('host', {}).get('binding', {})
+            candidate = row.get('existing_task_id')
+            if (binding.get('correlation') == dict(zip(CALL_FIELDS, call))
+                    and type(candidate) is str and re.fullmatch(r'native-[0-9a-f]{64}', candidate)):
+                reference = candidate
         value = {'schema': 'friday.worker-request-failure.v1', 'phase': phase,
+                 'worker_kind': worker_kind, 'reference': reference,
                  'public_error': public_error,
                  'request_sha256': digest,
                  'correlation_kind': 'native_call' if native else 'local_only',
@@ -243,9 +299,10 @@ def _record_request_failure(directory, phase, error, *, public_error, task_id=No
         data = (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
         if len(data) > 4096:
             return False
+        writing = True
         directory = Path(directory)
         if not directory.is_absolute() or directory.resolve() != directory:
-            return False
+            raise PermissionError('worker_diagnostic_directory_unproved')
         parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         temporary = '.worker-request-failure-' + secrets.token_hex(16)
         created = False
@@ -255,7 +312,7 @@ def _record_request_failure(directory, phase, error, *, public_error, task_id=No
             info = os.fstat(parent)
             if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
                     or identity(directory.lstat()) != identity(info)):
-                return False
+                raise PermissionError('worker_diagnostic_directory_unproved')
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                          0o600, dir_fd=parent)
             created = True
@@ -265,9 +322,21 @@ def _record_request_failure(directory, phase, error, *, public_error, task_id=No
                     raise OSError('short_diagnostic_write')
                 stream.flush(); os.fsync(stream.fileno())
             if identity(directory.lstat()) != identity(info):
-                return False
-            name = 'worker-request-failure-' + digest + '-' + phase + '.json'
-            os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                raise PermissionError('worker_diagnostic_directory_unproved')
+            key = ['worker-request-failure', digest, phase]
+            if worker_kind is not None:
+                key.append(worker_kind)
+            if reference is not None:
+                key.append(reference.removeprefix('native-'))
+            name = '-'.join(key) + '.json'
+            try:
+                os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            except FileExistsError:
+                existing = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if (not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid()
+                        or stat.S_IMODE(existing.st_mode) != 0o600):
+                    raise
+                return False  # The existing observation is immutable.
             os.fsync(parent)
             return True
         finally:
@@ -277,6 +346,11 @@ def _record_request_failure(directory, phase, error, *, public_error, task_id=No
             finally:
                 os.close(parent)
     except BaseException:
+        if writing:
+            try:
+                logging.getLogger(__name__).warning("worker_failure_observation_write_failed")
+            except BaseException:
+                pass
         return False
 
 
@@ -304,7 +378,7 @@ class WorkerHost:
                 old.bindings['a0'].adapter._same(row)
                 return old
             binding = a0_binding(row['host']['binding']['runtime'], self.store, row)
-            controller = A0Controller(self.store, {'a0': binding})
+            controller = A0Controller(self.store, {'a0': binding}, failure_diagnostic=self._failure_diagnostic)
             controller = self._a0_controllers.setdefault(address, controller)
             controller.bindings['a0'].adapter._same(row)
             return controller
@@ -357,12 +431,14 @@ class WorkerHost:
         return previous, dict(media[0]["content"])
 
     def handle(self, args, **kwargs):
+        worker_kind = None
         admission_phase = 'state_directory'
         try:
             if Path(self.store.state.data_dir) != self._state_directory:
                 raise HostUnavailable("foreign_runtime_home")
             admission_phase = 'request'
             brief, retained_selection = parse_request(args)
+            worker_kind = brief.worker
             admission_phase = 'owner'
             owner = bound_owner(session_id=kwargs.get("session_id"))
             admission_phase = 'user_scope'
@@ -379,7 +455,7 @@ class WorkerHost:
                 scope.require_owner(owner, ingress)
         except (ValueError, RuntimeError, OSError) as error:
             _record_request_failure(self._state_directory, admission_phase, error,
-                                      public_error='unproved_admission',
+                                      public_error='unproved_admission', worker_kind=worker_kind,
                                       task_id=kwargs.get('task_id'), session_id=kwargs.get('session_id'))
             return json.dumps({"accepted": False, "error": "unproved_admission"})
         if brief.worker not in {'dsh', 'a0'}:
@@ -524,6 +600,7 @@ class WorkerHost:
             row = self.store.retain_inputs(address, owner, [asdict(item) for item in inputs])
             self._owned[address] = copy.deepcopy(row)
             if brief.worker == 'a0':
+                request_phase = 'a0_capability'
                 # Only the host's native producer can provide current evidence,
                 # after durable reservation and byte-verified input retention.
                 return json.dumps(self.produce_a0_capability(address, owner))
@@ -535,7 +612,7 @@ class WorkerHost:
             return json.dumps(status(row))
         except (ValueError, RuntimeError, OSError, TypeError, KeyError) as error:
             _record_request_failure(self._state_directory, request_phase, error,
-                                      public_error='worker_not_available',
+                                      public_error='worker_not_available', worker_kind=worker_kind, row=row,
                                       task_id=kwargs.get('task_id'), session_id=kwargs.get('session_id'))
             # Any admitted partial setup remains reserved and non-replayable.
             # Explicit stop can withdraw an unsubmitted row. Never claim queued
@@ -662,36 +739,36 @@ class WorkerHost:
         except BaseException:
             return False  # Includes diagnostic import/setup failure; stop still runs.
 
-    def _control_failure_diagnostic(self, row, command, phase, error):
+    @staticmethod
+    def _control_request_sha256(receipt, command):
+        """Pin the already checked Telegram receipt before an action can outlive its lease."""
+        import hashlib
+
         try:
-            # Read only the already leased native receipt for correlation. This
-            # does not establish a UserScope or grant permission to act.
-            from hermes_cli.plugin_command_context import get_command_context
-            import hashlib
-            import secrets
-            try:
-                receipt = get_command_context(self.ctx)
-            except Exception:
-                receipt = None
-            receipt = receipt if isinstance(receipt, dict) else {}
             ingress = receipt.get('admitted_ingress')
-            message = ingress.get('message', {}) if isinstance(ingress, dict) else {}
-            message = message if isinstance(message, dict) else {}
-            identity = {k: message.get(k) for k in
+            if not isinstance(ingress, dict):
+                return None
+            message = ingress['message']
+            identity = {key: message[key] for key in
                         ('bot_id', 'user_id', 'chat_id', 'thread_id', 'message_id', 'platform_update_id')}
-            if all(type(identity[k]) is str and identity[k]
-                   for k in ('bot_id', 'user_id', 'chat_id', 'message_id', 'platform_update_id')):
-                identity.update(command=command, session_key=receipt.get('session_key'),
-                                native_operation=receipt.get('native_operation'))
-                correlation = hashlib.sha256(json.dumps(identity, sort_keys=True,
-                             separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-                kind = 'native_receipt'
-            else:
-                # A broken/expired lease must not hide its own failure. This
-                # private local ID is explicitly not an authenticated receipt.
-                correlation, kind = secrets.token_hex(32), 'local_only'
-            return _record_async_failure(self._state_directory, row or {}, phase, error,
-                       control={'request_sha256': correlation, 'command': command, 'correlation_kind': kind})
+            if not all(type(identity[key]) is str and identity[key]
+                       for key in ('bot_id', 'user_id', 'chat_id', 'message_id', 'platform_update_id')):
+                return None
+            identity.update(command=command, session_key=receipt.get('session_key'),
+                            native_operation=receipt.get('native_operation'))
+            return hashlib.sha256(json.dumps(identity, sort_keys=True,
+                                  separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _control_failure_diagnostic(self, row, command, phase, error, request_sha256):
+        try:
+            import secrets
+
+            # A CLI route or an unproved receipt has no native invocation ID.
+            control = {'request_sha256': request_sha256 or secrets.token_hex(32), 'command': command,
+                       'correlation_kind': 'native_receipt' if request_sha256 is not None else 'local_only'}
+            return _record_async_failure(self._state_directory, row or {}, phase, error, control=control)
         except BaseException:
             return False  # Diagnostic failure never replaces the control failure.
 
@@ -871,7 +948,7 @@ class WorkerHost:
             await notify_finished(self, current)
             return status(current)
         except asyncio.CancelledError as error:
-            self._failure_diagnostic(row, phase, error)
+            self._failure_diagnostic(self._owned.get(row["existing_task_id"], row), phase, error)
             # Native stop first, then wait for the bounded in-flight launch to
             # settle and stop again. Future.cancel alone is never quiescence.
             try:
@@ -889,7 +966,7 @@ class WorkerHost:
                 error.add_note("owned execution STOP_UNCONFIRMED: " + type(stop_error).__name__)
             raise
         except Exception as error:
-            self._failure_diagnostic(row, phase, error)
+            self._failure_diagnostic(self._owned.get(row["existing_task_id"], row), phase, error)
             try:
                 await asyncio.to_thread(self._stop, self._owned.get(row["existing_task_id"], row), "cancel")
             except BaseException as stop_error:
@@ -981,6 +1058,7 @@ class WorkerHost:
     def _control_bounded(self, command, raw_args):
         cached = None
         receipt = None
+        request_sha256 = None
         phase = 'control_context'
         try:
             if Path(self.store.state.data_dir) != self._state_directory:
@@ -988,6 +1066,7 @@ class WorkerHost:
             receipt = self.ctx.get_command_context()
             phase = 'control_principal'
             principal = self._principal(receipt, command)
+            request_sha256 = self._control_request_sha256(receipt, command)
             builtin = receipt.get("native_operation") is not None
             if not isinstance(raw_args, str) or (builtin and raw_args != ""):
                 raise HostUnavailable("unproved_control")
@@ -1042,7 +1121,7 @@ class WorkerHost:
                                     for note in getattr(error, "__notes__", ()))):
                     self._stop_on_error(cached, error)
             finally:
-                self._control_failure_diagnostic(cached, command, phase, error)
+                self._control_failure_diagnostic(cached, command, phase, error, request_sha256)
             answer = {"accepted": False, "error": "control_unavailable"}
             if any("STOP_UNCONFIRMED" in note for note in getattr(error, "__notes__", ())):
                 answer["cleanup"] = "STOP_UNCONFIRMED"

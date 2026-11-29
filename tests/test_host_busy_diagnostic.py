@@ -46,6 +46,7 @@ def test_association_lock_busy_diagnostic_keeps_only_fixed_metadata(tmp_path):
     value = json.loads(raw)
     assert value["exception_type"] == "association_lock_busy"
     assert value["phase"] == "host_cleanup"
+    assert value["worker_kind"] == "dsh" and value["worker_request_sha256"] is None
     assert value["source_frames"] == [{"module": "host.py", "line": 1}]
     assert value["trace_truncated"] is False and value["causes"] == []
     assert value["reference"] == row["existing_task_id"]
@@ -54,7 +55,8 @@ def test_association_lock_busy_diagnostic_keeps_only_fixed_metadata(tmp_path):
     assert value["cleanup_outcome"] == "NOT_ASSERTED"
     assert set(value) == {"schema", "reference", "invocation_id", "phase", "exception_type",
                           "source_frames", "trace_truncated", "causes", "observed_unix",
-                          "observed_monotonic", "execution_outcome", "cleanup_outcome"}
+                          "observed_monotonic", "execution_outcome", "cleanup_outcome",
+                          "worker_kind", "worker_request_sha256"}
     assert all(item not in raw for item in (private, private_path, str(plugin), "AssociationLockBusy"))
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert stat.S_IMODE(records[0].stat().st_mode) == 0o600
