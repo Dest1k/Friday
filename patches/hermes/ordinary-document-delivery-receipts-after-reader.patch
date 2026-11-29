@@ -1,0 +1,706 @@
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index 1558397a99b0e86fd2b14296f2289cb46fec84b2..7de6267d3130b551414a20143827671d381e3d90 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -1803,6 +1803,21 @@ class SendResult:
+     error_kind: Optional[str] = None
+ 
+ 
++def _ordinary_document_batch_confirmed(results, expected_count: int) -> bool:
++    """Require a distinct native document receipt for each selected attachment."""
++    document_ids = []
++    for result in results:
++        if not isinstance(result, SendResult) or result.success is not True:
++            continue
++        receipt = result.raw_response
++        message_id = result.message_id
++        if (isinstance(receipt, dict) and receipt.get("kind") == "document"
++                and receipt.get("state") == "DELIVERED" and receipt.get("message_id") == message_id
++                and isinstance(message_id, str) and re.fullmatch(r"[1-9][0-9]*", message_id)):
++            document_ids.append(message_id)
++    return len(document_ids) == len(set(document_ids)) == expected_count
++
++
+ # Longest server ``retry_after`` ``_send_with_retry`` will sleep inline. Longer penalties return the
+ # typed failure so the delivery ledger owns the wait (#91969: a 97-minute FloodWait slept verbatim
+ # pinned the send coroutine and froze inbound on every platform).
+@@ -4972,6 +4987,7 @@ class BasePlatformAdapter(ABC):
+         fifo_callback = None
+         fifo_can_drain = False
+         unavailable_ordinary_attachments = False
++        ordinary_documents_confirmed = True
+         runner = self.gateway_runner
+ 
+         def fifo_owner_current():
+@@ -5189,6 +5205,17 @@ class BasePlatformAdapter(ABC):
+                         await notify_unavailable_ordinary_attachments(self, event.source)
+                     _record_delivery(SendResult(success=False, error="ordinary_attachment_unavailable",
+                                                 error_kind="not_found"))
++                if (self.platform == Platform.TELEGRAM and not is_ephemeral_response
++                        and getattr(event.source, "_friday_user_scope", None) is not None):
++                    from urllib.parse import unquote, urlparse
++
++                    document_paths = {path for path, _ in media_files}
++                    document_paths.update(extracted.local_files)
++                    document_paths.update(unquote(urlparse(url).path) for url, _ in extracted.images
++                                          if url.startswith("file://"))
++                    ordinary_documents_confirmed = not unavailable_ordinary_attachments and (
++                        not document_paths or _ordinary_document_batch_confirmed(delivery_results, len(document_paths))
++                    )
+             delivery_completed = True
+             await self._release_turn_marker(event)
+             owning_turn = getattr(event.source, "_friday_document_turn", None)
+@@ -5196,7 +5223,8 @@ class BasePlatformAdapter(ABC):
+                 owning_turn is not None
+                 and getattr(event.source, "_friday_incomplete_document_turn", None) is owning_turn
+             ))
+-            processing_ok = (delivery_succeeded if delivery_attempted else not bool(response)) and not incomplete_attachments
++            processing_ok = ((delivery_succeeded if delivery_attempted else not bool(response))
++                             and not incomplete_attachments and ordinary_documents_confirmed)
+             # Clean up the per-turn streaming-TTS flag.
+             generation = fifo_run[1] if fifo_run is not None else getattr(
+                 interrupt_event, "_hermes_run_generation", None)
+@@ -5286,7 +5314,7 @@ class BasePlatformAdapter(ABC):
+                 if delivery_completed and not delivery_results and getattr(event, "_status_streamed_final_confirmed", False):
+                     receipt = "confirmed"
+                 if delivery_completed and delivery_results:
+-                    if all(
++                    if ordinary_documents_confirmed and all(
+                         getattr(item, "success", False) and getattr(item, "message_id", None)
+                         and not (isinstance(getattr(item, "raw_response", None), dict)
+                                  and (item.raw_response.get("partial_overflow") or item.raw_response.get("skipped")))
+diff --git a/gateway/run_plugin_delivery.py b/gateway/run_plugin_delivery.py
+index 69b710b3420a013549b0da1e39de7a9841d0d26d..260be579835719ac0e14bb144b323e3d7147aec2 100644
+--- a/gateway/run_plugin_delivery.py
++++ b/gateway/run_plugin_delivery.py
+@@ -78,15 +78,17 @@ def resolve_document_route(runner, context, route):
+ 
+ 
+ async def deliver_document(runner, context, *, route, data, file_name, caption, timeout,
+-                           authority_check=None, exact_archive_ack=False, caption_sha256=None):
++                           authority_check=None, exact_archive_ack=False, caption_sha256=None,
++                           ordinary=False):
+     if (type(data) is not bytes or not isinstance(file_name, str) or not file_name
+             or len(file_name) > 255 or any(ord(c) < 32 or c in "/\\" for c in file_name)
+             or file_name in {".", ".."} or (caption is not None and not isinstance(caption, str))
+             or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+             or not math.isfinite(timeout) or timeout <= 0):
+         return {"state": "FAILED", "error": "invalid_document"}
+-    if caption_sha256 is not None and (exact_archive_ack or not _ordinary_caption_fits(caption)
+-            or hashlib.sha256(caption.encode('utf-8')).hexdigest() != caption_sha256):
++    if ((ordinary and exact_archive_ack)
++            or (caption_sha256 is not None and (exact_archive_ack or not _ordinary_caption_fits(caption)
++                or hashlib.sha256(caption.encode('utf-8')).hexdigest() != caption_sha256))):
+         return {"state": "FAILED", "error": "invalid_document_caption"}
+     try:
+         route = freeze_route(route)
+@@ -109,31 +111,53 @@ async def deliver_document(runner, context, *, route, data, file_name, caption,
+     metadata = _thread_metadata_for_source(source, source.message_id) or {}
+     metadata['_friday_document_authority'] = (check, freeze_route(route))
+     ordinary_ack = None
+-    if caption_sha256 is not None:
+-        from plugins.platforms.telegram.telegram_document_bytes import _OrdinaryDocumentCaptionAck
++    if ordinary or caption_sha256 is not None:
++        from plugins.platforms.telegram.telegram_document_bytes import _OrdinaryDocumentAck
+ 
+-        ordinary_ack = _OrdinaryDocumentCaptionAck(caption=caption, route=route)
+-        metadata['_friday_ordinary_caption_ack'] = ordinary_ack
++        ordinary_ack = _OrdinaryDocumentAck(caption=caption if caption_sha256 is not None else None, route=route)
++        metadata['_friday_ordinary_document_ack'] = ordinary_ack
+     if exact_archive_ack:
+         metadata['_friday_exact_archive_ack'] = True
+     receipt_fields = dict(expected)
+     if caption_sha256 is not None:
+         receipt_fields['caption_sha256'] = caption_sha256
++
++    def transport_observation():
++        observed = ordinary_ack.observed_proof() if ordinary_ack is not None else None
++        if observed is None:
++            return {}
++        proof, exact = observed
++        if (set(proof) != expected.keys() | {"message_id"}
++                or any(proof[key] != value for key, value in expected.items())):
++            return {}
++        message_id = proof['message_id']
++        if exact:
++            return {'transport_ack': {**receipt_fields, 'message_id': message_id}}
++        # A native reply with optional fields omitted still proves the response ID.
++        return {'transport_observation': {'message_id': message_id}}
++
++    def unknown():
++        return {"state": "UNKNOWN", "error": "document_ack_unavailable", **receipt_fields,
++                **transport_observation()}
++
+     try:
+         check()
+         result = await asyncio.wait_for(adapter.send_document_bytes(
+             source.chat_id, data, file_name=file_name, caption=caption, reply_to=source.message_id,
+             metadata=metadata), timeout)
+     except Exception:  # health: allow BLE001 -- Transport failures may have committed; never expose SDK error text or traceback.
+-        return {"state": "UNKNOWN", "error": "document_ack_unavailable", **receipt_fields}
++        return unknown()
+     proof = result.raw_response if isinstance(result, SendResult) else None
+     if (isinstance(result, SendResult) and result.success is True and isinstance(proof, dict)
+             and all(proof.get(key) == value for key, value in expected.items())
+             and isinstance(result.message_id, str) and result.message_id.isdecimal()
+             and int(result.message_id) > 0 and proof.get("message_id") == result.message_id
+             and (ordinary_ack is None or ordinary_ack.confirms(result))):
+-        return {"state": "DELIVERED", **receipt_fields, "message_id": result.message_id}
+-    return {"state": "UNKNOWN", "error": "document_ack_unavailable", **receipt_fields}
++        receipt = {"state": "DELIVERED", **receipt_fields, "message_id": result.message_id}
++        if ordinary:
++            receipt.update(transport_observation())
++        return receipt
++    return unknown()
+ 
+ 
+ _ORDINARY_DOCUMENTS = 'ordinary_documents.v1'
+@@ -193,7 +217,7 @@ def _matches_document_scope(route, scope):
+ 
+ def _check_document_lookup_deadline(deadline):
+     import time
+-    if time.monotonic() >= deadline:
++    if deadline is not None and time.monotonic() >= deadline:
+         raise TimeoutError('ordinary_document_receipt_lookup_timeout')
+ 
+ 
+@@ -429,11 +453,14 @@ def _ordinary_marker(selection):
+     return encoded({'schema': 'friday.ordinary-document-attempt.v1', 'selection': selection})
+ 
+ 
+-def _ordinary_commit(state, value, previous, *, journals, cutoff=None, lock_deadline=None):
++def _ordinary_commit(state, value, previous, *, journals, cutoff=None, lock_deadline=None,
++                     ordinary_receipt_selection=None):
+     from hermes_cli.friday_native_state import observe_commit_return, require_commit_return
+     limits = {} if cutoff is None else {'cutoff': cutoff}
+     witness = state.set_commit(_ORDINARY_DOCUMENTS, value, expected_value=previous,
+                                compare=True, journals=journals, **limits,
++                               **({} if ordinary_receipt_selection is None else
++                                  {'ordinary_receipt_selection': ordinary_receipt_selection}),
+                                **({} if lock_deadline is None else {'lock_deadline': lock_deadline}))
+     require_commit_return(state, observe_commit_return(state, witness, **limits), **limits)
+ 
+@@ -487,8 +514,15 @@ def _ordinary_prior_attempt(state, cap, selection, relative, route, *, cutoff=No
+                         and receipt['chat_id'] == route['source']['chat_id']
+                         and receipt['thread_id'] == route['source']['thread_id']):
+                     raise ValueError('delivery_requires_reconciliation')
++        value = tx.data.get(_ORDINARY_DOCUMENTS)
++        if isinstance(value, dict) and isinstance(value.get('files'), dict):
++            row = value['files'].get(selection)
++            if isinstance(row, dict) and row.get('state') == 'DELIVERED' and 'receipt_custody' in row:
++                _document_receipt_pin(row['receipt'], row, freeze_route(row['route']))
++                journals = _OrdinaryDocumentJournals(tx.dirfd, state.quota_bytes, cutoff)
++                _require_ordinary_receipt_custody(journals, selection, row)
+         cap.check()
+-        return copy.deepcopy(tx.data.get(_ORDINARY_DOCUMENTS))
++        return copy.deepcopy(value)
+ 
+ 
+ class _DocumentHistoryTimeout(TimeoutError):
+@@ -496,7 +530,7 @@ class _DocumentHistoryTimeout(TimeoutError):
+ 
+ 
+ def _begin_ordinary_document(cap, relative, data, route, file_name, *, cutoff=None, lock_deadline=None,
+-                             caption_sha256=None):
++                             caption_sha256=None, require_durable_receipt=False):
+     """Use existing native durable CAS + immutable UNKNOWN before a send effect.
+ 
+     Only a confirmed delivery permits a later original request on the same
+@@ -506,7 +540,7 @@ def _begin_ordinary_document(cap, relative, data, route, file_name, *, cutoff=No
+     """
+     import copy
+     from hermes_cli.plugins_state import PluginState
+-    from hermes_cli.friday_native_state import NativeCommitUncertain, encoded
++    from hermes_cli.friday_native_state import NativeCommitUncertain, ORDINARY_DOCUMENT_RECEIPT, encoded
+     state = PluginState('friday_rework')
+     selection = hashlib.sha256(encoded([cap.key, relative])).hexdigest()
+     route = freeze_route(route)
+@@ -547,6 +581,8 @@ def _begin_ordinary_document(cap, relative, data, route, file_name, *, cutoff=No
+            'bytes': len(data), 'file_name': file_name, 'route': freeze_route(route), 'receipt': None}
+     if caption_sha256 is not None:
+         row['caption_sha256'] = caption_sha256
++    if require_durable_receipt:
++        row['receipt_custody'] = ORDINARY_DOCUMENT_RECEIPT
+     value['files'][selection] = row
+     cap.check()
+     _ordinary_commit(state, value, previous,
+@@ -604,7 +640,7 @@ def _ordinary_authority(adapter, source):
+ async def deliver_ordinary_document(adapter, source, path, *, caption=None, file_name=None,
+                                     _s14_pair=None, _d05_writer=None,
+                                     expected_sha256=None, authority_check=None,
+-                                    exact_archive_ack=False):
++                                    exact_archive_ack=False, _protected_copy=False):
+     """Managed ordinary MEDIA uses the plugin's exact original-route byte send.
+ 
+     No worker, synthetic task or product activation is introduced. The native
+@@ -613,6 +649,7 @@ async def deliver_ordinary_document(adapter, source, path, *, caption=None, file
+     from pathlib import Path
+     from hermes_cli.friday_user_scope import workspace_document
+     from gateway.platforms.base import SendResult
++    ordinary_settlement = not exact_archive_ack and not _protected_copy
+     stage = 'authority'
+     try:
+         cap, runner, context, route, check_origin = _ordinary_authority(adapter, source)
+@@ -679,7 +716,8 @@ async def deliver_ordinary_document(adapter, source, path, *, caption=None, file
+         check()
+         stage = 'journal_reservation'
+         state, selection, reserved = _begin_ordinary_document(cap, relative, data, route, name,
+-                                                              caption_sha256=caption_sha256)
++                                                              caption_sha256=caption_sha256,
++                                                              require_durable_receipt=ordinary_settlement)
+     except Exception as exc:
+         # Class/place only: never exception text, paths, route, payload or secrets.
+         error_class = type(exc).__name__
+@@ -695,30 +733,46 @@ async def deliver_ordinary_document(adapter, source, path, *, caption=None, file
+             pass  # Diagnostic availability must not change the safe refusal.
+         return SendResult(success=False, error='gateway_document_preflight_rejected',
+                           raw_response={'friday_document_preflight': diagnostic})
+-    # Cancellation or ANY commit/ack uncertainty leaves the original UNKNOWN.
++    # The native receipt and the local settlement are independent observations.
++    # Once a send happened the existing reservation fences re-entry on every exit.
++    observation = {}
++    native_receipt_confirmed = False
++    transcript_confirmed = False
+     try:
+         cap.check()
+         await _ordinary_transcript(runner, session_id, relative, 'UNKNOWN', hashlib.sha256(data).hexdigest())
+         timeout = 30 if selected_delivery_check is None else min(30, selected_delivery_check())
+         receipt = await deliver_document(runner, context, route=route, data=data,
+                                          file_name=name, caption=caption, timeout=timeout, authority_check=check,
+-                                         exact_archive_ack=exact_archive_ack, caption_sha256=caption_sha256)
+-        if authority_check is None and selected_delivery_check is None:
++                                         exact_archive_ack=exact_archive_ack, caption_sha256=caption_sha256,
++                                         ordinary=ordinary_settlement)
++        delivered = receipt.get('state') == 'DELIVERED'
++        if ordinary_settlement:
++            observation = {key: receipt.pop(key) for key in ('transport_ack', 'transport_observation')
++                           if key in receipt}
++            check()
++        elif authority_check is None and selected_delivery_check is None:
+             cap.check()
+         else:
+             check()
+-        if receipt.get('state') != 'DELIVERED':
+-            return SendResult(success=False, error='document_delivery_UNKNOWN')
++        if not delivered:
++            return _ordinary_document_unknown(observation)
+         import copy
+         from hermes_cli.friday_native_state import encoded
+         candidate = copy.deepcopy(reserved)
+         candidate['files'][selection].update(state='DELIVERED', receipt=receipt)
+         native_candidate = encoded({'selection': selection, 'receipt': receipt})
+-        _ordinary_commit(state, candidate, reserved, journals=(('candidate', native_candidate),))
++        _ordinary_commit(state, candidate, reserved, journals=(('candidate', native_candidate),),
++                         ordinary_receipt_selection=selection if ordinary_settlement else None)
++        native_receipt_confirmed = ordinary_settlement
+         stamp, row_identity = await _ordinary_transcript(
+             runner, session_id, relative, 'DELIVERED', receipt['sha256'],
+-            return_identity=_d05_writer is not None or d16_delivery is not None,
++            return_identity=ordinary_settlement or _d05_writer is not None or d16_delivery is not None,
+         )
++        if ordinary_settlement:
++            _require_ordinary_transcript_identity(row_identity, session_id)
++            check()
++            transcript_confirmed = True
+         if _d05_writer is not None:
+             from gateway.ordinary_d05_writer import record_candidate as record_d05_candidate
+             record_d05_candidate(_d05_writer, source, receipt, native_candidate, stamp,
+@@ -731,7 +785,34 @@ async def deliver_ordinary_document(adapter, source, path, *, caption=None, file
+             record_candidate(_s14_pair, source, receipt, native_candidate, check)
+         return result
+     except Exception:
+-        return SendResult(success=False, error='document_delivery_UNKNOWN')
++        if observation:
++            try:
++                check()
++            except Exception:
++                observation = {}
++            else:
++                if native_receipt_confirmed:
++                    observation['native_receipt_state'] = 'DELIVERED'
++                    observation['transcript_state'] = 'CONFIRMED' if transcript_confirmed else 'UNKNOWN'
++        return _ordinary_document_unknown(observation)
++
++
++def _ordinary_document_unknown(observation):
++    from gateway.platforms.base import SendResult
++
++    # Incomplete settlement keeps the outer result failed. Stage evidence is
++    # for presentation. Quote eligibility comes from the protected receipt store.
++    evidence = {**observation, 'custody_state': 'UNKNOWN'} if observation else None
++    return SendResult(success=False, error='document_delivery_UNKNOWN', raw_response=evidence)
++
++
++def _require_ordinary_transcript_identity(identity, session_id):
++    import re
++
++    if (not isinstance(identity, tuple) or len(identity) != 3 or identity[0] != session_id
++            or type(identity[1]) is not int or identity[1] <= 0
++            or type(identity[2]) is not str or re.fullmatch(r'[0-9a-f]{32}', identity[2]) is None):
++        raise ValueError('ordinary_document_transcript_unconfirmed')
+ 
+ 
+ async def deliver_protected_odt_copy(adapter, source, approval, receipt, *, original_route, still_current):
+@@ -769,7 +850,7 @@ async def deliver_protected_odt_copy(adapter, source, approval, receipt, *, orig
+                     or still_current(source, approval, receipt) is not True):
+                 raise ValueError('protected_copy_owner_changed')
+ 
+-        return await deliver_ordinary_document(adapter, source, str(path), file_name=path.name,
++        return await deliver_ordinary_document(adapter, source, str(path), file_name=path.name, _protected_copy=True,
+             expected_sha256=receipt.result.sha256, authority_check=check_owner)
+     except Exception:
+         return SendResult(success=False, error='protected_copy_preflight_rejected')
+@@ -858,7 +939,13 @@ async def deliver_ordinary_files(adapter, source, paths, *, record_delivery=None
+             # A requested file's outcome is an ordinary reply, independently of
+             # optional diagnostic suppression. Its own uncertain effect is fenced.
+             position = (index, outcome_count) if outcome_count > 1 else None
+-            await _ordinary_document_outcome(adapter, source, path, record_delivery, position=position)
++            evidence = result.raw_response if isinstance(result.raw_response, dict) else {}
++            await _ordinary_document_outcome(
++                adapter, source, path, record_delivery, position=position,
++                transport_ack_observed='transport_ack' in evidence,
++                native_receipt_confirmed=evidence.get('native_receipt_state') == 'DELIVERED',
++                transcript_confirmed=evidence.get('transcript_state') == 'CONFIRMED',
++            )
+     return True
+ 
+ 
+@@ -867,7 +954,9 @@ async def notify_unavailable_ordinary_attachments(adapter, source):
+     await _ordinary_document_outcome(adapter, source, None, None)
+ 
+ 
+-async def _ordinary_document_outcome(adapter, source, path, record_delivery, *, position=None):
++async def _ordinary_document_outcome(adapter, source, path, record_delivery, *, position=None,
++                                     transport_ack_observed=False, native_receipt_confirmed=False,
++                                     transcript_confirmed=False):
+     import copy
+     import os
+     from hermes_cli.plugins_state import PluginState
+@@ -914,8 +1003,18 @@ async def _ordinary_document_outcome(adapter, source, path, record_delivery, *,
+             if position is not None:
+                 index, total = position
+                 file_label = f'файла {index} из {total}'
+-            message = (f'Доставка {file_label} не подтверждена (UNKNOWN) или отклонена до отправки. '
+-                       'Не отправляю его повторно без проверки результата.')
++            if native_receipt_confirmed:
++                detail = ('Локальная проверка результата не завершилась.' if transcript_confirmed
++                          else 'Обновление истории не подтверждено.')
++                message = (f'Telegram подтвердил отправку {file_label}. Квитанция сохранена. '
++                           f'{detail} Повторной отправки не было.')
++            elif transport_ack_observed:
++                message = (f'Telegram подтвердил отправку {file_label}. '
++                           'Локальная фиксация доставки не подтверждена (UNKNOWN). '
++                           'Повторной отправки не было.')
++            else:
++                message = (f'Доставка {file_label} не подтверждена (UNKNOWN) или отклонена до отправки. '
++                           'Не отправляю его повторно без проверки результата.')
+         sent = await asyncio.wait_for(adapter.send(route['source']['chat_id'],
+             message, reply_to=route['source']['message_id'], metadata=metadata), 30)
+         if isinstance(sent, SendResult):
+diff --git a/hermes_cli/friday_native_state.py b/hermes_cli/friday_native_state.py
+index f429c9527ebc0720595cbeafcb2645ea34f96eb2..5ffc51539964c270519a3955de6cfb8b1df4cdab 100644
+--- a/hermes_cli/friday_native_state.py
++++ b/hermes_cli/friday_native_state.py
+@@ -303,7 +303,7 @@ class RetainedStateTransaction:
+             raise ValueError("native_retained_temporary_UNRECONCILED_no_new_write")
+         return history_names, history_bytes
+ 
+-    def journal(self, kind, body):
++    def journal(self, kind, body, *, exact_readback=False):
+         self.check()
+         if kind not in {"unknown", "candidate"} or type(body) is not bytes or len(body) > MAX_JOURNAL:
+             raise ValueError("native_journal_schema_or_quota")
+@@ -319,7 +319,8 @@ class RetainedStateTransaction:
+         error = None
+         try:
+             try:
+-                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
++                mode = os.O_RDWR if exact_readback else os.O_WRONLY
++                fd = os.open(name, mode | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o400, dir_fd=self.dirfd)
+             except FileExistsError:
+                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.dirfd)
+@@ -329,6 +330,10 @@ class RetainedStateTransaction:
+             else:
+                 self.write_all(fd, body)
+                 os.fsync(fd)
++                if exact_readback:
++                    os.lseek(fd, 0, os.SEEK_SET)
++                    if self.read_exact(fd, MAX_JOURNAL) != body:
++                        raise PermissionError("native_journal_exact_readback_failed")
+             info = os.fstat(fd); _private(info, 0o400)
+             os.fsync(fd)
+             if identity(os.stat(name, dir_fd=self.dirfd, follow_symlinks=False)) != identity(info):
+@@ -365,7 +370,7 @@ class RetainedStateTransaction:
+             evidence["accepted_bytes"] = offset
+ 
+     def replace(self, key, value, *, expected_value=None, compare=False, journals=(),
+-                ingress_payloads=None):
++                ingress_payloads=None, ordinary_receipt_selection: str | None = None):
+         self.check()
+         if ingress_payloads is not None and (
+                 type(self) is not RetainedStateTransaction or self.state._plugin_id != "friday_rework"
+@@ -373,8 +378,22 @@ class RetainedStateTransaction:
+             raise PermissionError("foreign_ingress_state")
+         if compare and self.data.get(key) != expected_value:
+             raise RuntimeError("native_current_value_compare_failed")
+-        for kind, body in journals:
+-            self.journal(kind, body)
++        receipt_proof = None
++        if ordinary_receipt_selection is None:
++            for kind, body in journals:
++                self.journal(kind, body)
++        else:
++            if (self.state._plugin_id != "friday_rework" or key != "ordinary_documents.v1"
++                    or compare is not True or ingress_payloads is not None):
++                raise PermissionError("foreign_ordinary_document_receipt")
++            value = copy.deepcopy(value)
++            selection = ordinary_receipt_selection
++            row = value["files"][selection]
++            receipt_proof = ordinary_receipt_journal(selection, row)
++            reservation = self.data[key]["files"][selection]
++            if (reservation != dict(row, state="UNKNOWN", receipt=None)
++                    or journals != (("candidate", encoded({"selection": selection, "receipt": row["receipt"]})),)):
++                raise ValueError("ordinary_document_receipt_reservation_changed")
+         data = copy.deepcopy(self.data)
+         if self.state._plugin_id == "friday_rework" and key == "product_access.v1":
+             from hermes_cli.friday_product_access import KEY, advance_access
+@@ -396,7 +415,21 @@ class RetainedStateTransaction:
+         # Check every retained managed entry and reserve the prospective
+         # single temporary before O_CREAT. History, current state and one
+         # prospective temporary each stay within the original state quota.
+-        self.storage_inventory()
++        history_names, history_bytes = self.storage_inventory()
++        if receipt_proof is not None:
++            proof_name = "friday-candidate-" + hashlib.sha256(receipt_proof).hexdigest() + ".json"
++            _, legacy_body = journals[0]
++            legacy_name = "friday-candidate-" + hashlib.sha256(legacy_body).hexdigest() + ".json"
++            if proof_name in history_names or legacy_name in history_names:
++                raise ValueError("ordinary_document_receipt_proof_already_exists")
++            if (len(history_names) + 2 > MAX_HISTORY_ENTRIES
++                    or history_bytes + len(receipt_proof) + len(legacy_body) > self.state.quota_bytes
++                    or max(len(receipt_proof), len(legacy_body)) > MAX_JOURNAL):
++                raise ValueError("native_ordinary_receipt_journal_quota")
++            # Persist the receipt before any reader can see a legacy candidate
++            # or a DELIVERED row. Both are projections of this durable receipt.
++            self.journal("candidate", receipt_proof, exact_readback=True)
++            self.journal("candidate", legacy_body)
+         self.tempname = ".state.json." + secrets.token_hex(16) + ".tmp"
+         self.facts["temporary_name"] = self.tempname
+         self.stage = "TEMP_OPEN_ENTERED_UNKNOWN"
+@@ -437,10 +470,10 @@ class RetainedStateTransaction:
+             raise PermissionError("native_replaced_content_changed")
+         os.fsync(self.dirfd)
+         self.check()
++        self.stage = "DURABLE_NOT_CLOSED"
+         self.final_inode = identity(ni)
+         self.final_generation = generation
+         self.final_encoded = body
+-        self.stage = "DURABLE_NOT_CLOSED"
+ 
+     def _close(self):
+         for label in ("oldfd", "newfd", "lockfd", "dirfd"):
+@@ -491,10 +524,11 @@ class RetainedStateTransaction:
+ 
+ 
+ def set_native(state, key, value, *, cutoff=None, lock_deadline=None, lock_budget=None,
+-               expected_value=None, compare=False, journals=()):
++               expected_value=None, compare=False, journals=(), ordinary_receipt_selection: str | None = None):
+     tx = RetainedStateTransaction(state, cutoff=cutoff, lock_deadline=lock_deadline, lock_budget=lock_budget)
+     with tx:
+-        tx.replace(key, value, expected_value=expected_value, compare=compare, journals=journals)
++        tx.replace(key, value, expected_value=expected_value, compare=compare, journals=journals,
++                   ordinary_receipt_selection=ordinary_receipt_selection)
+     return tx.witness()
+ 
+ 
+diff --git a/hermes_cli/plugins_state.py b/hermes_cli/plugins_state.py
+index a6a50f64565eea19d6092b6e624f379f14b3645d..9eada5990b8049a8bb2632233186e7664acd6584 100644
+--- a/hermes_cli/plugins_state.py
++++ b/hermes_cli/plugins_state.py
+@@ -523,7 +523,8 @@ class PluginState:
+ 
+     def set_commit(self, key: str, value: Any, *, cutoff: float | None = None,
+                    lock_deadline: float | None = None, lock_budget: LockAcquisitionBudget | None = None,
+-                   expected_value: Any = None, compare: bool = False, journals=()):
++                   expected_value: Any = None, compare: bool = False, journals=(),
++                   ordinary_receipt_selection: str | None = None):
+         """Additional native witness API; public set still returns None."""
+         self._validate_key(key)
+         if os.name != "posix":
+@@ -532,8 +533,8 @@ class PluginState:
+         if key == META:
+             raise ValueError("native state generation is reserved")
+         return set_native(self, key, value, cutoff=cutoff, lock_deadline=lock_deadline,
+-                          lock_budget=lock_budget, expected_value=expected_value,
+-                          compare=compare, journals=journals)
++                          lock_budget=lock_budget, expected_value=expected_value, compare=compare,
++                          journals=journals, ordinary_receipt_selection=ordinary_receipt_selection)
+ 
+     def set(self, key: str, value: Any, *, lock_deadline: float | None = None,
+             lock_budget: LockAcquisitionBudget | None = None) -> None:
+diff --git a/plugins/platforms/telegram/telegram_document_bytes.py b/plugins/platforms/telegram/telegram_document_bytes.py
+index 8b55a60beeaa8d586e1a2a9fc7d863b8943c0719..00008126f804dedada6c450d5e0a8e930a8ae844 100644
+--- a/plugins/platforms/telegram/telegram_document_bytes.py
++++ b/plugins/platforms/telegram/telegram_document_bytes.py
+@@ -9,15 +9,15 @@ from inspect import iscoroutine, iscoroutinefunction
+ from gateway.platforms.base import SendResult
+ 
+ 
+-class _OrdinaryDocumentCaptionAck:
+-    """Turn-local, one-shot evidence for an explicit exact-caption attempt."""
++class _OrdinaryDocumentAck:
++    """One-shot evidence for a native ordinary document on the admitted route."""
+ 
+     __slots__ = ('_caption', '_route', '_attempted', '_receipt')
+ 
+     def __init__(self, *, caption, route):
+         from gateway.run_plugin_delivery import _ordinary_caption_fits, freeze_route
+ 
+-        if type(caption) is not str or not _ordinary_caption_fits(caption):
++        if caption is not None and (type(caption) is not str or not _ordinary_caption_fits(caption)):
+             raise ValueError('document_caption_rejected')
+         self._caption = caption
+         self._route = freeze_route(route)
+@@ -30,14 +30,20 @@ class _OrdinaryDocumentCaptionAck:
+         self._attempted = True
+         return True
+ 
+-    def _confirm(self, result):
+-        self._receipt = (result, dict(result.raw_response))
++    def _confirm(self, result, *, exact):
++        self._receipt = (result, dict(result.raw_response), exact)
++
++    def observed_proof(self):
++        if self._receipt is None:
++            return None
++        _, proof, exact = self._receipt
++        return dict(proof), exact
+ 
+     def confirms(self, result):
+         """Prove that this exact SendResult passed the strict SDK checks."""
+         if self._receipt is None:
+             return False
+-        original, proof = self._receipt
++        original, proof, _ = self._receipt
+         return (result is original and result.success is True and result.message_id == proof['message_id']
+                 and type(result.raw_response) is dict and result.raw_response.keys() == proof.keys()
+                 and all(type(result.raw_response[key]) is type(value) and result.raw_response[key] == value
+@@ -115,17 +121,21 @@ async def send_document_bytes(adapter, chat_id, data, *, file_name, reply_to, ca
+         return SendResult(success=False, error="original_reply_required")
+     exact_archive_ack = isinstance(metadata, dict) and metadata.get('_friday_exact_archive_ack') is True
+     ordinary_ack = None
+-    if isinstance(metadata, Mapping) and '_friday_ordinary_caption_ack' in metadata:
+-        ordinary_ack = metadata['_friday_ordinary_caption_ack']
+-        if (not isinstance(metadata, dict) or type(ordinary_ack) is not _OrdinaryDocumentCaptionAck
++    if isinstance(metadata, Mapping) and '_friday_ordinary_document_ack' in metadata:
++        ordinary_ack = metadata['_friday_ordinary_document_ack']
++        if (not isinstance(metadata, dict) or type(ordinary_ack) is not _OrdinaryDocumentAck
+                 or '_friday_exact_archive_ack' in metadata
+                 or '_friday_document_authority' not in metadata or type(file_name) is not str or not file_name):
+-            return SendResult(success=False, error='document_caption_ack_rejected')
+-        if type(caption) is not str or caption != getattr(ordinary_ack, '_caption', None):
++            return SendResult(success=False, error='document_ack_rejected')
++        if ordinary_ack._caption is not None and (type(caption) is not str or caption != ordinary_ack._caption):
+             return SendResult(success=False, error='document_caption_rejected')
+         metadata = dict(metadata)
+-    strict_ack = exact_archive_ack or ordinary_ack is not None
+-    exact_caption_ack = ordinary_ack is not None or (exact_archive_ack and caption is not None)
++    exact_caption_ack = (
++        (ordinary_ack is not None and ordinary_ack._caption is not None)
++        or (exact_archive_ack and caption is not None)
++    )
++    strict_ack = exact_archive_ack or exact_caption_ack
++    bound_ack = strict_ack or ordinary_ack is not None
+     # Retrying without a missing reply/topic silently changes the authorized destination.
+     # Use the existing bot and native media routing, but attempt precisely once.
+     try:
+@@ -138,7 +148,7 @@ async def send_document_bytes(adapter, chat_id, data, *, file_name, reply_to, ca
+             else:
+                 bot = adapter._bot
+                 _, kwargs = adapter._media_send_kwargs(chat_id, reply_to, metadata)
+-            if strict_ack:
++            if bound_ack:
+                 if not isinstance(metadata, dict) or '_friday_document_authority' not in metadata:
+                     return SendResult(success=False, error="original_route_required")
+                 kwargs['allow_sending_without_reply'] = False
+@@ -149,12 +159,12 @@ async def send_document_bytes(adapter, chat_id, data, *, file_name, reply_to, ca
+                         return SendResult(success=False, error="document_caption_rejected")
+                     kwargs['parse_mode'] = None
+             if ordinary_ack is not None and not ordinary_ack._claim():
+-                return SendResult(success=False, error='document_caption_ack_rejected')
++                return SendResult(success=False, error='document_ack_rejected')
+             message = await bot.send_document(
+                 **kwargs, document=stream, filename=file_name, caption=bounded_caption)
+         document = getattr(message, "document", None)
+         message_id = getattr(message, "message_id", None)
+-        if exact_caption_ack:
++        if ordinary_ack is not None or exact_caption_ack:
+             expected_topic = adapter._metadata_thread_id(metadata)
+             topic_matches = adapter._effective_message_thread_id(message) == expected_topic
+         else:
+@@ -165,17 +175,25 @@ async def send_document_bytes(adapter, chat_id, data, *, file_name, reply_to, ca
+                 or not topic_matches
+                 or (getattr(document, "file_size", None) is not None and document.file_size != len(data))):
+             return SendResult(success=False, error="document_ack_unavailable")
+-        if strict_ack:
++        exact_document = False
++        if bound_ack:
+             from telegram import Document, Message
+ 
+             original = getattr(message, "reply_to_message", None)
+             sender = getattr(message, "from_user", None)
+-            if (type(message) is not Message or message.get_bot() is not bot
+-                    or sender is None or sender.id != bot.id or not sender.is_bot
+-                    or type(original) is not Message or original.message_id != int(reply_to)
+-                    or message_id == original.message_id or str(original.chat.id) != str(chat_id)
+-                    or type(document) is not Document or document.file_name != file_name
+-                    or type(document.file_size) is not int or document.file_size != len(data)):
++            if (type(message) is not Message or message.get_bot() is not bot or type(document) is not Document
++                    or (sender is not None and (sender.id != bot.id or not sender.is_bot))
++                    or (original is not None and (type(original) is not Message
++                        or original.message_id != int(reply_to) or str(original.chat.id) != str(chat_id)))
++                    or message_id == int(reply_to)
++                    or (document.file_name is not None and document.file_name != file_name)
++                    or (document.file_size is not None and type(document.file_size) is not int)):
++                return SendResult(success=False, error="document_ack_unavailable")
++            # Telegram's ordinary ACK may omit these fields. Only the complete
++            # SDK witness supports recovering an exact observation after a local fault.
++            exact_document = (sender is not None and original is not None
++                              and document.file_name is not None and document.file_size is not None)
++            if strict_ack and not exact_document:
+                 return SendResult(success=False, error="document_ack_unavailable")
+             if exact_caption_ack:
+                 original_topic = adapter._effective_message_thread_id(original)
+@@ -184,8 +202,11 @@ async def send_document_bytes(adapter, chat_id, data, *, file_name, reply_to, ca
+                         or message.external_reply is not None
+                         or (original_topic is not None and original_topic != expected_topic)):
+                     return SendResult(success=False, error="document_ack_unavailable")
+-                if ordinary_ack is not None and (original_topic != expected_topic or original.direct_messages_topic is not None):
+-                    return SendResult(success=False, error="document_ack_unavailable")
++            if ordinary_ack is not None and (
++                    (original is not None and (adapter._effective_message_thread_id(original) != expected_topic
++                        or original.direct_messages_topic is not None)) or message.direct_messages_topic is not None
++                    or message.sender_chat is not None or message.external_reply is not None):
++                return SendResult(success=False, error="document_ack_unavailable")
+         if ordinary_ack is not None:
+             current_bot, _ = _original_route_kwargs(
+                 adapter, chat_id, reply_to, metadata, '_friday_document_authority', expected_route=ordinary_ack._route)
+@@ -197,13 +218,13 @@ async def send_document_bytes(adapter, chat_id, data, *, file_name, reply_to, ca
+             "chat_id": str(chat_id), "thread_id": adapter._metadata_thread_id(metadata),
+             "reply_to": str(reply_to), "message_id": str(message_id),
+         }
+-        # Preserve this actual ACK under its exact host-owned turn, if opted in.
++        result = SendResult(success=True, message_id=str(message_id), raw_response=proof)
++        if ordinary_ack is not None:
++            ordinary_ack._confirm(result, exact=exact_document)
++        # Local observation failure must not erase the independently checked SDK acknowledgement.
+         from gateway.ordinary_f04_bridge import retain_document_ack
+         retain_document_ack(adapter, chat_id, data, file_name=file_name,
+                             reply_to=reply_to, metadata=metadata, proof=proof, sdk_document=document)
+-        result = SendResult(success=True, message_id=str(message_id), raw_response=proof)
+-        if ordinary_ack is not None:
+-            ordinary_ack._confirm(result)
+         return result
+     except Exception:  # health: allow BLE001 -- SDK errors can contain bot credentials; ambiguous sends are never retried here.
+         return SendResult(success=False, error="document_ack_unavailable")
