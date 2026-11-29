@@ -1,0 +1,148 @@
+diff --git a/gateway/run_plugin_delivery.py b/gateway/run_plugin_delivery.py
+index 53397792f980b695ed89330bd43bd8a0113d32a6..69b710b3420a013549b0da1e39de7a9841d0d26d 100644
+--- a/gateway/run_plugin_delivery.py
++++ b/gateway/run_plugin_delivery.py
+@@ -254,6 +254,21 @@ class _OrdinaryDocumentJournals:
+             yield json.loads(self.read(name))
+ 
+ 
++def _require_ordinary_receipt_custody(journals, selection, row):
++    from hermes_cli.friday_native_state import ordinary_receipt_journal
++
++    if 'receipt_custody' not in row:
++        return
++    body = ordinary_receipt_journal(selection, row)
++    name = 'friday-candidate-' + hashlib.sha256(body).hexdigest() + '.json'
++    try:
++        retained = journals.read(name)
++    except FileNotFoundError:
++        raise ValueError('ordinary_document_receipt_not_durable') from None
++    if retained != body:
++        raise ValueError('ordinary_document_receipt_custody_changed')
++
++
+ def _document_pin_in_snapshot(data, scope, owner_key, output_message_id, journals):
+     from hermes_cli.friday_native_state import encoded
+ 
+@@ -288,7 +303,9 @@ def _document_pin_in_snapshot(data, scope, owner_key, output_message_id, journal
+         receipt = row.get('receipt')
+         if (row['state'] == 'DELIVERED' and isinstance(receipt, dict)
+                 and receipt.get('message_id') == output_message_id):
+-            found.append(_document_receipt_pin(receipt, row, route))
++            pin = _document_receipt_pin(receipt, row, route)
++            _require_ordinary_receipt_custody(journals, selection, row)
++            found.append(pin)
+     if len(found) > 1:
+         raise ValueError('ambiguous_ordinary_document_receipt')
+     if found:
+@@ -331,17 +348,27 @@ def delivered_document_pin(cap, source, output_message_id):
+ def _historical_document_pin(journals, scoped_rows, output_message_id):
+     """Prove a predecessor through the native writer's move to a different request."""
+     import re
+-    from hermes_cli.friday_native_state import encoded
++    from hermes_cli.friday_native_state import ORDINARY_DOCUMENT_RECEIPT, encoded
+ 
+     pins = []
++    tagged_outputs = set()
++    confirmed_tagged_outputs = set()
+     for item in journals.candidates():
+         if not isinstance(item, dict) or not isinstance(item.get('selection'), str):
+             continue
+-        selection = scoped_rows.get(item['selection'])
++        selection = item['selection']
++        if selection not in scoped_rows:
++            continue
++        if item.get('schema') == ORDINARY_DOCUMENT_RECEIPT:
++            row = item.get('delivered_row')
++            receipt = row.get('receipt') if isinstance(row, dict) else None
++            if isinstance(receipt, dict) and receipt.get('message_id') == output_message_id:
++                tagged_outputs.add(selection)
++            continue
+         receipt = item.get('receipt')
+-        if selection is None or not isinstance(receipt, dict) or receipt.get('message_id') != output_message_id:
++        if not isinstance(receipt, dict) or receipt.get('message_id') != output_message_id:
+             continue
+-        latest, route = selection
++        latest, route = scoped_rows[selection]
+         original = receipt.get('reply_to')
+         if not isinstance(original, str) or re.fullmatch(r'[1-9][0-9]*', original) is None:
+             raise ValueError('invalid_ordinary_document_receipt')
+@@ -349,6 +376,8 @@ def _historical_document_pin(journals, scoped_rows, output_message_id):
+             # Candidate files precede state replacement. The same request
+             # remains unconfirmed while its current reservation is UNKNOWN.
+             if latest['state'] == 'UNKNOWN':
++                if 'receipt_custody' in latest:
++                    raise ValueError('ordinary_document_receipt_not_durable')
+                 continue
+             # This fallback was reached without a current receipt for this
+             # output. A matching journal identifies a broken DELIVERED row.
+@@ -366,18 +395,30 @@ def _historical_document_pin(journals, scoped_rows, output_message_id):
+         if 'caption_sha256' in receipt:
+             reservation['caption_sha256'] = receipt['caption_sha256']
+         pin = _document_receipt_pin(receipt, reservation, older_route)
+-        body = encoded(reservation)
++        tagged = dict(reservation, receipt_custody=ORDINARY_DOCUMENT_RECEIPT)
++        body = encoded(tagged)
+         name = 'friday-unknown-' + hashlib.sha256(body).hexdigest() + '.json'
+         try:
+             retained = journals.read(name)
+         except FileNotFoundError:
+-            # The scoped predecessor candidate was identified, so an absent
+-            # reservation is incomplete evidence for this output.
+-            raise ValueError('ordinary_document_reservation_missing') from None
++            body = encoded(reservation)
++            name = 'friday-unknown-' + hashlib.sha256(body).hexdigest() + '.json'
++            try:
++                retained = journals.read(name)
++            except FileNotFoundError:
++                raise ValueError('ordinary_document_reservation_missing') from None
++        else:
++            _require_ordinary_receipt_custody(journals, selection,
++                                             dict(tagged, state='DELIVERED', receipt=receipt))
++            confirmed_tagged_outputs.add(selection)
+         if retained != body:
+             raise ValueError('ordinary_document_reservation_changed')
+         pins.append(pin)
+ 
++    # A receipt journal can exist before the compatibility candidate and
++    # current state are committed. Recognize the output without qualifying it.
++    if tagged_outputs - confirmed_tagged_outputs:
++        raise ValueError('ordinary_document_receipt_not_durable')
+     if len(pins) > 1:
+         raise ValueError('ambiguous_ordinary_document_receipt')
+     return pins[0] if pins else None
+diff --git a/hermes_cli/friday_native_state.py b/hermes_cli/friday_native_state.py
+index e2f1e8f9a10214520bfbb314c6a50773a72fa90b..f429c9527ebc0720595cbeafcb2645ea34f96eb2 100644
+--- a/hermes_cli/friday_native_state.py
++++ b/hermes_cli/friday_native_state.py
+@@ -13,11 +13,13 @@ import json
+ import math
+ import os
+ from pathlib import Path
++import re
+ import secrets
+ import stat
+ import time
+ 
+ META = "__friday_native_state_v1"
++ORDINARY_DOCUMENT_RECEIPT = "friday.ordinary-document-receipt.v1"
+ MAX_JOURNAL = 65536
+ MAX_HISTORY_ENTRIES = 4096
+ MAX_STATE_DIRECTORY_ENTRIES = MAX_HISTORY_ENTRIES + 3
+@@ -76,6 +78,16 @@ def encoded(value):
+     return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+ 
+ 
++def ordinary_receipt_journal(selection: str, row: dict) -> bytes:
++    """Retain the exact scoped receipt independently of its state projection."""
++    if (type(selection) is not str or re.fullmatch(r"[0-9a-f]{64}", selection) is None
++            or row.get("receipt_custody") != ORDINARY_DOCUMENT_RECEIPT
++            or row.get("state") != "DELIVERED" or type(row.get("receipt")) is not dict):
++        raise ValueError("invalid_ordinary_document_receipt_custody")
++    return json.dumps({"schema": ORDINARY_DOCUMENT_RECEIPT, "selection": selection, "delivered_row": row},
++                      ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
++
++
+ def _private(info, mode, directory=False):
+     kind = stat.S_ISDIR if directory else stat.S_ISREG
+     if (not kind(info.st_mode) or info.st_uid != os.getuid()
