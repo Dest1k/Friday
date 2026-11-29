@@ -1,0 +1,42 @@
+--- a/gateway/run_turn_status.py
++++ b/gateway/run_turn_status.py
+@@ -200,7 +200,10 @@
+         if self.phase in {"stopped", "error"}:
+             await self._terminal_update()
+             return
+-        if delivery_receipt == "confirmed" and self.message_id:
++        if delivery_receipt == "confirmed":
++            if not self.message_id:
++                self.phase = "delivered"
++                return
+             with suppress(Exception):
+                 if await self.adapter.delete_message(self.ctx.source.chat_id, self.message_id):
+                     return
+--- a/tests/gateway/test_telegram_live_turn_status.py
++++ b/tests/gateway/test_telegram_live_turn_status.py
+@@ -432,6 +432,25 @@
+         assert not ctx._telegram_status.awaiting_delivery and not adapter.deleted
+     finally:
+         await ctx._telegram_status.after_delivery(delivery_receipt="unknown")
++
++
++@pytest.mark.asyncio
++async def test_confirmed_delivery_without_progress_message_does_not_publish_status():
++    clock = Clock()
++    adapter = CaptureAdapter(clock)
++    status, _ = status_for(adapter, clock)
++    status.finish({"final_response": "answer"})
++    status.task = asyncio.create_task(asyncio.Event().wait())
++
++    await status.after_delivery(delivery_receipt="confirmed")
++    await status.after_delivery(delivery_receipt="confirmed")
++
++    assert status.task.cancelled()
++    assert status.ended and not status.awaiting_delivery
++    assert status.phase == "delivered"
++    assert status.message_id is None
++    assert adapter.calls == []
++    assert adapter.deleted == []
+ 
+ 
+ @pytest.mark.asyncio
