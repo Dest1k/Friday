@@ -1,0 +1,345 @@
+--- a/gateway/run_busy.py
++++ b/gateway/run_busy.py
+@@ -905,6 +905,10 @@
+             # Steer and redirect tie the response to the running turn. Keep native receipts
+             # and the reply anchor together, and leave recovery to the transport's admission record.
+             if not self._draining and not await self._route_plaintext_approval_while_busy(event, session_key):
++                if self._is_exact_managed_completion(event) and not self._managed_completion_event_current(
++                    event, event.source, session_key, event.metadata.get("gateway_session_id"),
++                ):
++                    return True
+                 self._queue_or_replace_pending_event(session_key, event)
+             return True
+ 
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -9,6 +9,7 @@
+ 
+ import asyncio
+ import contextlib
++import copy
+ import dataclasses
+ import json
+ import logging
+@@ -94,6 +95,13 @@
+ class _CompletionAcceptance(Enum):
+     ADAPTER_ADMITTED = "admit"
+     CLIENT_TRANSCRIPT_STORED = "complete"
++
++
++@dataclasses.dataclass(frozen=True)
++class _ManagedCompletionRecipient:
++    source: SessionSource
++    adapter: BasePlatformAdapter
++    authority: dict[str, Any]
+ 
+ 
+ INTERNAL_NOTIFICATION_FOOTER = (
+@@ -1335,6 +1343,7 @@
+ 
+     async def _inject_watch_notification(
+         self, synth_text: str, evt: dict, *, raise_not_accepted: bool = False,
++        admitted_target: Optional[_ManagedCompletionRecipient] = None,
+     ) -> bool | _CompletionAcceptance | None:
+         """Inject a watch/completion notification as a synthetic message event.
+ 
+@@ -1350,7 +1359,8 @@
+             if raise_not_accepted and evt.get("type") == "async_delegation"
+             else admitted
+         )
+-        source = await asyncio.to_thread(self._build_process_event_source, evt)
++        source = (admitted_target.source if admitted_target is not None
++                  else await asyncio.to_thread(self._build_process_event_source, evt))
+         if not self._delegation_notice_visible(evt, source=source):
+             return None
+         if not source:
+@@ -1372,7 +1382,10 @@
+             )
+             return None
+         platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
+-        adapter = self._resolve_injection_adapter(platform_name, source)
++        adapter = (self._delivery_adapter_for(source) if admitted_target is not None
++                   else self._resolve_injection_adapter(platform_name, source))
++        if admitted_target is not None and (adapter is not admitted_target.adapter or not adapter_supports_push(adapter)):
++            raise WakeNotAccepted("managed completion transport changed before admission")
+         if not adapter and platform_name == Platform.API_SERVER.value and getattr(source, "profile", None):
+             # A route-only served profile owns no adapter map; the shared listener wakes exactly the
+             # session that profile's store owns (proven in ``_self_post_api_server``), fail-closed.
+@@ -1400,6 +1413,8 @@
+             parent_session_id = str(evt.get("parent_session_id") or "").strip()
+             if parent_session_id:
+                 metadata["gateway_session_id"] = parent_session_id
++            if admitted_target is not None:
++                metadata["gateway_session_strict"] = True
+             # The queued event's ``message_id`` is the message that STARTED the process, and the
+             # persisted origin carries the same stale id. A synthetic completion is not a reply to
+             # it: by delivery time the user has often continued elsewhere, and an event anchored
+@@ -1416,7 +1431,7 @@
+                 source = replace_source(source, message_id=None)
+             synth_event = MessageEvent(
+                 text=synth_text, message_type=MessageType.TEXT, source=source, internal=True,
+-                metadata=metadata,
++                allow_gateway_control=admitted_target is None, metadata=metadata,
+             )
+             logger.info(
+                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
+@@ -1429,6 +1444,13 @@
+                 _prime(synth_event)
+             if not self._delegation_notice_visible(evt, source=source):
+                 return None
++            if admitted_target is not None:
++                synth_event._managed_completion_recipient = admitted_target
++                if not self._managed_completion_event_current(synth_event, source, session_key, parent_session_id):
++                    raise WakeNotAccepted("managed completion recipient or parent changed before admission")
++                # A busy session must dispatch this event separately through the
++                # session resolver, with its own parent pin and reply context.
++                synth_event._preserve_native_origin = True
+             await admit_internal_event(adapter, synth_event)
+             return admitted
+         except WakeNotAccepted:
+@@ -1588,7 +1610,9 @@
+         except (ScopeDenied, ValueError, OSError):
+             return False
+ 
+-    async def _preflight_completion_delivery(self, evt: dict) -> "_CompletionClaim":
++    async def _preflight_completion_delivery(
++        self, evt: dict, *, admitted_target: Optional[_ManagedCompletionRecipient] = None,
++    ) -> "_CompletionClaim":
+         """Claim the durable row (async delegations) and verify the target before adapter acceptance.
+ 
+         Adapter acceptance is not proof of delivery: the inner resolver can still fail closed inside
+@@ -1602,6 +1626,11 @@
+             return claim
+         if evt_type == "async_delegation" and not await self._completion_delivery_ready(evt):
+             claim.proceed, claim.early_result = False, False
++            return claim
++        if admitted_target is not None and not self._managed_completion_recipient_current(
++            admitted_target.source, admitted_target, evt["session_key"],
++        ):
++            claim.proceed = False
+             return claim
+         # An interim per-task notice shares the batch's delegation_id but is not the durable
+         # completion; claiming that row here would acknowledge the FINAL result before it exists.
+@@ -1630,6 +1659,13 @@
+         # acknowledge the durable row as delivered. Verify the target here, before acceptance, and give
+         # drops an honest durable disposition.
+         verdict = await self._classify_completion_target(parent_session_id)
++        if admitted_target is not None and not self._managed_completion_recipient_current(
++            admitted_target.source, admitted_target, evt["session_key"],
++        ):
++            if claim.claim_id:
++                self._settle_durable_claim("defer", claim.delegation_id, claim.claim_id)
++            claim.proceed = False
++            return claim
+         if verdict == "terminal":
+             if evt_type == "async_delegation":
+                 logger.warning(
+@@ -1691,6 +1727,7 @@
+ 
+     async def _deliver_completion_notification_scoped(
+         self, synth_text: str, evt: dict, *, sibling_claims=(),
++        admitted_target: Optional[_ManagedCompletionRecipient] = None,
+     ) -> Optional[bool]:
+         from gateway.wake import WakeNotAccepted
+         identity = self._completion_delivery_identity(evt)
+@@ -1698,14 +1735,17 @@
+         acceptance = None
+         identity_claimed = refused = False
+         try:
+-            claim = await self._preflight_completion_delivery(evt)
++            target_options = {"admitted_target": admitted_target} if admitted_target is not None else {}
++            claim = await self._preflight_completion_delivery(evt, **target_options)
+             if not claim.proceed:
+                 return claim.early_result
+             if identity is not None:
+                 if self._completion_identity_seen(identity, claim=True):
+                     return None
+                 identity_claimed = True
+-            injection_result = await self._inject_watch_notification(synth_text, evt, raise_not_accepted=True)
++            injection_result = await self._inject_watch_notification(
++                synth_text, evt, raise_not_accepted=True, **target_options,
++            )
+             if isinstance(injection_result, _CompletionAcceptance):
+                 acceptance = injection_result
+             elif injection_result is True:
+@@ -1902,7 +1942,111 @@
+         the group, None when nothing is deliverable here (retry siblings requeued)."""
+         # The group shares one session_key, hence one profile: scope the pre-checks and sibling claims too.
+         async with self._completion_event_scope(group[0]):
++            evt = group[0]
++            if (len(group) == 1 and evt.get("type") == "async_delegation"
++                    and evt.get("platform") == Platform.TELEGRAM.value and evt.get("chat_type") == "dm"
++                    and evt.get("delegation_id") and evt.get("parent_session_id") and not evt.get("origin_session_id")
++                    and not evt.get("restored") and not evt.get("task_failure_notice")
++                    and evt.get("friday_user_authority") is not None):
++                return await self._deliver_managed_telegram_completion(evt)
+             return await self._deliver_async_delegation_group_scoped(group)
++
++    async def _deliver_managed_telegram_completion(self, evt: dict) -> Optional[bool]:
++        """Re-enter the current native recipient's scope for one live offer."""
++        from gateway.run import _format_gateway_process_notification
++        from gateway.session_identity import identity_of, replace_source
++        from hermes_cli.friday_user_scope import ScopeDenied, scoped_source
++
++        key = evt.get("session_key")
++        entry = await self.async_session_store.lookup_by_session_key(key)
++        if entry is None or not entry.transport_profile:
++            return None
++        origin = self._restored_source(entry)
++        identity = identity_of(origin)
++        if (origin is None or origin.platform != Platform.TELEGRAM or origin.chat_type != "dm"
++                or identity is None or identity.transport_inferred
++                or identity.transport_profile != entry.transport_profile
++                or self._session_key_for_source(origin) != key):
++            return None
++        for name in ("chat_id", "chat_type", "thread_id", "user_id"):
++            if evt.get(name) and str(evt[name]) != str(getattr(origin, name)):
++                return None
++
++        source = replace_source(origin, message_id=None)
++        adapter = self._intake_adapter_for(source)
++        if adapter is None:
++            return False
++        target = _ManagedCompletionRecipient(source, adapter, copy.deepcopy(evt["friday_user_authority"]))
++        try:
++            if not self._managed_completion_recipient_current(source, target, key):
++                return None
++            with scoped_source(source):
++                parent_id = evt["parent_session_id"]
++                if not self._managed_completion_parent_current(key, parent_id):
++                    # A replacement route may still prove the same recipient.
++                    # Only settle a definitively closed parent on this path.
++                    verdict = await self._classify_completion_target(parent_id)
++                    if verdict == "retry":
++                        return False
++                    if verdict != "terminal":
++                        return None
++                    claim = await self._preflight_completion_delivery(evt, admitted_target=target)
++                    if claim.proceed and claim.claim_id:
++                        self._settle_durable_claim("defer", claim.delegation_id, claim.claim_id)
++                    return claim.early_result
++                text = _format_gateway_process_notification(evt)
++                if text:
++                    return await self._deliver_completion_notification_scoped(text, evt, admitted_target=target)
++        except ScopeDenied:
++            return None
++        return None
++
++    @staticmethod
++    def _is_exact_managed_completion(event: MessageEvent) -> bool:
++        metadata = getattr(event, "metadata", None) or {}
++        return (getattr(event, "internal", False)
++                and metadata.get("gateway_session_strict") is True
++                and metadata.get("notification_origin") == "async_delegation_synthetic")
++
++    def _managed_completion_parent_current(self, session_key: str, parent_session_id: str) -> bool:
++        entry = self.session_store.lookup_by_session_key(session_key)
++        return entry is not None and not entry.suspended and entry.session_id == parent_session_id
++
++    def _managed_completion_event_current(self, event, source, session_key, parent_session_id) -> bool:
++        recipient = getattr(event, "_managed_completion_recipient", None)
++        metadata = event.metadata
++        return (isinstance(recipient, _ManagedCompletionRecipient)
++                and session_key == metadata.get("gateway_session_key")
++                and parent_session_id == metadata.get("gateway_session_id")
++                and self._managed_completion_recipient_current(source, recipient, session_key)
++                and self._managed_completion_parent_current(session_key, parent_session_id))
++
++    def _managed_completion_recipient_current(self, source, recipient, session_key) -> bool:
++        from gateway.profile_routing import ProfileRouteRejected
++        from gateway.session_identity import identity_of
++        from hermes_cli.friday_user_scope import ScopeDenied, current, delegation_visible, scoped_source
++
++        adapter = recipient.adapter
++        registered, owner = self._owning_profile(adapter, Platform.TELEGRAM)
++        identity = identity_of(source)
++        if (not registered or getattr(adapter, "platform", None) != Platform.TELEGRAM
++                or self._intake_adapter_for(source) is not adapter or identity is None
++                or self._session_key_for_source(source) != session_key):
++            return False
++        try:
++            if not self._is_user_authorized_for_source(source, allow_adapter_delegation=False):
++                return False
++            with scoped_source(source):
++                cap = current(required=True)
++                if (not delegation_visible(recipient.authority)
++                        or str(getattr(getattr(adapter, "_bot", None), "id", "")) != cap.principal[2]):
++                    return False
++                runtime = self._under_authorization_profile(
++                    source, lambda: self._profile_name_for_source(source, adapter_profile=owner),
++                )
++                return (runtime or identity.transport_profile) == identity.runtime_profile
++        except (ProfileRouteRejected, ScopeDenied, OSError, ValueError, RuntimeError):
++            return False
+ 
+     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
+         from gateway.run import _format_gateway_process_notification
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -417,10 +417,12 @@
+                 return
+ 
+         strict_session = bool(event_metadata.get("gateway_session_strict"))
++        exact_completion = self._is_exact_managed_completion(event)
+         pinned_session_id = str(event_metadata.get("gateway_session_id") or "").strip()
+         if strict_session:
+             session_entry = await self.async_session_store.lookup_by_session_key(expected_session_key)
+-            if session_entry is None or not pinned_session_id or session_entry.session_id != pinned_session_id:
++            if (session_entry is None or not pinned_session_id or session_entry.session_id != pinned_session_id
++                    or (exact_completion and session_entry.suspended)):
+                 logger.warning(
+                     "Dropping internally routed event: expected session id=%s is no longer current for key=%s",
+                     pinned_session_id or "missing", expected_session_key or "missing",
+@@ -438,8 +440,14 @@
+             if resolved_entry is None:
+                 return
+             session_entry = resolved_entry
++        if exact_completion and not self._managed_completion_event_current(
++            event, source, session_key, session_entry.session_id,
++        ):
++            return
+         self._cache_session_source(session_key, source)
+-        if await asyncio.to_thread(self._is_telegram_topic_lane, source):
++        # The managed completion is bound to the current parent. A human turn
++        # can heal a private topic binding on its next access.
++        if not exact_completion and await asyncio.to_thread(self._is_telegram_topic_lane, source):
+             session_entry = await self._hmwa_heal_telegram_topic_binding(source, session_entry, session_key)
+         from gateway.run_heartbeat_acceptance import resolve_heartbeat_owner
+         if not await resolve_heartbeat_owner(self, event, session_entry):
+@@ -1360,8 +1368,9 @@
+             return history
+ 
+         hs = await self._hmwa_hygiene_settings(source, session_key)
+-        # Hygiene can never land with compression disabled; a sub-limit transcript is the identity (#111988).
+-        if not hs.compression_enabled:
++        # An exact completion must keep its parent. Apply the normal history
++        # bound without starting a compression that could rotate the route.
++        if self._is_exact_managed_completion(event) or not hs.compression_enabled:
+             return self._bound_hygiene_payload(history, hs, session_entry)
+         plan = await self._hmwa_hygiene_plan(hs, history, session_entry, session_key)
+         # No compression this turn (under both thresholds, cooldown, or one already in flight): without
+@@ -2384,8 +2393,13 @@
+         if not isinstance(prepared, self._PreparedTurn):
+             return prepared
+         history, message_text = prepared.history, prepared.message_text
++        exact_completion = self._is_exact_managed_completion(event)
+ 
+         try:
++            if exact_completion and not self._managed_completion_event_current(
++                event, source, session_key, session_entry.session_id,
++            ):
++                return
+             hook_ctx = {
+                 "platform": source.platform.value if source.platform else "",
+                 "user_id": source.user_id,
+@@ -2403,6 +2417,10 @@
+             if not heartbeat_owner_is_current(self, event, session_key):
+                 return
+             _run_start_session_id = session_entry.session_id
++            if exact_completion and not self._managed_completion_event_current(
++                event, source, session_key, _run_start_session_id,
++            ):
++                return
+             _turn_started_monotonic = time.monotonic()
+             # Admission/typing is not execution. All routing, authorization and
+             # turn preparation gates have passed when the agent runner is entered.
