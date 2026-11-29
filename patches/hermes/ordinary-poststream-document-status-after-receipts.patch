@@ -1,0 +1,40 @@
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+index 9c8539e..e661ab8 100644
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -2018,6 +2018,9 @@ class GatewayTurnMixin:
+         # Streamed responses still need MEDIA: files delivered (chunks carry the tags verbatim). Never
+         # skip when the agent failed: the error text is new content streaming didn't show.
+         if agent_result.get("already_sent") and not agent_result.get("failed"):
++            document_turn = None
++            if source.platform == Platform.TELEGRAM and getattr(source, "_friday_user_scope", None) is not None:
++                document_turn = getattr(source, "_friday_document_turn", None)
+             # The queued-follow-up lane uploads this response's attachments itself; re-scanning here
+             # would upload every file a second time.
+             documents_confirmed = None
+@@ -2036,6 +2039,12 @@ class GatewayTurnMixin:
+                 streamed = str(response or "").strip()
+                 visible = BasePlatformAdapter.strip_media_directives_for_display(streamed).strip()
+                 has_media = isinstance(documents_confirmed, bool)
++                if document_turn is not None and adapter is None:
++                    from gateway.platforms.base import _deliverable_tag_spans
++
++                    has_media = bool(_deliverable_tag_spans(streamed))
++                    if not has_media:
++                        return None
+                 if not has_media:
+                     dropped = []
+                     if source.platform == Platform.TELEGRAM and getattr(source, "_friday_user_scope", None) is not None:
+@@ -2051,6 +2060,12 @@ class GatewayTurnMixin:
+                 event._status_streamed_final_confirmed = not _footer_line and (
+                     not has_media or (documents_confirmed is True and text_confirmed)
+                 )
++                # The adapter receives an empty response for this streamed turn.
++                # Carry the late document verdict to its processing-complete hook too.
++                if (has_media and documents_confirmed is not True and document_turn is not None
++                        and getattr(event, "source", None) is source
++                        and getattr(source, "_friday_document_turn", None) is document_turn):
++                    source._friday_incomplete_document_turn = document_turn
+             return None
+ 
+         return response
