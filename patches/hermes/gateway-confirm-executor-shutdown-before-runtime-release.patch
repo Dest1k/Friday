@@ -1,0 +1,190 @@
+--- a/gateway/run_shutdown.py
++++ b/gateway/run_shutdown.py
+@@ -30,7 +30,7 @@
+ from gateway.run_common import _UNSET
+ from gateway.shutdown_watchdog import (
+     _d13_runtime_ownership_unconfirmed, _d13_shutdown_verdict_pending, _d13_shutdown_writers,
+-    _protected_odt_shutdown_verdict_pending,
++    _executor_shutdown_verdict_pending, _protected_odt_shutdown_verdict_pending,
+     arm_shutdown_watchdog, resolve_shutdown_watchdog_delay,
+ )
+ 
+@@ -208,6 +208,7 @@
+         d13_unconfirmed: bool = False
+         protected_odt_operations: dict = dataclasses.field(default_factory=dict)
+         protected_odt_https: bool = False
++        executor_quiesced: bool = False
+         exit_confirmed: Optional[bool] = None
+ 
+         def elapsed(self) -> float:
+@@ -1762,11 +1763,6 @@
+ 
+         async def _run_restart() -> None:
+             await self._await_active_work_before_restart()
+-            # Detached helper only AFTER the after-turn wait, or its drain_timeout+5 deadline fires mid-turn.
+-            if (detached and getattr(self, "_protected_odt_https", None) is None
+-                    and not _protected_odt_shutdown_verdict_pending.is_set()):
+-                with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart helper: %s"):
+-                    await self._launch_detached_restart_command()
+             await asyncio.sleep(0.05)
+             await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+ 
+@@ -2043,7 +2039,7 @@
+                 logger.warning("Protected ODT HTTPS close could not be confirmed")
+ 
+     async def _stop_finalize_agents_and_adapters(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+-        """Detached restart launch, agent finalization, idle-cache cleanup, adapter teardown."""
++        """Finalize agents and idle cache entries, then tear down adapters."""
+         GatewayShutdownMixin._capture_stop_protected_odt(self, ctx)
+         operations = tuple(ctx.protected_odt_operations)
+         for operation in operations:
+@@ -2052,16 +2048,11 @@
+             # Observe the exact existing cleanup tasks, without cancelling their owner.
+             await asyncio.gather(*(op.settle_stop() for op in operations), return_exceptions=True)
+         retained_odt = GatewayShutdownMixin._stop_protected_odt_pending(ctx)
+-        https_settled = True
+         if ctx.protected_odt_https:
+             from gateway.ordinary_f06_https import settle_owned_https
+ 
+             remaining = max(0.0, _effective_watchdog_leash(self) - ctx.elapsed() - 1.0)
+-            https_settled = await settle_owned_https(self, min(5.0, remaining))
+-        if (self._restart_requested and self._restart_detached and not retained_odt and https_settled
+-                and not ctx.protected_odt_operations and not ctx.protected_odt_https):
+-            with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
+-                await self._launch_detached_restart_command()
++            await settle_owned_https(self, min(5.0, remaining))
+         await self._finalize_shutdown_agents({key: agent for key, agent in ctx.active_agents.items()
+                                                if key not in retained_odt})
+         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
+@@ -2186,6 +2177,7 @@
+             0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0),
+         )
+         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
++        ctx.executor_quiesced = _exec_live == 0
+         if _exec_live:
+             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
+             # SQLite recover from its WAL on next open (at worst a transient "database is locked").
+@@ -2328,7 +2320,7 @@
+         deadline = loop.time() + flush_timeout
+ 
+         guarded = bool(ctx.d13_writers or _d13_shutdown_writers or ctx.protected_odt_operations
+-                       or ctx.protected_odt_https)
++                       or ctx.protected_odt_https or not ctx.executor_quiesced)
+ 
+         async def flush_status(*, terminal: bool) -> None:
+             remaining = max(0.0, deadline - loop.time())
+@@ -2359,7 +2351,7 @@
+             from gateway.ordinary_f06_https import https_close_confirmed
+ 
+             odt_settled = https_close_confirmed(self) and odt_settled
+-        if not startup_settled or not d13_settled or not odt_settled:
++        if not (startup_settled and d13_settled and odt_settled and ctx.executor_quiesced):
+             if not startup_settled:
+                 self._startup_shutdown_unconfirmed = True
+             if not d13_settled:
+@@ -2367,6 +2359,8 @@
+                 reason = "D13 writer shutdown remains unconfirmed; PID/lock ownership retained"
+             elif not odt_settled:
+                 reason = 'Protected ODT shutdown remains unconfirmed; PID/lock ownership retained'
++            elif not ctx.executor_quiesced:
++                reason = "Gateway executor shutdown remains unconfirmed; PID/lock ownership retained"
+             else:
+                 reason = "Startup cleanup remains unconfirmed; PID/lock ownership retained"
+             self._exit_with_failure = True
+@@ -2374,7 +2368,8 @@
+             self._draining = True
+             self._shutdown_event.set()
+             logger.error(reason)
+-            self._update_runtime_status("startup_failed" if d13_settled and odt_settled else "degraded", reason)
++            startup_failure_only = d13_settled and odt_settled and ctx.executor_quiesced
++            self._update_runtime_status("startup_failed" if startup_failure_only else "degraded", reason)
+             ctx.exit_confirmed = False
+             await flush_status(terminal=True)
+             _shutdown_gateway_health_export(self)
+@@ -2422,8 +2417,7 @@
+         remove_pid_file()
+         release_gateway_runtime_lock()
+         ctx.exit_confirmed = True
+-        if (self._restart_requested and self._restart_detached
+-                and (ctx.protected_odt_operations or ctx.protected_odt_https)):
++        if self._restart_requested and self._restart_detached:
+             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
+                 await self._launch_detached_restart_command()
+         await flush_status(terminal=True)
+@@ -2457,6 +2451,7 @@
+         # stop()-driving unit tests don't get a delayed hard-exit in the worker. See #66892.
+         _watchdog_done = threading.Event()
+         self._shutdown_watchdog_done = _watchdog_done
++        _executor_shutdown_verdict_pending.set()
+         # Shutdown-path doubles may lack the deferred-worker counter.
+         ctx = GatewayShutdownMixin._StopContext(
+             deferred_count=getattr(self, "_active_deferred_agent_worker_count", lambda: 0)
+@@ -2505,19 +2500,23 @@
+                     odt_uncertain = not https_close_confirmed(self) or odt_uncertain
+                 if startup_uncertain:
+                     self._startup_shutdown_unconfirmed = True
+-                if d13_uncertain or startup_uncertain or odt_uncertain:
+-                    if d13_uncertain:
+-                        reason = "D13 writer shutdown remains unconfirmed; ownership retained"
+-                    elif odt_uncertain:
+-                        reason = 'Protected ODT shutdown remains unconfirmed; ownership retained'
+-                    else:
+-                        reason = "Startup cleanup remains unconfirmed; ownership retained"
+-                    self._exit_with_failure = True
+-                    self._exit_reason = self._exit_reason or reason
+-                    self._draining = True
+-                    self._shutdown_event.set()
+-                ctx.exit_confirmed = not (d13_uncertain or startup_uncertain or odt_uncertain)
++                if d13_uncertain:
++                    reason = "D13 writer shutdown remains unconfirmed; ownership retained"
++                elif odt_uncertain:
++                    reason = "Protected ODT shutdown remains unconfirmed; ownership retained"
++                elif not ctx.executor_quiesced:
++                    reason = "Gateway executor shutdown remains unconfirmed; ownership retained"
++                elif startup_uncertain:
++                    reason = "Startup cleanup remains unconfirmed; ownership retained"
++                else:
++                    reason = "Gateway shutdown terminal verdict unconfirmed; ownership retained"
++                self._exit_with_failure = True
++                self._exit_reason = self._exit_reason or reason
++                self._draining = True
++                self._shutdown_event.set()
++                ctx.exit_confirmed = False
+             if ctx.exit_confirmed:
++                _executor_shutdown_verdict_pending.clear()
+                 if ctx.protected_odt_operations or ctx.protected_odt_https:
+                     _protected_odt_shutdown_verdict_pending.clear()
+                 if ctx.d13_writers:
+--- a/gateway/shutdown_watchdog.py
++++ b/gateway/shutdown_watchdog.py
+@@ -35,6 +35,7 @@
+ _d13_shutdown_writers = set()
+ _d13_shutdown_verdict_pending = threading.Event()
+ _protected_odt_shutdown_verdict_pending = threading.Event()
++_executor_shutdown_verdict_pending = threading.Event()
+ 
+ 
+ def _d13_runtime_ownership_unconfirmed() -> bool:
+@@ -42,7 +43,9 @@
+ 
+ 
+ def _runtime_shutdown_ownership_unconfirmed() -> bool:
+-    return _d13_runtime_ownership_unconfirmed() or _protected_odt_shutdown_verdict_pending.is_set()
++    return (_d13_runtime_ownership_unconfirmed()
++            or _protected_odt_shutdown_verdict_pending.is_set()
++            or _executor_shutdown_verdict_pending.is_set())
+ 
+ 
+ # Extra leash beyond ``agent.restart_drain_timeout`` so a slow-but-progressing drain survives.
+--- a/tests/gateway/test_restart_drain.py
++++ b/tests/gateway/test_restart_drain.py
+@@ -151,7 +151,8 @@
+ 
+     await runner._restart_task
+ 
+-    runner._launch_detached_restart_command.assert_awaited_once_with()
++    # The stop terminal owns the launch, so request_restart only schedules stop.
++    runner._launch_detached_restart_command.assert_not_awaited()
+     runner.stop.assert_awaited_once_with(
+         restart=True, detached_restart=True, service_restart=False
+     )
