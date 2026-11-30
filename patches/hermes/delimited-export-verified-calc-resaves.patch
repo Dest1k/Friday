@@ -1,0 +1,530 @@
+--- a/tools/scoped_delimited_table.py
++++ b/tools/scoped_delimited_table.py
+@@ -5,14 +5,17 @@
+ inventory gate rejects active content, protection and unsupported package features.
+ """
+ import csv
++from datetime import datetime
++from hashlib import sha256
+ from io import StringIO
+ import json
+ import re
+ from unicodedata import east_asian_width
++from xml.etree import ElementTree as ET
+ 
+ from tools.scoped_ods import ODSError, Spreadsheet, TB, address, q, tick
+ from tools.scoped_spreadsheet_conversion import inventory
+-from tools.scoped_spreadsheet_profiles import ooxml, S, R
++from tools.scoped_spreadsheet_profiles import ooxml, _rewrite, S, R
+ from hermes_cli import friday_workspace_xlsx_table as table
+ 
+ DELIMITED = frozenset(('csv', 'tsv'))
+@@ -292,8 +295,137 @@
+     return 1, 1, maximum_row, maximum_column
+ 
+ 
++_CALC_COLUMN_PARTS = frozenset((
++    '[Content_Types].xml', '_rels/.rels', 'docProps/core.xml', 'docProps/app.xml',
++    'xl/workbook.xml', 'xl/_rels/workbook.xml.rels', 'xl/worksheets/sheet1.xml',
++    'xl/sharedStrings.xml', 'xl/styles.xml', 'xl/theme/theme1.xml',
++))
++_CALC_COLUMN_PASSIVE = {
++    'docProps/app.xml': '6eccff81aa9e3bb42e29b8be4e6bbf249521884cda3bde51ad5632e3386c8dc2',
++    'xl/theme/theme1.xml': '8c817dba7260b1c6e49fc7937dd857b5f42d834bc8c33769d788ea824cb2c29f',
++}
++_CALC_TEXT_STYLE_BANKS = {
++    'f14cb27f25053b9077be61db102a9682eeac3661c7d9bc82fbed9a6bca37ca47': ('0',),
++    # Calc adds one Text XF when an edited value retains leading zeros.
++    '5cebda5a8738f3b5f5c5c3ba629cc0343231aee86c189cc9eb9f068187f53190': ('0', '1'),
++}
++_CALC_MODIFIED = re.compile(
++    rb'(?<=<dcterms:modified xsi:type="dcterms:W3CDTF">)'
++    rb'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?=</dcterms:modified>)'
++)
++_CALC_CORE_TEMPLATE = 'f0582789b4e7dad66dff75c219e5050b60c9fc94a2bde2ecec73dd117415d87d'
++
++
++def _calc_text_extent(tree, strings, columns, allowed_styles, checkpoint):
++    """Check the bounded table, including explicitly stored rows without cells."""
++    sheet_data = tree.find(q(S, 'sheetData'))
++    if sheet_data is None or not 1 <= len(sheet_data) <= MAX_ROWS or len(sheet_data) * columns > MAX_CELLS:
++        refuse('delimited_calc_text_column_unsupported')
++    references = []
++    for row_number, row in enumerate(sheet_data, 1):
++        tick(checkpoint)
++        if row.tag != q(S, 'row') or row.get('r') != str(row_number) or len(row) > columns:
++            refuse('delimited_calc_text_column_unsupported')
++        previous_column = 0
++        for cell in row:
++            tick(checkpoint)
++            ref, style = cell.get('r'), cell.get('s')
++            if (cell.tag != q(S, 'c') or style not in allowed_styles
++                    or cell.attrib != {'r': ref, 's': style, 't': 's'}
++                    or len(cell) != 1 or cell[0].tag != q(S, 'v')
++                    or not re.fullmatch(r'0|[1-9][0-9]{0,3}', cell[0].text or '')):
++                refuse('delimited_calc_text_column_unsupported')
++            cell_row, cell_column = address(ref)
++            if cell_row != row_number or not previous_column < cell_column <= columns:
++                refuse('delimited_calc_text_column_unsupported')
++            previous_column = cell_column
++            references.append(int(cell[0].text))
++    if (strings.attrib != {'count': str(len(references)), 'uniqueCount': str(len(strings))}
++            or (strings.text or '').strip() or not references or set(references) != set(range(len(strings)))
++            or any((item.text or '').strip() or (item.tail or '').strip() or len(item) != 1
++                   or (item[0].tail or '').strip()
++                   or item[0].attrib not in ({}, {'{http://www.w3.org/XML/1998/namespace}space': 'preserve'})
++                   for item in strings)):
++        refuse('delimited_calc_text_column_unsupported')
++    return 1, 1, len(sheet_data), columns
++
++
++def _calc_resaved_text_table(data, checkpoint):
++    from tools.scoped_spreadsheet_conversion import _xlsx
++    from tools.scoped_spreadsheet_rich import _xwidth
++
++    book = ooxml(data, 'xlsx', writing=True, checkpoint=checkpoint, allow_empty_workbook_protection=True)
++    part = 'xl/worksheets/sheet1.xml'
++    if (book.external or book.unsupported or book.macro_parts or set(book.parts) != _CALC_COLUMN_PARTS
++            or tuple(book.sheet_parts.values()) != (part,)
++            or book.shared_strings_part != 'xl/sharedStrings.xml'
++            or any(sha256(book.parts[name]).hexdigest() != pin for name, pin in _CALC_COLUMN_PASSIVE.items())):
++        refuse('delimited_calc_text_column_unsupported')
++    styles_part = 'xl/styles.xml'
++    allowed_styles = _CALC_TEXT_STYLE_BANKS.get(sha256(book.parts[styles_part]).hexdigest())
++    if allowed_styles is None:
++        refuse('delimited_calc_text_column_unsupported')
++    # Calc's closed core-properties template changes only its saved UTC time.
++    core = book.parts['docProps/core.xml']
++    stamp = _CALC_MODIFIED.findall(core)
++    if (len(stamp) != 1 or sha256(_CALC_MODIFIED.sub(b'2000-01-01T00:00:00Z', core)).hexdigest()
++            != _CALC_CORE_TEMPLATE):
++        refuse('delimited_calc_text_column_unsupported')
++    datetime.fromisoformat(stamp[0].decode('ascii'))
++    tree = book.xml[part]
++    cols = tree.findall(q(S, 'cols'))
++    if (len(cols) != 1 or list(tree).index(cols[0]) != 4 or cols[0].attrib or len(cols[0]) != 1
++            or (cols[0].text or '').strip() or (cols[0].tail or '').strip()):
++        refuse('delimited_calc_text_column_unsupported')
++    column = cols[0][0]
++    width = column.get('width')
++    last_column = column.get('max', '')
++    if (column.tag != q(S, 'col') or len(column) or (column.text or '').strip() or (column.tail or '').strip()
++            or column.attrib != {'min': '1', 'max': last_column, 'width': width, 'customWidth': 'true',
++                                 'collapsed': 'false', 'hidden': 'false', 'outlineLevel': '0', 'style': '0'}
++            or not re.fullmatch(r'[1-9][0-9]?', last_column) or int(last_column) > MAX_COLS):
++        refuse('delimited_calc_text_column_unsupported')
++    _xwidth(width)
++    # The retained Calc reader checks the original dimension against actual
++    # cells. Bind the width to its last column before ignoring the display span.
++    columns = int(last_column)
++    dimension = tree.find(q(S, 'dimension'))
++    if dimension is None or _rectangle(dimension.get('ref'))[-1] != columns:
++        refuse('delimited_calc_text_column_unsupported')
++    shape = _calc_text_extent(tree, book.xml[book.shared_strings_part], columns, allowed_styles, checkpoint)
++    tree.remove(cols[0])
++    styles = book.xml[styles_part]
++    font = styles.find(q(S, 'fonts'))[0]
++    font.remove(font.find(q(S, 'charset')))
++    if '1' in allowed_styles:
++        # The exact second style adds only Calc's Text number format. Only
++        # verified literal shared strings can reference it in this profile.
++        for tag in ('numFmts', 'cellXfs'):
++            group = styles.find(q(S, tag))
++            group.remove(group[1])
++            group.set('count', '1')
++        for cell in tree.iter(q(S, 'c')):
++            if cell.get('s') == '1':
++                cell.set('s', '0')
++    projected = _rewrite(data, {part: ET.tostring(tree, encoding='utf-8'),
++                                styles_part: ET.tostring(styles, encoding='utf-8')}, checkpoint)
++    return _xlsx(projected, checkpoint, office_generated=True, retained_calc=True), shape
++
++
++def _export_inventory(data, source, checkpoint):
++    try:
++        return inventory(data, source, checkpoint=checkpoint, delimited_source=source == 'ods'), None
++    except ODSError as strict:
++        if source != 'xlsx' or str(strict) != 'rich_attributes_unsupported':
++            raise
++        try:
++            return _calc_resaved_text_table(data, checkpoint)
++        except (ODSError, ValueError):
++            raise strict from None
++
++
+ def _export_rows(data, source, spec, checkpoint):
+-    contents = inventory(data, source, checkpoint=checkpoint)
++    contents, calc_shape = _export_inventory(data, source, checkpoint)
+     if contents.rich_signature and (
+             source != 'xlsx'
+             or any(feature != 'column_width' for feature, _, _ in contents.rich_signature)
+@@ -316,8 +448,8 @@
+     if any(cell.formula is not None for _, cells in contents.sheets for _, _, cell in cells):
+         refuse('delimited_formula_unsupported')
+     selected = dict(contents.sheets)[name]
+-    shape = _shape(data, source, name, checkpoint, explicit='range' in spec,
+-                   width_only=bool(contents.rich_signature))
++    shape = calc_shape or _shape(data, source, name, checkpoint, explicit='range' in spec,
++                                 width_only=bool(contents.rich_signature))
+     bounds = _rectangle(spec['range']) if 'range' in spec else shape
+     r1, c1, r2, c2 = bounds
+     cells = {(r, c): cell for r, c, cell in selected}
+--- a/tools/scoped_spreadsheet_conversion.py
++++ b/tools/scoped_spreadsheet_conversion.py
+@@ -1096,6 +1096,15 @@
+             refuse('conversion_generated_ods_xml_unsupported')
+ 
+ 
++def _ods_structural_text(node, reason, parent_is_paragraph=False):
++    paragraph = node.tag == q(T, 'p')
++    if ((not paragraph and node.text not in (None, ''))
++            or (not parent_is_paragraph and node.tail not in (None, ''))):
++        refuse(reason)
++    for child in node:
++        _ods_structural_text(child, reason, paragraph)
++
++
+ # The inbound Calc scalar profile is separate from the destination profile.
+ # This fingerprint describes the complete normalized DEFAULT ASSET tree, never
+ # a workbook, cell payload, ZIP or caller identity. Only the closed aliases and
+@@ -1106,8 +1115,6 @@
+ 
+ def _ods_calc_source_parts(styles, statistics, settings, sheet_name):
+     config = 'urn:oasis:names:tc:opendocument:xmlns:config:1.0'
+-    meta = 'urn:oasis:names:tc:opendocument:xmlns:meta:1.0'
+-    dc = 'http://purl.org/dc/elements/1.1/'
+     loext = 'urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0'
+     # Calc reassigns unused built-in numeric aliases on save. Bind declarations
+     # and references before comparing their complete default definitions.
+@@ -1135,41 +1142,11 @@
+                     if props.get(q(loext,'tab-stop-distance')) != '0in':
+                         refuse('conversion_calc_source_styles_unsupported')
+                     del props.attrib[q(loext,'tab-stop-distance')]
+-    times = list(styles.iter(q(T,'time')))
+     dates = list(styles.iter(q(T,'date')))
+-    if len(times) != 1 or len(dates) != 1:
++    if len(dates) != 1:
+         refuse('conversion_calc_source_styles_unsupported')
+-    time = times[0]
+-    if time.attrib:
+-        if (set(time.attrib) != {q(ST,'data-style-name'),q(T,'time-value')}
+-                or time.get(q(ST,'data-style-name')) != dates[0].get(q(ST,'data-style-name'))
+-                or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?',time.get(q(T,'time-value'),''))):
+-            refuse('conversion_calc_source_styles_unsupported')
+-        time.attrib.clear()
+-    # Save bookkeeping has a bounded lexical schema; no arbitrary metadata,
+-    # user content, duplicate entries, links or hidden children are discarded.
+-    body = statistics.find(q(O,'meta'))
+-    if body is None: refuse('conversion_calc_source_metadata_unsupported')
+-    optional = {q(dc,'date'),q(meta,'editing-duration'),q(meta,'editing-cycles')}
+-    seen = set()
+-    for node in list(body):
+-        if node.tag not in optional: continue
+-        if node.tag in seen or node.attrib or len(node) or node.tail not in (None,''):
+-            refuse('conversion_calc_source_metadata_unsupported')
+-        seen.add(node.tag); value = node.text or ''
+-        if node.tag == q(dc,'date'):
+-            if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?',value):
+-                refuse('conversion_calc_source_metadata_unsupported')
+-            _date(value[:10])
+-        elif node.tag == q(meta,'editing-cycles'):
+-            if not re.fullmatch(r'[1-9][0-9]{0,5}',value):
+-                refuse('conversion_calc_source_metadata_unsupported')
+-        elif value.endswith('T') or not re.fullmatch(r'P[0-9]{1,6}D(?:T(?:[0-9]{1,6}H)?(?:[0-9]{1,6}M)?(?:[0-9]{1,6}(?:\.[0-9]{1,9})?S)?)?',value):
+-            refuse('conversion_calc_source_metadata_unsupported')
+-        body.remove(node)
+-    if seen and seen != optional:
+-        refuse('conversion_calc_source_metadata_unsupported')
+-    body[:] = sorted(body,key=lambda node:node.tag)
++    _ods_calc_report_time(styles, dates[0])
++    _ods_calc_save_metadata(statistics)
+     # A native save adds an inert sheet code-name map and an empty printer
+     # token. Require the exact closed structure and bind the map to this sheet.
+     script_maps = 0
+@@ -1196,6 +1173,48 @@
+                         or len(node) or node.text not in (None,'','AAA=')):
+                     refuse('conversion_calc_source_settings_unsupported')
+                 node.text = None
++
++
++def _ods_calc_report_time(styles, day):
++    times = list(styles.iter(q(T,'time')))
++    if len(times) != 1:
++        refuse('conversion_calc_source_styles_unsupported')
++    time = times[0]
++    if time.attrib:
++        if (set(time.attrib) != {q(ST,'data-style-name'),q(T,'time-value')}
++                or time.get(q(ST,'data-style-name')) != day.get(q(ST,'data-style-name'))
++                or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?',time.get(q(T,'time-value'),''))):
++            refuse('conversion_calc_source_styles_unsupported')
++        time.attrib.clear()
++
++
++def _ods_calc_save_metadata(statistics):
++    meta = 'urn:oasis:names:tc:opendocument:xmlns:meta:1.0'
++    dc = 'http://purl.org/dc/elements/1.1/'
++    # Save bookkeeping has a bounded lexical schema; no arbitrary metadata,
++    # user content, duplicate entries, links or hidden children are discarded.
++    body = statistics.find(q(O,'meta'))
++    if body is None: refuse('conversion_calc_source_metadata_unsupported')
++    optional = {q(dc,'date'),q(meta,'editing-duration'),q(meta,'editing-cycles')}
++    seen = set()
++    for node in list(body):
++        if node.tag not in optional: continue
++        if node.tag in seen or node.attrib or len(node) or node.tail not in (None,''):
++            refuse('conversion_calc_source_metadata_unsupported')
++        seen.add(node.tag); value = node.text or ''
++        if node.tag == q(dc,'date'):
++            if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?',value):
++                refuse('conversion_calc_source_metadata_unsupported')
++            _date(value[:10])
++        elif node.tag == q(meta,'editing-cycles'):
++            if not re.fullmatch(r'[1-9][0-9]{0,5}',value):
++                refuse('conversion_calc_source_metadata_unsupported')
++        elif value.endswith('T') or not re.fullmatch(r'P[0-9]{1,6}D(?:T(?:[0-9]{1,6}H)?(?:[0-9]{1,6}M)?(?:[0-9]{1,6}(?:\.[0-9]{1,9})?S)?)?',value):
++            refuse('conversion_calc_source_metadata_unsupported')
++        body.remove(node)
++    if seen and seen != optional:
++        refuse('conversion_calc_source_metadata_unsupported')
++    body[:] = sorted(body,key=lambda node:node.tag)
+ 
+ 
+ def _ods_calc_width_import_structure(book, automatic, names):
+@@ -1379,14 +1398,7 @@
+     if body is None or body.attrib:
+         refuse('conversion_imported_ods_scaffolding_unsupported')
+     # All text outside typed paragraphs remains structural and must be empty.
+-    def structural_text(node, parent_is_paragraph=False):
+-        paragraph = node.tag == q(T,'p')
+-        if ((not paragraph and node.text not in (None,''))
+-                or (not parent_is_paragraph and node.tail not in (None,''))):
+-            refuse('conversion_imported_ods_scaffolding_unsupported')
+-        for child in node:
+-            structural_text(child, paragraph)
+-    structural_text(content)
++    _ods_structural_text(content, 'conversion_imported_ods_scaffolding_unsupported')
+     automatic = deepcopy(content.find(q(O,'automatic-styles')))
+     if calc_width_import:
+         rich_signature, width_styles = _ods_calc_width_import_structure(book,automatic,names)
+@@ -1658,14 +1670,7 @@
+     # Text belongs only to the already validated text:p scalar projection.
+     # Structural text, paragraph tails and unknown office:body attributes must
+     # not disappear while the destination package itself remains untouched.
+-    def structural_text(node, parent_is_paragraph=False):
+-        paragraph = node.tag == q(T,'p')
+-        if ((not paragraph and node.text not in (None,''))
+-                or (not parent_is_paragraph and node.tail not in (None,''))):
+-            refuse('conversion_generated_ods_scaffolding_unsupported')
+-        for child in node:
+-            structural_text(child, paragraph)
+-    structural_text(content)
++    _ods_structural_text(content, 'conversion_generated_ods_scaffolding_unsupported')
+     for name in ('font-face-decls','automatic-styles'):
+         nodes = content.findall(q(O,name))
+         if len(nodes) != 1:
+@@ -1742,14 +1747,163 @@
+     return used
+ 
+ 
++# Passive Calc defaults observed when an imported plain table is saved as ODS.
++# The hashes cover closed resource trees, with save bookkeeping and view state
++# validated independently. No workbook or cell payload is fingerprinted here.
++_ODS_CALC_DELIMITED_PASSIVE = {
++    'styles.xml': '443c35b9e224d73dbd98091e73fcf692e627bad0446418360fe21443e0ade178',
++    'meta.xml': '356d4cb3783ec89340d29b34071c264d24dee90c7517709d3aa189c132a34d5b',
++    'settings.xml': '81d40b8535868b29ee4b522a74cabd8284c75d5edc002c8ed1101b570185906e',
++    'content:font-face-decls': 'c712237eed3b525531b192b96025e3aee606e5e48aff7246b13d69c29153cccb',
++    'manifest.rdf': '51e39ac598dab51da5d2871a448bdc77b367245aa3949416ec06468b34c4fe69',
++}
++_ODS_CALC_DELIMITED_AUTOMATIC = {
++    'b6f4014bbe7b843afd188d088a0b364c24644cb549b8804687f1bddfb3d40b36': None,
++    '179774f81e7f9b9d31de00cabd3f0081202faceab1c955316a4ae766e2050a30': 'ce1',
++}
++
++
++def _ods_calc_delimited_settings(book, sheet_name):
++    from copy import deepcopy
++    reason = 'conversion_calc_delimited_ods_settings_unsupported'
++    config = 'urn:oasis:names:tc:opendocument:xmlns:config:1.0'
++    name = q(config, 'name')
++    # These settings keys contain the lexical prefix ooo. The expanded XML
++    # tree cannot validate where it is declared or whether it is shadowed.
++    root_seen = bound = False
++    for event, item in ET.iterparse(BytesIO(book.parts['settings.xml']), events=('start-ns', 'start')):
++        if event == 'start':
++            if not bound:
++                refuse(reason)
++            root_seen = True
++        elif item[0] == 'ooo':
++            if root_seen or bound or item[1] != 'http://openoffice.org/2004/office':
++                refuse(reason)
++            bound = True
++
++    root = deepcopy(book.xml['settings.xml'])
++    # Display extents and cursor coordinates are passive UI state. Preserve
++    # the exact positions, types and number of fields in the complete tree.
++    bounds = {'VisibleAreaWidth': (1, 1000000), 'VisibleAreaHeight': (1, 1000000),
++              'HorizontalScrollbarWidth': (0, 1000000), 'CursorPositionX': (0, 16383),
++              'CursorPositionY': (0, 1048575)}
++    for node in root.iter(q(config, 'config-item')):
++        key = node.get(name)
++        if key in bounds:
++            value = node.text or ''
++            low, high = bounds[key]
++            if not re.fullmatch(r'0|[1-9][0-9]{0,6}', value) or not low <= int(value) <= high:
++                refuse(reason)
++            node.text = '@view-value@'
++        elif key == 'ActiveTable':
++            if node.text != sheet_name:
++                refuse(reason)
++            node.text = '@sheet@'
++    for node in root.iter(q(config, 'config-item-map-named')):
++        if node.get(name) in ('Tables', 'ScriptConfiguration'):
++            if len(node) != 1 or node[0].get(name) != sheet_name:
++                refuse(reason)
++            node[0].set(name, '@sheet@')
++    return root
++
++
++def _ods_calc_delimited_profile(book, data):
++    from copy import deepcopy
++    from zipfile import ZipFile
++    reason = 'conversion_calc_delimited_ods_scaffolding_unsupported'
++    parts = {'mimetype', 'content.xml', 'styles.xml', 'meta.xml', 'settings.xml',
++             'META-INF/manifest.xml', 'manifest.rdf', 'Thumbnails/thumbnail.png'}
++    if set(book.parts) != parts or len(book.sheets) != 1:
++        refuse('conversion_calc_delimited_ods_package_unsupported')
++    with ZipFile(BytesIO(data)) as archive:
++        if any(member.is_dir() and member.filename != 'Configurations2/' for member in archive.infolist()):
++            refuse('conversion_calc_delimited_ods_package_unsupported')
++    _ods_generated_xml_guard(book.parts)
++    _ods_png_preview(book.parts['Thumbnails/thumbnail.png'])
++    content = book.xml['content.xml']
++    if (content.attrib != {q(O, 'version'): '1.4'}
++            or [node.tag for node in content] != [q(O, name) for name in
++                                                ('scripts', 'font-face-decls', 'automatic-styles', 'body')]):
++        refuse(reason)
++    scripts, fonts, automatic, body = content
++    sheet, = book.sheets
++    _ods_structural_text(content, reason)
++    if (body.attrib or scripts.attrib or len(scripts)
++            or [node.tag for node in book.body] != [q(TB, 'table'), q(TB, 'named-expressions')]
++            or book.body[-1].attrib or len(book.body[-1])):
++        refuse(reason)
++    sheet_name = _sheet_name(sheet.get(q(TB, 'name')))
++    if (sheet.attrib != {q(TB, 'name'): sheet_name, q(TB, 'style-name'): 'ta1'}
++            or len(sheet) < 2 or sheet[0].tag != q(TB, 'table-column')
++            or any(row.tag != q(TB, 'table-row') for row in sheet[1:])):
++        refuse(reason)
++
++    styles = deepcopy(book.xml['styles.xml'])
++    days = list(styles.iter(q(T, 'date')))
++    if len(days) != 1:
++        refuse('conversion_calc_delimited_ods_styles_unsupported')
++    _date(days[0].get(q(T, 'date-value')))
++    days[0].set(q(T, 'date-value'), '@calendar-date@')
++    _ods_calc_report_time(styles, days[0])
++    statistics = deepcopy(book.xml['meta.xml'])
++    _ods_calc_save_metadata(statistics)
++    meta = 'urn:oasis:names:tc:opendocument:xmlns:meta:1.0'
++    counts = list(statistics.iter(q(meta, 'document-statistic')))
++    cell_count = q(meta, 'cell-count')
++    declared = counts[0].get(cell_count, '') if len(counts) == 1 else ''
++    if not re.fullmatch(r'0|[1-9][0-9]{0,3}', declared) or int(declared) > MAX_CELLS:
++        refuse('conversion_calc_delimited_ods_metadata_unsupported')
++    counts[0].set(cell_count, '@inventory-count@')
++    settings = _ods_calc_delimited_settings(book, sheet_name)
++    for part, tree in (('styles.xml', styles), ('meta.xml', statistics),
++                       ('settings.xml', settings), ('content:font-face-decls', fonts)):
++        if _ods_tree_digest(tree) != _ODS_CALC_DELIMITED_PASSIVE[part]:
++            refuse('conversion_calc_delimited_ods_passive_part_unsupported')
++    manifest = 'META-INF/manifest.xml'
++    if (_ods_tree_digest(book.xml[manifest]) != _ODS_CALC_PASSIVE[manifest]
++            or hashlib.sha256(book.parts['manifest.rdf']).hexdigest() != _ODS_CALC_DELIMITED_PASSIVE['manifest.rdf']):
++        refuse('conversion_calc_delimited_ods_passive_part_unsupported')
++
++    automatic_digest = _ods_tree_digest(automatic)
++    if automatic_digest not in _ODS_CALC_DELIMITED_AUTOMATIC:
++        refuse('conversion_calc_delimited_ods_styles_unsupported')
++    text_style = _ODS_CALC_DELIMITED_AUTOMATIC[automatic_digest]
++    style_name = q(TB, 'style-name')
++    default_style = q(TB, 'default-cell-style-name')
++    style_error = 'conversion_calc_delimited_ods_style_reference_unsupported'
++    if sheet[0].get(style_name) != 'co1' or sheet[0].get(default_style) != 'Default':
++        refuse(style_error)
++    for row in sheet[1:]:
++        if row.get(style_name) != 'ro1' or default_style in row.attrib:
++            refuse(style_error)
++        for cell in row:
++            if q(TB, 'formula') in cell.attrib:
++                refuse('delimited_formula_unsupported')
++            if style_name in cell.attrib and (
++                    cell.get(style_name) != text_style or cell.get(q(O, 'value-type')) != 'string'):
++                refuse(style_error)
++    content.remove(scripts)
++    book.body.remove(book.body[-1])
++
++    # References above are bound to their own families before the common
++    # scalar parser. Its callback still requires a known declaration.
++    def used(name):
++        if name not in ('co1', 'ro1', 'ta1', 'Default', text_style):
++            refuse(style_error)
++    used.declared_counts = (1, int(declared))
++    return used
++
++
+ def _ods(data, checkpoint, *, office_generated=False, calc_source=False, rich_signature=None,
+-         plain_xlsx_pair=False, calc_width_import=False, calc_width_reinput=False):
++         plain_xlsx_pair=False, calc_width_import=False, calc_width_reinput=False, delimited_source=False):
+     book = Spreadsheet(data,'ods',checkpoint)
+     if book.unsupported: refuse('conversion_active_or_linked_content')
+     _formula_namespaces(book.parts['content.xml'])
+     if set(book.parts)-{'mimetype','content.xml','styles.xml','meta.xml','settings.xml','META-INF/manifest.xml', 'manifest.rdf','Thumbnails/thumbnail.png'}:
+         refuse('conversion_package_features_unsupported')
+-    if office_generated or calc_source or calc_width_import:
++    if delimited_source:
++        used_style = _ods_calc_delimited_profile(book, data)
++    elif office_generated or calc_source or calc_width_import:
+         used_style = _ods_generated_profile(book,calc_source=calc_source,rich_signature=rich_signature,
+                                             plain_xlsx_pair=plain_xlsx_pair,calc_width_import=calc_width_import,
+                                             calc_width_reinput=calc_width_reinput)
+@@ -1834,7 +1988,7 @@
+         if book.unsupported: refuse('conversion_structure_unsupported')
+         sheets.append((name,cells))
+     result = _finish(sheets,checkpoint)
+-    if (office_generated or calc_source or calc_width_import) and used_style.declared_counts != (result.counts()['sheets'],result.counts()['nonempty_cells']):
++    if (office_generated or calc_source or calc_width_import or delimited_source) and used_style.declared_counts != (result.counts()['sheets'],result.counts()['nonempty_cells']):
+         refuse('conversion_generated_ods_statistics_changed')
+     if calc_width_import:
+         return Inventory(result.sheets, rich_signature=used_style.rich_signature)
+@@ -1878,7 +2032,7 @@
+     return result, signature
+ 
+ 
+-def _source_inventory(data, format, checkpoint, source_profile):
++def _source_inventory(data, format, checkpoint, source_profile, *, delimited_source=False):
+     try:
+         projected, signature = _prepare_rich(data, format, checkpoint)
+         return _scalar_inventory(projected, format, checkpoint, source_profile, signature), signature
+@@ -1886,6 +2040,8 @@
+         if not source_profile:
+             raise
+         if format == 'ods':
++            if delimited_source and str(strict_refusal) == 'conversion_generated_ods_styles_unsupported':
++                return _ods(data, checkpoint, delimited_source=True), ()
+             if str(strict_refusal) != 'rich_attributes_unsupported':
+                 raise
+             try:
+@@ -1914,9 +2070,10 @@
+         return result, signature
+ 
+ 
+-def inventory(data, format, *, checkpoint=None, source_profile=True):
++def inventory(data, format, *, checkpoint=None, source_profile=True, delimited_source=False):
+     try:
+-        result, signature = _source_inventory(data, format, checkpoint, source_profile)
++        result, signature = _source_inventory(data, format, checkpoint, source_profile,
++                                              delimited_source=delimited_source)
+         # A qualified stock source declares a cache for every formula. Other
+         # sources may omit caches, with every present cache still verified.
+         calc_import_source = bool(getattr(signature, 'calc_width_import_source_sha256', None))
