@@ -1,0 +1,142 @@
+--- a/gateway/run_busy.py
++++ b/gateway/run_busy.py
+@@ -375,7 +375,9 @@
+         "notification_category",
+     )
+ 
+-    def _queue_or_replace_pending_event(self, session_key: str, event: MessageEvent) -> bool:
++    def _queue_or_replace_pending_event(
++        self, session_key: str, event: MessageEvent, *, merge_photo_burst: bool = True,
++    ) -> bool:
+         """Report whether this follow-up was stored or merged into the pending FIFO."""
+         from gateway.platforms.base import merge_pending_message_event
+         adapter = self._delivery_adapter_for(event.source)
+@@ -410,7 +412,8 @@
+         from gateway.external_word_intent import is_external_word_request
+         from gateway.session_identity import requires_original_source
+         if (
+-            same_security_context
++            merge_photo_burst
++            and same_security_context
+             and not is_external_word_request(existing) and not is_external_word_request(event)
+             and getattr(event, "_preserve_native_origin", False) is not True
+             and getattr(existing, "_preserve_native_origin", False) is not True
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -681,8 +681,8 @@
+ 
+     def _hm_busy_telegram_grace_queue(
+         self, event: "MessageEvent", source: SessionSource, _quick_key: str, effective_busy_input_mode: str
+-    ) -> bool:
+-        """Queue a Telegram text follow-up that lands within the post-start grace window."""
++    ) -> Tuple[bool, Optional[str]]:
++        """Handle a Telegram text follow-up within the post-start grace window."""
+         _grace = float(os.getenv("HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS", "3.0"))
+         _grace_state = self._peek_session_state(_quick_key)
+         _started_at = _grace_state.turn.started_ts if _grace_state else 0
+@@ -690,18 +690,22 @@
+             source.platform == Platform.TELEGRAM and event.message_type == MessageType.TEXT
+             and _grace > 0 and _started_at and (time.time() - _started_at) <= _grace
+         ):
+-            return False
++            return False, None
+         logger.debug(
+             "Telegram follow-up arrived %.2fs after run start for %s — queueing without interrupt",
+             time.time() - _started_at, _quick_key,
+         )
+-        if effective_busy_input_mode != "queue":
+-            self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)
+-        else:
++        if effective_busy_input_mode == "queue":
++            if not event.internal:
++                # Grace keeps each queued request independent, including behind a photo.
++                queued = self._queue_or_replace_pending_event(_quick_key, event, merge_photo_burst=False)
++                return True, None if queued else t("gateway.busy.queue_rejected")
+             adapter = self._delivery_adapter_for(source)
+             if adapter:
+                 self._enqueue_fifo(_quick_key, event, adapter)
+-        return True
++        else:
++            self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)
++        return True, None
+ 
+     @staticmethod
+     def _hm_text_only(event: "MessageEvent") -> bool:
+@@ -770,8 +774,9 @@
+             return None
+ 
+         effective_busy_input_mode = self._effective_busy_input_mode(source)
+-        if self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):
+-            return None
++        _handled, _result = self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode)
++        if _handled:
++            return _result
+ 
+         _ra_state = self._peek_session_state(_quick_key)
+         running_agent = _ra_state.turn.agent if _ra_state else None
+--- a/tests/gateway/test_busy_inbound_disposition.py
++++ b/tests/gateway/test_busy_inbound_disposition.py
+@@ -1,5 +1,6 @@
+ """The direct runner reports rejected ordinary follow-ups without touching the FIFO."""
+ 
++import time
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock, Mock
+ 
+@@ -7,7 +8,7 @@
+ 
+ from agent.i18n import t
+ from gateway.config import GatewayConfig, Platform
+-from gateway.platforms.event import MessageEvent
++from gateway.platforms.event import MessageEvent, MessageType
+ from gateway.run import GatewayRunner
+ from gateway.session import SessionSource
+ 
+@@ -62,3 +63,47 @@
+     agent.interrupt.assert_not_called()
+     adapter.send.assert_not_awaited()
+     adapter._send_with_retry.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("capacity", [pytest.param(2, id="available"), pytest.param(1, id="full")])
++async def test_telegram_queue_grace_keeps_photo_and_text_separate(capacity, monkeypatch):
++    user_id = "10001"
++    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", user_id)
++    monkeypatch.setenv("HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS", "60")
++    monkeypatch.setenv("HERMES_LANGUAGE", "ru")
++    runner = GatewayRunner(config=GatewayConfig())
++    runner._busy_input_mode = "queue"
++    runner._BUSY_QUEUE_MAX_PENDING = capacity
++    adapter = SimpleNamespace(_pending_messages={}, send=AsyncMock(), _send_with_retry=AsyncMock())
++    runner.adapters[Platform.TELEGRAM] = adapter
++    source = SessionSource(platform=Platform.TELEGRAM, chat_id=user_id, chat_type="dm", user_id=user_id)
++    key = runner._session_key_for_source(source)
++    turn = runner._session_state(key).turn
++    turn.started_ts = time.time()
++    turn.agent = SimpleNamespace(steer=Mock(), interrupt=Mock())
++    pending_photo = MessageEvent(
++        text="Photo caption", message_type=MessageType.PHOTO, source=source, message_id="1",
++        media_urls=["photo.png"], media_types=["image/png"],
++    )
++    adapter._pending_messages[key] = pending_photo
++    followup = MessageEvent(text="Separate follow-up", source=source, message_id="2")
++
++    reply = await runner._handle_message(followup)
++
++    assert adapter._pending_messages[key] is pending_photo
++    assert pending_photo.text == "Photo caption"
++    assert pending_photo.media_urls == ["photo.png"]
++    if capacity == 2:
++        assert reply is None
++        assert followup._gateway_accepted is True
++        assert len(runner._overflow_queue(key)) == 1
++        assert runner._overflow_queue(key)[0] is followup
++    else:
++        assert reply == t("gateway.busy.queue_rejected", lang="ru")
++        assert followup._gateway_accepted is False
++        assert runner._overflow_queue(key) == []
++    turn.agent.steer.assert_not_called()
++    turn.agent.interrupt.assert_not_called()
++    adapter.send.assert_not_awaited()
++    adapter._send_with_retry.assert_not_awaited()
