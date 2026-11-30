@@ -1,0 +1,141 @@
+--- a/tools/scoped_delimited_table.py
++++ b/tools/scoped_delimited_table.py
+@@ -1,8 +1,9 @@
+ """Finite CSV/TSV ↔ plain XLSX/ODS table bridge; no Office or type guessing.
+ 
+ The import policy is explicit literal text, or explicit per-column scalar types.
+-Export never uses formula caches or formatted display values. The existing native
+-inventory gate rejects active content, protection and unsupported package features.
++Export uses literal values, with exact fixed decimal scale in a closed Calc profile.
++The native inventory gate rejects formulas, active content, protection and unsupported
++package features.
+ """
+ import csv
+ from datetime import datetime
+@@ -309,6 +310,9 @@
+     # Calc adds one Text XF when an edited value retains leading zeros.
+     '5cebda5a8738f3b5f5c5c3ba629cc0343231aee86c189cc9eb9f068187f53190': ('0', '1'),
+ }
++# This exact Calc bank binds XF 1 to custom numFmtId 165 with code 0.00.
++_CALC_TWO_PLACE_STYLE_BANK = '905eaeafca5a9adf3fafbe1d723699653605a97ae00de24027faefcdc6b8a090'
++_CALC_FIXED_LITERAL = re.compile(r'-?(?:0|[1-9][0-9]{0,14})(?:\.[0-9]{1,12})?')
+ _CALC_MODIFIED = re.compile(
+     rb'(?<=<dcterms:modified xsi:type="dcterms:W3CDTF">)'
+     rb'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?=</dcterms:modified>)'
+@@ -316,12 +320,25 @@
+ _CALC_CORE_TEMPLATE = 'f0582789b4e7dad66dff75c219e5050b60c9fc94a2bde2ecec73dd117415d87d'
+ 
+ 
+-def _calc_text_extent(tree, strings, columns, allowed_styles, checkpoint):
+-    """Check the bounded table, including explicitly stored rows without cells."""
++def _calc_two_place_literal(raw):
++    from tools.scoped_spreadsheet_conversion import _number
++
++    if not _CALC_FIXED_LITERAL.fullmatch(raw or ''):
++        refuse('delimited_calc_fixed_decimal_unsupported')
++    value = _number(raw)
++    displayed = format(value, '.2f')
++    if (value.is_zero() and value.is_signed()) or _number(displayed) != value:
++        refuse('delimited_calc_fixed_decimal_unsupported')
++    return displayed
++
++
++def _calc_table_extent(tree, strings, columns, allowed_styles, checkpoint, *, fixed_decimal):
++    """Check Calc cell geometry and project fully proved decimals for native validation."""
+     sheet_data = tree.find(q(S, 'sheetData'))
+     if sheet_data is None or not 1 <= len(sheet_data) <= MAX_ROWS or len(sheet_data) * columns > MAX_CELLS:
+         refuse('delimited_calc_text_column_unsupported')
+     references = []
++    has_decimal = False
+     for row_number, row in enumerate(sheet_data, 1):
+         tick(checkpoint)
+         if row.tag != q(S, 'row') or row.get('r') != str(row_number) or len(row) > columns:
+@@ -330,16 +347,28 @@
+         for cell in row:
+             tick(checkpoint)
+             ref, style = cell.get('r'), cell.get('s')
+-            if (cell.tag != q(S, 'c') or style not in allowed_styles
+-                    or cell.attrib != {'r': ref, 's': style, 't': 's'}
+-                    or len(cell) != 1 or cell[0].tag != q(S, 'v')
+-                    or not re.fullmatch(r'0|[1-9][0-9]{0,3}', cell[0].text or '')):
++            if cell.tag != q(S, 'c') or len(cell) != 1 or cell[0].tag != q(S, 'v'):
+                 refuse('delimited_calc_text_column_unsupported')
+             cell_row, cell_column = address(ref)
+             if cell_row != row_number or not previous_column < cell_column <= columns:
+                 refuse('delimited_calc_text_column_unsupported')
+             previous_column = cell_column
+-            references.append(int(cell[0].text))
++            value = cell[0]
++            if fixed_decimal and row_number > 1 and cell_column == 2:
++                if cell.attrib != {'r': ref, 's': '1', 't': 'n'} or value.attrib or len(value):
++                    refuse('delimited_calc_fixed_decimal_unsupported')
++                # Calc omits lexical zeroes in <v>. Restore only scale proved
++                # by the exact source XF, and only when the value stays equal.
++                value.text = _calc_two_place_literal(value.text)
++                cell.set('s', '0')
++                has_decimal = True
++            else:
++                if (style not in allowed_styles or cell.attrib != {'r': ref, 's': style, 't': 's'}
++                        or not re.fullmatch(r'0|[1-9][0-9]{0,3}', value.text or '')):
++                    refuse('delimited_calc_text_column_unsupported')
++                references.append(int(value.text))
++    if fixed_decimal and not has_decimal:
++        refuse('delimited_calc_fixed_decimal_unsupported')
+     if (strings.attrib != {'count': str(len(references)), 'uniqueCount': str(len(strings))}
+             or (strings.text or '').strip() or not references or set(references) != set(range(len(strings)))
+             or any((item.text or '').strip() or (item.tail or '').strip() or len(item) != 1
+@@ -350,7 +379,7 @@
+     return 1, 1, len(sheet_data), columns
+ 
+ 
+-def _calc_resaved_text_table(data, checkpoint):
++def _calc_resaved_table(data, checkpoint):
+     from tools.scoped_spreadsheet_conversion import _xlsx
+     from tools.scoped_spreadsheet_rich import _xwidth
+ 
+@@ -362,7 +391,9 @@
+             or any(sha256(book.parts[name]).hexdigest() != pin for name, pin in _CALC_COLUMN_PASSIVE.items())):
+         refuse('delimited_calc_text_column_unsupported')
+     styles_part = 'xl/styles.xml'
+-    allowed_styles = _CALC_TEXT_STYLE_BANKS.get(sha256(book.parts[styles_part]).hexdigest())
++    style_bank = sha256(book.parts[styles_part]).hexdigest()
++    fixed_decimal = style_bank == _CALC_TWO_PLACE_STYLE_BANK
++    allowed_styles = ('0',) if fixed_decimal else _CALC_TEXT_STYLE_BANKS.get(style_bank)
+     if allowed_styles is None:
+         refuse('delimited_calc_text_column_unsupported')
+     # Calc's closed core-properties template changes only its saved UTC time.
+@@ -390,16 +421,19 @@
+     # cells. Bind the width to its last column before ignoring the display span.
+     columns = int(last_column)
+     dimension = tree.find(q(S, 'dimension'))
+-    if dimension is None or _rectangle(dimension.get('ref'))[-1] != columns:
+-        refuse('delimited_calc_text_column_unsupported')
+-    shape = _calc_text_extent(tree, book.xml[book.shared_strings_part], columns, allowed_styles, checkpoint)
++    if (dimension is None or _rectangle(dimension.get('ref'))[-1] != columns
++            or (fixed_decimal and columns != 2)):
++        refuse('delimited_calc_text_column_unsupported')
++    shape = _calc_table_extent(tree, book.xml[book.shared_strings_part], columns, allowed_styles, checkpoint,
++                               fixed_decimal=fixed_decimal)
+     tree.remove(cols[0])
+     styles = book.xml[styles_part]
+     font = styles.find(q(S, 'fonts'))[0]
+     font.remove(font.find(q(S, 'charset')))
+-    if '1' in allowed_styles:
+-        # The exact second style adds only Calc's Text number format. Only
+-        # verified literal shared strings can reference it in this profile.
++    if fixed_decimal or '1' in allowed_styles:
++        # The exact second style is only a number format. Its selected cells
++        # have already been checked; validate the projected table with the
++        # existing closed stock Calc reader.
+         for tag in ('numFmts', 'cellXfs'):
+             group = styles.find(q(S, tag))
+             group.remove(group[1])
+@@ -419,7 +453,7 @@
+         if source != 'xlsx' or str(strict) != 'rich_attributes_unsupported':
+             raise
+         try:
+-            return _calc_resaved_text_table(data, checkpoint)
++            return _calc_resaved_table(data, checkpoint)
+         except (ODSError, ValueError):
+             raise strict from None
+ 
