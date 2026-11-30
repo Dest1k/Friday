@@ -1,0 +1,280 @@
+--- a/tools/scoped_word_conversion.py
++++ b/tools/scoped_word_conversion.py
+@@ -29,6 +29,8 @@
+ DRAW = 'urn:oasis:names:tc:opendocument:xmlns:drawing:1.0'
+ META = 'urn:oasis:names:tc:opendocument:xmlns:meta:1.0'
+ _WORD2247_SETTINGS_SHA = '9ea6f6d5852d7df55a39e134459488f3b653a3619aebb381b2d973cd21b67ee0'
++_WRITER_RESAVED_STYLES_SHA = '5b89d148b8efa7881518b6af08d3f76b8b1f4caf1f8164388af3ed822fc4a429'
++_WRITER_RESAVED_REPAIRED_STYLES_SHA = 'c8dc279d7391b0554e5c01982df3dfb34012ed8e9c00b88fe3b46df690bb82fc'
+ MAX_TEXT = 100_000
+ MAX_PARAGRAPHS = 8192
+ MAX_CELLS = 4096
+@@ -1324,6 +1326,7 @@
+         self._paint_opacity = set()
+         self._paint_color = set()
+         self._writer_roundtrip = False
++        self._writer_resaved_standard = None
+         # The shared bounded preflight discards processing instructions. Refuse
+         # those syntactic events before admitting any of their XML containers;
+         # escaped text, CDATA and comments containing '<?' remain ordinary data.
+@@ -1505,6 +1508,10 @@
+                 self.structured_output = False
+             else:
+                 self._structured_paint(selected)
++        elif (native_output and paired_docx is not None
++              and hashlib.sha256(self.pkg.parts.get('styles.xml', b'')).hexdigest()
++              == _WRITER_RESAVED_REPAIRED_STYLES_SHA):
++            self._writer_resaved_standard = self._writer_resaved_odt_standard(paired_docx)
+         if self.structured_output:
+             self._word2247_output_links_and_charsets(parents)
+         # Resolve the complete graph once: an unused cycle/dangling definition
+@@ -1814,6 +1821,45 @@
+         if hashlib.sha256(raw).hexdigest() != content_sha:
+             _fail('unsupported_odt_visibility_envelope')
+ 
++    def _writer_resaved_odt_standard(self, source):
++        parts, roots = self.pkg.parts, self.pkg.xml
++        checkpoint = self.state.checkpoint
++        try:
++            if not _writer_resaved_source(_Word(source, _Inventory(checkpoint)), checkpoint):
++                _fail('unsupported_output_restoration')
++        except (WordConversionError, WordProfileError) as error:
++            raise WordConversionError(str(error), 'source_inventory') from None
++        metadata = roots.get('meta.xml')
++        generators = (metadata.findall(q(O, 'meta') + '/' + q(META, 'generator'))
++                      if metadata is not None else [])
++        if (any(name not in roots or roots[name].get(q(O, 'version')) != '1.4'
++                for name in ('styles.xml', 'content.xml', 'settings.xml', 'meta.xml'))
++                or len(generators) != 1 or generators[0].attrib or len(generators[0])
++                or generators[0].text != 'LibreOffice/26.2.5.2$Linux_X86_64 LibreOffice_project/620$Build-2'
++                or not _writer_settings_match(
++                    parts['settings.xml'], roots['settings.xml'], checkpoint,
++                    expected_sha='5125d7facef717b0a610aef148c17e50f2a4a5c50a10a67664d16683034f17bd')):
++            _fail('unsupported_odt_visibility_envelope')
++        # Keep the style graph, selectors and content grammar in the envelope.
++        # The normal inline inventory checks text, including ODF space tokens.
++        paragraphs = set(self.pkg.body.iter(q(T, 'p')))
++        spans = {child for paragraph in paragraphs for child in paragraph if child.tag == q(T, 'span')}
++        text = paragraphs | spans
++        spaces = {child for node in text for child in node if child.tag == q(T, 's')}
++        tail_tags = {q(T, n) for n in ('span', 'tab', 'line-break')}
++        tails = {child for node in text for child in node if child.tag in tail_tags}
++        projection = []
++        for node in roots['content.xml'].iter():
++            _tick(checkpoint)
++            if node not in spaces:
++                projection.append((node.tag, sum(child not in spaces for child in node),
++                                   sorted(node.attrib.items()), None if node in text else node.text,
++                                   None if node in tails else node.tail))
++        raw = json.dumps(projection, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
++        if hashlib.sha256(raw).hexdigest() != 'b82c3ab92362d8d6cd142dee61d8102b3dce0fcfa6c1d2d1bd04554b2dec92a4':
++            _fail('unsupported_odt_visibility_envelope')
++        return self.styles[('paragraph', 'Standard')].find(q(S, 'paragraph-properties'))
++
+     def visual_properties(self, node):
+         # Finite passive typography only. No visible descendants, URI targets,
+         # computed fields, conditions, background objects or foreign elements.
+@@ -1868,6 +1914,9 @@
+                             q(lo, 'hyphenation-keep-line'): 'false',
+                             q(lo, 'hyphenation-keep-type'): 'column',
+                             q(lo, 'tab-stop-distance'): '0in'}
++                if node is self._writer_resaved_standard:
++                    defaults.update({q(FO, 'hyphenation-keep'): 'page',
++                                     q(lo, 'hyphenation-keep-line'): 'true'})
+             elif node.tag == q(S, 'text-properties'):
+                 defaults = {q(lo, 'hyphenation-no-caps'): 'false',
+                             q(lo, 'hyphenation-no-last-word'): 'false',
+@@ -2625,7 +2674,6 @@
+ def _writer_roundtrip_source(word, checkpoint):
+     # Exact passive metadata emitted by Writer for this bounded structured
+     # DOCX profile. Text and table values are checked by the usual inventory.
+-    package = word.pkg
+     stock = {
+         'word/settings.xml': ('settings', 'wordprocessingml.settings',
+                               '76a170254663378c1f09c71f1efc532b38c16388ba851f5f47bedb4c9cb9cdbf'),
+@@ -2638,6 +2686,51 @@
+         'word/fontTable.xml': ('fontTable', 'wordprocessingml.fontTable',
+                                '5c05b4701b8e543609a75ad8f68c51baf76d57bb6e3b5acd79fa2ff3bf840c23'),
+     }
++    return _writer_docx_source(
++        word, checkpoint, stock, ('8f48e2b142080d9c9f089241b05d17259acaaf2573249e48397ead51d97ab116',))
++
++
++def _writer_resaved_source(word, checkpoint):
++    package = word.pkg
++    styles_sha = hashlib.sha256(package.parts.get('word/styles.xml', b'')).hexdigest()
++    if styles_sha not in {
++            'bdb5c4bd1c19b3afa0e36126ee148832aad6b2468ffc867dfda485d47af2498b',
++            '9e380f92e1bba8bbfa6e485975a32f56de8ac62b87e4013074c7688c5b567da6'}:
++        return False
++    stock = {
++        'word/settings.xml': ('settings', 'wordprocessingml.settings',
++                              '9ed790a696f753188d8c3fae39a1cb5415d658c6460dcf26116e9e270b7592e8'),
++        'word/theme/theme1.xml': ('theme', 'theme',
++                                  '8c817dba7260b1c6e49fc7937dd857b5f42d834bc8c33769d788ea824cb2c29f'),
++        'word/styles.xml': ('styles', 'wordprocessingml.styles', styles_sha),
++        'word/fontTable.xml': ('fontTable', 'wordprocessingml.fontTable',
++                               '51b31d75f50896addb74fd379f59a4c73782cc2e6a42a48d834d814cd798e850'),
++    }
++    extras = ()
++    custom = 'docProps/custom.xml'
++    kind = R + '/custom-properties'
++    links = [(owner, selected, target) for owner, rows in package.relationships.items()
++             for selected, target in rows.values() if target == custom or selected == kind]
++    if custom in package.parts:
++        # Writer can add this empty container on a second save. No property
++        # values or alternative bindings are part of the passive profile.
++        if (links != [('', kind, custom)]
++                or package.types.get(custom) != 'application/vnd.openxmlformats-officedocument.custom-properties+xml'
++                or hashlib.sha256(package.parts[custom]).hexdigest()
++                != '9b1afafd2d4a7132c3f88bb8c1a6976f0e722be9949d6e72eb441608283c4d01'):
++            return False
++        extras = (custom,)
++    elif links:
++        return False
++    return _writer_docx_source(
++        word, checkpoint, stock, (
++            'fd99d6ac049303b19628d47caa2c6c7eb354d381c7d7f8ba36a6aab0d39a07a4',
++            '5afbc39f8fa596fe53aa8c531f7932e25b637d00029274d1c64a181492ee160a',
++        ), extra_parts=extras, mask_text_space=True)
++
++
++def _writer_docx_source(word, checkpoint, stock, document_projection_shas, *, extra_parts=(), mask_text_space=False):
++    package = word.pkg
+     for name, (relationship, content_type, digest) in stock.items():
+         _tick(checkpoint)
+         kind = R + '/' + relationship
+@@ -2652,7 +2745,7 @@
+         document_part, 'word/_rels/document.xml.rels', '_rels/.rels',
+         'docProps/core.xml', 'docProps/app.xml', '[Content_Types].xml',
+     }
+-    if set(package.parts) != expected_parts:
++    if set(package.parts) != expected_parts.union(extra_parts):
+         return False
+     raw = package.parts[document_part]
+     without_declaration = re.sub(rb'\A<\?xml[ \t\r\n][^?]*\?>', b'', raw, count=1)
+@@ -2671,12 +2764,17 @@
+     }.items()):
+         return False
+     projection = []
++    space = q('http://www.w3.org/XML/1998/namespace', 'space')
+     for node in package.xml[document_part].iter():
+         _tick(checkpoint)
+-        projection.append((node.tag, len(node), sorted(node.attrib.items()),
+-                           None if node.tag == q(W, 't') else node.text, node.tail))
++        text = node.tag == q(W, 't')
++        # Source inventory validates the whitespace mode and compares its
++        # full character payload. It can vary with adjacent literal spaces.
++        attributes = sorted((key, value) for key, value in node.attrib.items()
++                            if not (mask_text_space and text and key == space))
++        projection.append((node.tag, len(node), attributes, None if text else node.text, node.tail))
+     body = json.dumps(projection, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+-    return hashlib.sha256(body).hexdigest() == '8f48e2b142080d9c9f089241b05d17259acaaf2573249e48397ead51d97ab116'
++    return hashlib.sha256(body).hexdigest() in document_projection_shas
+ 
+ 
+ def _validate_docx_odt_stock_source(word, checkpoint):
+@@ -2990,7 +3088,7 @@
+     """Validate the paired stock Writer profile or preserve legacy restoration.
+ 
+     The paired profile keeps native style and color bytes. The old profile
+-    derives only its two narrowly source-bound default-opacity removals.
++    derives only its source-bound default-opacity removals.
+     """
+     try:
+         inventory(source, 'docx', checkpoint=checkpoint)
+@@ -3005,6 +3103,8 @@
+     if _structured_writer_styles(package):
+         validate_conversion(source, 'docx', output, 'odt', checkpoint=checkpoint)
+         return output, {}
++    writer_resaved = (hashlib.sha256(package.parts.get('styles.xml', b'')).hexdigest()
++                      == _WRITER_RESAVED_STYLES_SHA)
+     targets = []
+     for name, root in package.xml.items():
+         parents = {child: parent for parent in root.iter() for child in parent}
+@@ -3014,12 +3114,15 @@
+                 continue
+             parent = parents.get(node)
+             container = parents.get(parent)
++            default = parent is not None and parent.tag == q(S, 'default-style') and (
++                parent.attrib in ({q(S, 'family'): 'paragraph'}, {q(S, 'family'): 'graphic'}))
++            standard = writer_resaved and parent is not None and parent.tag == q(S, 'style') and (
++                parent.attrib == {q(S, 'family'): 'paragraph', q(S, 'name'): 'Standard', q(S, 'class'): 'text'})
+             if (name != 'styles.xml' or root.tag != q(O, 'document-styles')
+                     or node.tag != q(S, 'text-properties') or node.get(opacity) != '0%'
+                     or node.get(q(S, 'use-window-font-color')) != 'true' or len(node)
+                     or q(_ODF._FO, 'color') in node.attrib or q(DRAW, 'opacity') in node.attrib
+-                    or parent is None or parent.tag != q(S, 'default-style')
+-                    or parent.attrib not in ({q(S, 'family'): 'paragraph'}, {q(S, 'family'): 'graphic'})
++                    or not (default or standard)
+                     or container is None or container.tag != q(O, 'styles')
+                     or parents.get(container) is not root):
+                 raise WordConversionError('unsupported_output_restoration', 'output_inventory')
+@@ -3027,7 +3130,7 @@
+     if not targets:
+         validate_conversion(source, 'docx', output, 'odt', checkpoint=checkpoint)
+         return output, {}
+-    if len(targets) > 2:
++    if (writer_resaved and len(targets) != 3) or (not writer_resaved and len(targets) > 2):
+         raise WordConversionError('unsupported_output_restoration', 'output_inventory')
+ 
+     try:
+@@ -3037,27 +3140,31 @@
+         # run-property containers, not just those selected by the inventory.
+         # This extra source restriction is needed only when deriving new bytes;
+         # an already valid native package keeps the existing conversion path.
+-        for name, root in word.pkg.xml.items():
+-            if not name.startswith('word/') or not name.endswith('.xml'):
+-                continue
+-            if name.startswith('word/theme/'):
++        if writer_resaved:
++            if not _writer_resaved_source(word, checkpoint):
+                 _fail('unsupported_output_restoration')
+-            for node in root.iter():
+-                _tick(checkpoint)
+-                if not node.tag.startswith(q(W, '')):
++        else:
++            for name, root in word.pkg.xml.items():
++                if not name.startswith('word/') or not name.endswith('.xml'):
++                    continue
++                if name.startswith('word/theme/'):
+                     _fail('unsupported_output_restoration')
+-                for attr in node.attrib:
+-                    inert_marker = (node is root and attr == q(
+-                        'http://schemas.openxmlformats.org/markup-compatibility/2006', 'Ignorable'))
+-                    if not inert_marker and not any(attr.startswith(q(ns, '')) for ns in (
+-                            W, R, 'http://www.w3.org/XML/1998/namespace')):
++                for node in root.iter():
++                    _tick(checkpoint)
++                    if not node.tag.startswith(q(W, '')):
+                         _fail('unsupported_output_restoration')
+-                if node.tag in {q(W, n) for n in ('vanish', 'webHidden', 'specVanish')}:
+-                    _fail('unsupported_output_restoration')
+-                if node.tag == q(W, 'rPr'):
+-                    if node.attrib:
++                    for attr in node.attrib:
++                        inert_marker = (node is root and attr == q(
++                            'http://schemas.openxmlformats.org/markup-compatibility/2006', 'Ignorable'))
++                        if not inert_marker and not any(attr.startswith(q(ns, '')) for ns in (
++                                W, R, 'http://www.w3.org/XML/1998/namespace')):
++                            _fail('unsupported_output_restoration')
++                    if node.tag in {q(W, n) for n in ('vanish', 'webHidden', 'specVanish')}:
+                         _fail('unsupported_output_restoration')
+-                    _word_properties(node, _RUN_PROPERTIES)
++                    if node.tag == q(W, 'rPr'):
++                        if node.attrib:
++                            _fail('unsupported_output_restoration')
++                        _word_properties(node, _RUN_PROPERTIES)
+     except WordConversionError as error:
+         raise WordConversionError(error.code, 'source_inventory') from None
+     except WordProfileError as error:
+@@ -3109,7 +3216,8 @@
+         raise WordConversionError('unsupported_output_restoration', 'output_inventory')
+     validate_conversion(source, 'docx', candidate, 'odt', checkpoint=checkpoint)
+     return candidate, {'source_bound_output_repair': {
+-        'profile': 'docx_odt_default_opacity_v1',
++        'profile': ('docx_odt_writer_resaved_default_opacity_v1' if writer_resaved
++                    else 'docx_odt_default_opacity_v1'),
+         'raw_office_output_sha256': hashlib.sha256(output).hexdigest(),
+         'derived_output_sha256': hashlib.sha256(candidate).hexdigest(),
+         'default_text_opacity_attributes_removed': len(targets)}}
