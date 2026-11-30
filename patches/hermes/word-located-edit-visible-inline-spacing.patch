@@ -1,0 +1,144 @@
+--- a/tools/scoped_word_located.py
++++ b/tools/scoped_word_located.py
+@@ -11,6 +11,9 @@
+ from tools.scoped_word_profiles import (
+     _Package, DocumentText, WordProfileError, _q, W, R, MAX_PARAGRAPHS, MAX_BYTES, _rewrite, _preserved,
+ )
++
++
++from tools.scoped_word_stories import _guide
+ 
+ 
+ def edit_paragraph(data,old,new,paragraph,format,*,checkpoint=None):
+@@ -43,7 +46,7 @@
+             ancestor=parents.get(ancestor)
+         if any(n.tag in (_q(W,'fldChar'),_q(W,'instrText'),_q(W,'fldSimple'))for n in target.iter()):
+             raise WordProfileError('field_owned_text')
+-        selected = _literal_match(target, old)
++        selected = _literal_match(target, old, parents)
+         _check_edit_fields(root,selected);_check_edit_runs(parents,target,selected)
+         alltext=list(root.iter(_q(W,'t')))
+         if len(alltext)!=len(spans):raise WordProfileError('unsupported_structure')
+@@ -62,9 +65,26 @@
+         raise WordProfileError(str(error))from None
+ 
+ 
+-def _literal_match(paragraph, old):
+-    texts = list(paragraph.iter(_q(W, 't')))
+-    value = ''.join(node.text or '' for node in texts)
++def _literal_match(paragraph, old, parents):
++    text_tag = _q(W, 't')
++    run_tag = _q(W, 'r')
++    spacing = {_q(W, 'tab'): '\t', _q(W, 'br'): '\n', _q(W, 'cr'): '\n'}
++    hyphen_tag = _q(W, 'noBreakHyphen')
++    guide = _guide(paragraph)
++    segments = []
++    for node in paragraph.iter():
++        if node in guide:
++            continue
++        if node.tag == text_tag:
++            segments.append((node, node.text or ''))
++        elif node.tag in spacing and parents[node].tag == run_tag:
++            segments.append((node, spacing[node.tag]))
++        elif (node.tag == hyphen_tag and parents[node].tag == run_tag
++              and not (node.attrib or node.text or len(node))):
++            segments.append((node, '\u2011'))
++
++    # Match the stored text without inventing adjacency across inline spacing.
++    value = ''.join(text for _, text in segments)
+     begin = value.find(old)
+     if begin < 0:
+         raise WordProfileError('match_missing_in_paragraph')
+@@ -73,13 +93,14 @@
+     finish = begin + len(old)
+     selected = []
+     cursor = 0
+-    for node in texts:
+-        end = cursor + len(node.text or '')
++    for node, text in segments:
++        end = cursor + len(text)
+         if cursor < finish and end > begin:
+-            selected.append((node, max(0, begin - cursor), min(len(node.text or ''), finish - cursor)))
++            if node.tag != text_tag:
++                raise WordProfileError('unsupported_structure')
++            selected.append((node, max(0, begin - cursor), min(len(text), finish - cursor)))
+         cursor = end
+     return selected
+-
+ 
+ def _replacement_spans(raw, offsets, selected, new):
+     changes = []
+@@ -274,7 +295,7 @@
+         if container is None:
+             raise WordProfileError('stored_word_location_missing')
+         paragraph = _select_paragraph(container, kind, number, parents)
+-        selected = _literal_match(paragraph, old)
++        selected = _literal_match(paragraph, old, parents)
+         permitted = footnotes.get(number, ()) if kind == 'body' else ()
+         _check_batch_runs(parents, paragraph, selected, permitted)
+         decisions.append((selected, new))
+diff --git a/tests/tools/test_scoped_word_located.py b/tests/tools/test_scoped_word_located.py
+new file mode 100644
+--- /dev/null
++++ b/tests/tools/test_scoped_word_located.py
+@@ -0,0 +1,60 @@
++"""Match ordinary Word text without joining across stored inline marks."""
++
++from io import BytesIO
++from xml.etree import ElementTree as ET
++from zipfile import ZipFile
++
++import pytest
++
++from tools.scoped_word_located import edit_paragraph, edit_paragraphs
++from tools.scoped_word_profiles import W, WordProfileError, _rewrite, render
++
++
++DOCUMENT = "word/document.xml"
++
++
++def document_with_paragraph(word_runs):
++    template = render("Sample", "docx")
++    with ZipFile(BytesIO(template)) as source:
++        root = ET.fromstring(source.read(DOCUMENT))
++    body = root.find(f"{{{W}}}body")
++    body.remove(body.find(f"{{{W}}}p"))
++    body.insert(0, ET.fromstring(f'<w:p xmlns:w="{W}">{word_runs}</w:p>'))
++    document = ET.tostring(root, encoding="utf-8", xml_declaration=True)
++    return _rewrite(template, {DOCUMENT: document}), document
++
++
++@pytest.mark.parametrize("separator", ["tab", "br", "cr", "noBreakHyphen"])
++@pytest.mark.parametrize("batch", [False, True])
++def test_only_literal_match_is_replaced_next_to_inline_mark(separator, batch):
++    original, original_xml = document_with_paragraph(
++        "<w:r><w:rPr><w:b/></w:rPr><w:t>AB</w:t></w:r>"
++        "<w:r><w:rPr><w:b/></w:rPr><w:t>123</w:t></w:r>"
++        f"<w:r><w:t>;AB</w:t><w:{separator}/><w:t>123</w:t></w:r>"
++    )
++    if batch:
++        edited = edit_paragraphs(original, [{"paragraph": 1, "old_text": "AB123",
++                                             "new_text": "ZX567"}], "docx")
++    else:
++        edited = edit_paragraph(original, "AB123", "ZX567", 1, "docx")
++
++    expected_xml = original_xml.replace(b">AB<", b">ZX<", 1).replace(b">123<", b">567<", 1)
++    with ZipFile(BytesIO(original)) as source, ZipFile(BytesIO(edited)) as result:
++        assert result.namelist() == source.namelist()
++        assert result.read(DOCUMENT) == expected_xml
++        assert all(result.read(name) == source.read(name) for name in source.namelist()
++                   if name != DOCUMENT)
++
++
++def test_ruby_guide_cannot_hide_a_visible_duplicate():
++    original, _ = document_with_paragraph(
++        "<w:r><w:t>AB123; AB</w:t></w:r>"
++        "<w:r><w:ruby>"
++        '<w:rubyPr><w:rubyAlign w:val="center"/><w:hps w:val="14"/>'
++        '<w:hpsRaise w:val="18"/><w:hpsBaseText w:val="22"/><w:lid w:val="ja-JP"/></w:rubyPr>'
++        "<w:rt><w:r><w:tab/></w:r></w:rt>"
++        "<w:rubyBase><w:r><w:t>123</w:t></w:r></w:rubyBase>"
++        "</w:ruby></w:r>"
++    )
++    with pytest.raises(WordProfileError, match="^ambiguous_match_in_paragraph$"):
++        edit_paragraph(original, "AB123", "ZX567", 1, "docx")
