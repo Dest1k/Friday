@@ -1,0 +1,270 @@
+--- a/gateway/delivery_ledger.py
++++ b/gateway/delivery_ledger.py
+@@ -31,6 +31,16 @@
+ 
+ logger = logging.getLogger(__name__)
+ _DB_LOCK = threading.Lock()
++MANAGED_COMPLETION_LEDGER_PREFIX = "managed-completion:"
++
++
++def managed_completion_ledger_ref(event) -> Optional[str]:
++    """The managed completion's reference, if a native handoff has not replaced it."""
++    reference = getattr(event, "ledger_message_id", None)
++    if (getattr(event, "internal", False) and isinstance(reference, str)
++            and reference.startswith(MANAGED_COMPLETION_LEDGER_PREFIX)):
++        return reference
++    return None
+ 
+ # Only the ordinary Telegram final/recovery caller enters this lexical scope.
+ # ContextVar keeps concurrent channels and sends independent; no global activation.
+@@ -327,11 +337,13 @@
+ 
+ def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
+                       thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
+-                      initial_attempting: bool = False) -> bool:
++                      initial_attempting: bool = False,
++                      legacy_obligation_id: Optional[str] = None) -> bool:
+     """Record a final response. Telegram never replaces a prior delivery fence.
+ 
+     The turn-owned state keeps a Telegram reply out of generic send and resume
+     recovery. The managed turn's own recovery phase holds its model output.
++    A legacy anchorless row cannot identify which managed completion it covered.
+     """
+     state = "attempting_turn_owned" if platform in {"telegram", "trueconf"} and initial_attempting else "pending"
+     now, (pid, started) = time.time(), _owner_stamp()
+@@ -341,9 +353,11 @@
+                (obligation_id, session_key, platform, chat_id, thread_id,
+                 content, state, attempts, created_at, updated_at,
+                 owner_pid, owner_started_at, adapter_profile)
+-               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
++               SELECT ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?
++               WHERE NOT EXISTS (SELECT 1 FROM delivery_obligations WHERE obligation_id=?)""",
+             (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
+-             content, state, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default"))
++             content, state, now, now, pid, started,
++             str(adapter_profile).strip() if adapter_profile else "default", legacy_obligation_id))
+         # Same transaction, same connection: the cron ledgers prune this way too
+         # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
+         _prune_unlocked(conn, now)
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -4539,7 +4539,9 @@
+             return None
+         try:
+             from gateway.delivery_ledger import (
+-                compute_obligation_id, ledger_enabled, mark_attempting, record_obligation)
++                compute_obligation_id, ledger_enabled, managed_completion_ledger_ref, mark_attempting,
++                record_obligation,
++            )
+             if not await asyncio.to_thread(ledger_enabled):
+                 return None
+             source = event.source
+@@ -4552,13 +4554,15 @@
+                 session_key, str(_ledger_id or ""), text_content)
+             platform_name = str(getattr(source.platform, "value", source.platform))
+             initial_attempting = initial_attempting or platform_name == "trueconf"
+-            initial_state = {"initial_attempting": True} if initial_attempting else {}
++            options = {"initial_attempting": True} if initial_attempting else {}
++            if platform_name == "telegram" and managed_completion_ledger_ref(event) is not None:
++                options["legacy_obligation_id"] = compute_obligation_id(session_key, "", text_content)
+             recorded = await asyncio.to_thread(
+                 record_obligation, obligation_id=obligation_id, session_key=session_key,
+                 platform=str(getattr(source.platform, "value", source.platform)),
+                 chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
+                 content=text_content,
+-                adapter_profile=getattr(delivery_adapter, "_owner_profile", None), **initial_state)
++                adapter_profile=getattr(delivery_adapter, "_owner_profile", None), **options)
+             fenced = platform_name in {"telegram", "trueconf"}
+             if fenced and not recorded:
+                 raise RuntimeError("delivery_requires_reconciliation")
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -531,6 +531,7 @@
+         session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
+         still_current: Optional[Callable[[], bool]] = None,
+         *, queued_documents: Optional[_QueuedDocumentOutcome] = None,
++        managed_completion_ref: Optional[str] = None,
+     ) -> bool:
+         """Deliver a queued response using the normal text+attachment split.
+ 
+@@ -613,9 +614,11 @@
+                 if not _reconciled:
+                     if still_current is not None and not still_current():
+                         return False
++                    completion_options = (
++                        {"managed_completion_ref": managed_completion_ref} if managed_completion_ref else {})
+                     _sent = await self._send_queued_final_text(
+                         adapter, source, text_content, metadata, event_message_id, session_key,
+-                        inbound_message_id, still_current=still_current)
++                        inbound_message_id, still_current=still_current, **completion_options)
+                     if not getattr(_sent, "success", False):
+                         # The text never landed. Report it undelivered and skip the attachments too:
+                         # the caller's normal completion send replays the whole response (text and
+@@ -681,6 +684,7 @@
+         inbound_message_id: Optional[str] = None,
+         *, still_current: Optional[Callable[[], bool]] = None,
+         queued_documents: Optional[_QueuedDocumentOutcome] = None,
++        managed_completion_ref: Optional[str] = None,
+     ):
+         """Send a queued-lane final through the same ledger bracket as the normal final
+         (``send_final_ledgered``). This lane used to call ``adapter.send`` bare and discard the
+@@ -688,8 +692,9 @@
+         ledger row and was gone for good. The ledger identity is the raw inbound message id;
+         ``event_message_id`` is only the reply anchor, which is None wherever replies are not used
+         (Telegram forum topics, Slack reaction handoffs) and so cannot identify the turn; with no
+-        inbound id the ledger falls back to the event's own (empty) message id. Adapters without
+-        the base contract and sends without a session key keep the plain send."""
++        inbound id a managed completion uses its own delivery reference. Other anchorless
++        events use an empty message id. Adapters without the base contract and sends without
++        a session key keep the plain send."""
+         if session_key and isinstance(adapter, BasePlatformAdapter):
+             policy = {}
+             scope = adapter._media_delivery_scope(source) if queued_documents is not None else contextlib.nullcontext()
+@@ -699,8 +704,13 @@
+                         adapter, source, queued_documents, inbound_message_id, still_current,
+                     )
+                     policy["defer_turn_marker_release"] = True
++                completion_ref = managed_completion_ref if not inbound_message_id else None
++                ledger_event = MessageEvent(
++                    text="", source=source, ledger_message_id=inbound_message_id or completion_ref,
++                    internal=completion_ref is not None,
++                )
+                 result, delivery_adapter = await adapter.send_final_ledgered(
+-                    MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
++                    ledger_event,
+                     session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id,
+                     still_current=still_current, **policy)
+             if queued_documents is not None and delivery_adapter is adapter:
+@@ -1499,6 +1509,7 @@
+     async def _inject_watch_notification(
+         self, synth_text: str, evt: dict, *, raise_not_accepted: bool = False,
+         admitted_target: Optional[_ManagedCompletionRecipient] = None,
++        ledger_message_id: Optional[str] = None,
+     ) -> bool | _CompletionAcceptance | None:
+         """Inject a watch/completion notification as a synthetic message event.
+ 
+@@ -1606,6 +1617,7 @@
+                 # A busy session must dispatch this event separately through the
+                 # session resolver, with its own parent pin and reply context.
+                 synth_event._preserve_native_origin = True
++                synth_event.ledger_message_id = ledger_message_id
+             await admit_internal_event(adapter, synth_event)
+             return admitted
+         except WakeNotAccepted:
+@@ -1898,6 +1910,12 @@
+                 if self._completion_identity_seen(identity, claim=True):
+                     return None
+                 identity_claimed = True
++            if admitted_target is not None and claim.claim_id:
++                from gateway.delivery_ledger import MANAGED_COMPLETION_LEDGER_PREFIX
++
++                # In the managed recipient's scope a missing durable row cannot be claimed.
++                # Use that row's stable identity only for the final-response ledger.
++                target_options["ledger_message_id"] = MANAGED_COMPLETION_LEDGER_PREFIX + claim.delegation_id
+             injection_result = await self._inject_watch_notification(
+                 synth_text, evt, raise_not_accepted=True, **target_options,
+             )
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -2509,6 +2509,11 @@
+                 _terminal_inbound = agent_result.get("queued_terminal_inbound_id")
+                 if _terminal_inbound:
+                     event.ledger_message_id = str(_terminal_inbound)
++                elif exact_completion and "queued_terminal_inbound_id" in agent_result:
++                    from gateway.delivery_ledger import managed_completion_ledger_ref
++
++                    if managed_completion_ledger_ref(event) is not None:
++                        event.ledger_message_id = None
+                 if "queued_terminal_notification_category" in agent_result:
+                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
+                 if isinstance(agent_result.get("_notification_reply_muted"), bool):
+@@ -4223,6 +4228,13 @@
+                 if queued_documents is not None:
+                     source._friday_queued_document_outcome = queued_documents
+             media_options = {"queued_documents": queued_documents} if queued_documents is not None else {}
++            opening_event = getattr(turn_ctx, "managed_completion_event", None)
++            if opening_event is not None and not turn_ctx.inbound_message_id:
++                from gateway.delivery_ledger import managed_completion_ledger_ref
++
++                delivery_ref = managed_completion_ledger_ref(opening_event)
++                if delivery_ref is not None:
++                    media_options["managed_completion_ref"] = delivery_ref
+             logger.info(
+                 "Queued follow-up for session %s: final text delivery confirmed; delivering explicit media before continuing."
+                 if _already_streamed else
+@@ -4907,6 +4919,8 @@
+             persist_user_display_metadata=persist_user_display_metadata,
+             scheduled_heartbeat=scheduled_heartbeat,
+         )
++        if self._is_exact_managed_completion(_selected_sdk_event):
++            turn_ctx.managed_completion_event = _selected_sdk_event
+         _status_thread_metadata = self._run_agent_bind_turn_wiring(
+             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
+         )
+--- a/gateway/turn_context.py
++++ b/gateway/turn_context.py
+@@ -59,6 +59,8 @@
+     event_message_id: Optional[str] = None
+     # Raw inbound platform id (not the event_message_id reply anchor); stamped on the user turn.
+     inbound_message_id: Optional[str] = None
++    # The opening managed event provides its delivery-ledger identity until redirect replaces it.
++    managed_completion_event: Any = None
+     moa_config: Optional[dict] = None
+     title_user_message: Optional[str] = None
+     persist_user_message: Optional[Any] = None
+--- a/tests/gateway/test_delivery_ledger.py
++++ b/tests/gateway/test_delivery_ledger.py
+@@ -93,6 +93,28 @@
+             "owner_started_at=1 WHERE obligation_id=?",
+             (oid,),
+         )
++
++
++def test_managed_completion_does_not_replace_anchorless_delivery_fence():
++    reply = {
++        "session_key": "agent:fixture:telegram:dm:202",
++        "platform": "telegram",
++        "chat_id": "202",
++        "thread_id": None,
++        "content": "Documents are ready.",
++    }
++    legacy = dl.compute_obligation_id(reply["session_key"], "", reply["content"])
++    current = dl.compute_obligation_id(
++        reply["session_key"], dl.MANAGED_COMPLETION_LEDGER_PREFIX + "deleg_01234567", reply["content"])
++    assert dl.record_obligation(obligation_id=legacy, initial_attempting=True, **reply)
++    dl.mark_failed(legacy)
++    previous = _row(legacy)
++    assert previous["state"] == "uncertain_turn_owned"
++
++    assert not dl.record_obligation(
++        obligation_id=current, legacy_obligation_id=legacy, initial_attempting=True, **reply)
++    assert _row(legacy) == previous
++    assert _row(current) is None
+ 
+ 
+ class TestSchemaMigration:
+--- a/tests/gateway/test_queued_final_ledger.py
++++ b/tests/gateway/test_queued_final_ledger.py
+@@ -140,6 +140,22 @@
+     assert ids == sorted([dl.compute_obligation_id(TOPIC_SESSION_KEY, "5301", TEXT),
+                           dl.compute_obligation_id(TOPIC_SESSION_KEY, "5302", TEXT)])
+     assert [c.kwargs["reply_to"] for c in adapter.send.await_args_list] == [None, None]
++
++
++@pytest.mark.asyncio
++async def test_managed_queued_first_finals_keep_separate_delivery_refs():
++    adapter = _telegram_adapter()
++    runner = _runner()
++    refs = [dl.MANAGED_COMPLETION_LEDGER_PREFIX + key for key in ("deleg_1111aaa1", "deleg_2222aaa2")]
++
++    for reference in refs:
++        assert await runner._deliver_queued_first_response(
++            TEXT, _source(), adapter, session_key=SESSION_KEY,
++            deliver_media=False, managed_completion_ref=reference)
++
++    assert {row["obligation_id"] for row in _rows()} == {
++        dl.compute_obligation_id(SESSION_KEY, reference, TEXT) for reference in refs}
++    assert [call.kwargs["reply_to"] for call in adapter.send.await_args_list] == [None, None]
+ 
+ 
+ @pytest.mark.asyncio
