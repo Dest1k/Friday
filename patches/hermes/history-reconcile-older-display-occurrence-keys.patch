@@ -1,0 +1,116 @@
+--- a/hermes_state_common.py
++++ b/hermes_state_common.py
+@@ -706,6 +706,7 @@
+   OR new.display_occurrence_uid IS NOT old.display_occurrence_uid
+   OR (old.display_occurrence_uid IS NOT NULL AND new.message_uid IS NOT old.message_uid)
+ BEGIN
++    -- This definition is installed together with reconciliation of older display identities.
+     UPDATE messages SET display_identity = NULL, display_order = NULL
+     WHERE id = new.id OR (
+         session_id = old.session_id AND display_identity = old.display_identity
+--- a/hermes_state_schema.py
++++ b/hermes_state_schema.py
+@@ -300,8 +300,40 @@
+         ).fetchone()
+         return row is not None and "messages_fts_src" not in (row[0] or "")
+ 
+-    @staticmethod
+-    def _execute_ddl_skipping_settled_triggers(cursor: sqlite3.Cursor, ddl: str) -> None:
++    def _replace_display_identity_trigger(
++        self, cursor: sqlite3.Cursor, create_sql: str, desired: str
++    ) -> None:
++        from hermes_state_messages import DISPLAY_VISIBLE_SQL
++
++        # The installed trigger is also the cache format marker. An older writer
++        # replaces it and can leave fully populated keys using its former rule.
++        cursor.execute("BEGIN IMMEDIATE")
++        try:
++            previous = cursor.execute(
++                "SELECT sql FROM sqlite_master WHERE name = 'messages_display_identity_update'"
++                " AND type = 'trigger'"
++            ).fetchone()
++            if previous is None or previous[0] != desired:
++                cursor.execute("DROP TRIGGER IF EXISTS messages_display_identity_update")
++                cursor.execute(create_sql)
++                sessions = {
++                    row[0] for row in cursor.execute(
++                        "SELECT session_id, display_identity, display_occurrence_uid FROM messages"
++                        " WHERE (active = 1 OR compacted = 1) AND role = 'assistant'"
++                        " AND display_occurrence_uid <> '' AND display_occurrence_uid = message_uid"
++                        " AND COALESCE(tool_call_id, '') = '' AND COALESCE(tool_calls, '') = ''"
++                        " AND COALESCE(tool_name, '') = ''" + DISPLAY_VISIBLE_SQL
++                    )
++                    if row[1] != self._display_identity(("assistant-occurrence", row[2]))
++                }
++                for session_id in sorted(sessions):
++                    self._reconcile_display_orders(cursor.connection, session_id)
++            cursor.connection.commit()
++        except BaseException:
++            cursor.connection.rollback()
++            raise
++
++    def _execute_ddl_skipping_settled_triggers(self, cursor: sqlite3.Cursor, ddl: str) -> None:
+         """Run *ddl* statement by statement, skipping each ``DROP TRIGGER IF EXISTS x`` /
+         ``CREATE TRIGGER IF NOT EXISTS x …`` pair whose trigger already exists with the same body.
+ 
+@@ -325,7 +357,12 @@
+                 continue
+             if upper.startswith("CREATE TRIGGER IF NOT EXISTS "):
+                 desired = current.replace("IF NOT EXISTS ", "", 1).rstrip(";")
+-                if stored.get(desired.split(None, 3)[2]) == desired:
++                name = desired.split(None, 3)[2]
++                if stored.get(name) == desired:
++                    pending_drop = None
++                    continue
++                if name == "messages_display_identity_update":
++                    self._replace_display_identity_trigger(cursor, current, desired)
+                     pending_drop = None
+                     continue
+             if pending_drop is not None:
+--- a/tests/hermes_state/test_get_messages_include_compacted.py
++++ b/tests/hermes_state/test_get_messages_include_compacted.py
+@@ -612,6 +612,44 @@
+         conversation = db.get_messages_as_conversation(sid, include_compacted=True, include_row_ids=True)
+         assert [row["_row_id"] for row in conversation] == expected
+ 
++    def test_reopen_reconciles_occurrence_keys_left_by_an_older_writer(self, tmp_path):
++        path = tmp_path / "state.db"
++        sid = "writable-reopen"
++        db = SessionDB(path)
++        try:
++            db.create_session(sid, source="cli")
++            first = db.append_message(sid, role="assistant", content="ok", timestamp=100.0)
++            second = db.append_message(sid, role="assistant", content="ok", timestamp=100.0)
++            self._copy_tail_as_new_generation(db, sid, [first])
++            assert _row_ids(db, sid, include_compacted=True) == [first, second]
++
++            def emulate_older_display_index(conn):
++                trigger, = conn.execute(
++                    "SELECT sql FROM sqlite_master WHERE name = 'messages_display_identity_update'"
++                ).fetchone()
++                conn.execute("DROP TRIGGER messages_display_identity_update")
++                conn.execute(trigger.replace(
++                    "    -- This definition is installed together with reconciliation of older display identities.\n",
++                    "",
++                ))
++                old_key = db._display_identity(("assistant", "ok", 100.0, None, None, None))
++                conn.execute(
++                    "UPDATE messages SET display_identity = ?, display_order = ? WHERE session_id = ?",
++                    (old_key, first, sid),
++                )
++            db._execute_write(emulate_older_display_index)
++            assert db.display_message_count(sid) == 1
++        finally:
++            db.close()
++
++        reopened = SessionDB(path)
++        try:
++            assert reopened.display_message_count(sid) == 2
++            assert _row_ids(reopened, sid, include_compacted=True) == [first, second]
++            assert len(reopened.get_messages(sid, include_inactive=True)) == 3
++        finally:
++            reopened.close()
++
+     def test_failed_rotation_restores_unkeyed_assistant_handoff(self, db, monkeypatch):
+         for parent in ("before", "after"):
+             db.create_session(parent, source="cli")
