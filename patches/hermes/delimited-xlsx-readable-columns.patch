@@ -1,0 +1,130 @@
+--- a/tools/scoped_delimited_table.py
++++ b/tools/scoped_delimited_table.py
+@@ -8,6 +8,7 @@
+ from io import StringIO
+ import json
+ import re
++from unicodedata import east_asian_width
+ 
+ from tools.scoped_ods import ODSError, Spreadsheet, TB, address, q, tick
+ from tools.scoped_spreadsheet_conversion import inventory
+@@ -215,12 +216,36 @@
+     return rows
+ 
+ 
+-def _shape(data, source, name, checkpoint, *, explicit=False):
++def _plain_xlsx_width_sheet(tree):
++    # The rich inventory already validates column bounds, width values and
++    # attributes. Check the original worksheet too, before ignoring layout.
++    order = tuple(q(S, item) for item in ('dimension', 'cols', 'sheetData'))
++    tags = tuple(child.tag for child in tree)
++    whitespace = ' \t\r\n'
++    if (not tags or tags[-1] != order[-1] or tags != tuple(tag for tag in order if tag in tags)
++            or (tree.text or '').strip(whitespace)
++            or any((child.tail or '').strip(whitespace) for child in tree)):
++        refuse('delimited_rich_spreadsheet_unsupported')
++    for columns in tree.findall(q(S, 'cols')):
++        if (not len(columns) or (columns.text or '').strip(whitespace)
++                or any((column.text or '').strip(whitespace) or (column.tail or '').strip(whitespace)
++                       for column in columns)):
++            refuse('delimited_rich_spreadsheet_unsupported')
++
++
++def _shape(data, source, name, checkpoint, *, explicit=False, width_only=False):
+     """Exact explicit rectangle for implicit selection; no used-range guessing."""
+     occupied = set(); maximum_row = maximum_column = 0
+     if source == 'xlsx':
+         book = ooxml(data, 'xlsx', writing=True, checkpoint=checkpoint)
+-        sheets = book.xml['xl/workbook.xml'].find(q(S, 'sheets'))
++        workbook = book.xml['xl/workbook.xml']
++        if width_only:
++            if workbook.find(q(S, 'definedNames')) is not None:
++                refuse('delimited_rich_spreadsheet_unsupported')
++            for part in book.sheet_parts.values():
++                tick(checkpoint)
++                _plain_xlsx_width_sheet(book.xml[part])
++        sheets = workbook.find(q(S, 'sheets'))
+         sheet = next(item for item in sheets if item.get('name') == name)
+         tree = book.xml[book.sheet_parts[sheet.get(q(R, 'id'))]]
+         rows = tree.find(q(S, 'sheetData'))
+@@ -266,7 +291,11 @@
+ 
+ def _export_rows(data, source, spec, checkpoint):
+     contents = inventory(data, source, checkpoint=checkpoint)
+-    if contents.rich_signature:
++    if contents.rich_signature and (
++            source != 'xlsx'
++            or any(feature != 'column_width' for feature, _, _ in contents.rich_signature)
++            or getattr(contents.rich_signature, 'vendor_styles', ())
++    ):
+         refuse('delimited_rich_spreadsheet_unsupported')
+     names = [name for name, _ in contents.sheets]
+     if source == 'xlsx':
+@@ -284,7 +313,8 @@
+     if any(cell.formula is not None for _, cells in contents.sheets for _, _, cell in cells):
+         refuse('delimited_formula_unsupported')
+     selected = dict(contents.sheets)[name]
+-    shape = _shape(data, source, name, checkpoint, explicit='range' in spec)
++    shape = _shape(data, source, name, checkpoint, explicit='range' in spec,
++                   width_only=bool(contents.rich_signature))
+     bounds = _rectangle(spec['range']) if 'range' in spec else shape
+     r1, c1, r2, c2 = bounds
+     cells = {(r, c): cell for r, c, cell in selected}
+@@ -339,22 +369,39 @@
+     return rendered
+ 
+ 
++def _xlsx_import_widths(rows, checkpoint):
++    """Keep ordinary literal columns readable in the generated workbook."""
++    widths = [10] * len(rows[0])
++    for row in rows:
++        tick(checkpoint)
++        for column, value in enumerate(row):
++            if not isinstance(value, str):
++                continue
++            _xlsx_literal(value)
++            line_width = max(
++                (sum(2 if east_asian_width(char) in ('W', 'F') else 1
++                     for char in line.expandtabs(4)) for line in value.splitlines()),
++                default=0,
++            )
++            widths[column] = max(widths[column], min(80, line_width + 2))
++    return widths
++
++
+ def convert(data, source, target, spec, *, checkpoint=None):
+     importing = validate(spec, source, target)
+     tick(checkpoint)
+     if importing:
+         rows = _read_rows(data, spec, checkpoint)
+         sheet = spec['sheet']
++        sheet_spec = {'name': sheet, 'rows': rows}
+         if target == 'xlsx':
+             _xlsx_literal(sheet)
+-            for row in rows:
+-                for value in row:
+-                    if isinstance(value, str):
+-                        _xlsx_literal(value)
+-        document = {'sheets': [{'name': sheet, 'rows': rows}]}
++            sheet_spec['column_widths'] = _xlsx_import_widths(rows, checkpoint)
++        document = {'sheets': [sheet_spec]}
+         try:
+             if target == 'xlsx':
+-                rendered = table.render(table.create_spec(document), checkpoint=lambda: tick(checkpoint))
++                sheets, tables, names = table.create_document(document)
++                rendered = table.render_document(sheets, checkpoint=lambda: tick(checkpoint), tables=tables, names=names)
+             else:
+                 from tools.scoped_ods import create_spreadsheet
+                 rendered = create_spreadsheet(document, checkpoint=checkpoint)
+--- a/tools/scoped_spreadsheet_rich.py
++++ b/tools/scoped_spreadsheet_rich.py
+@@ -183,7 +183,8 @@
+                 root=roots[info.filename]
+                 for prefix,uri in (lexical_bindings or {}).get(info.filename,{}).items():
+                     root.set('xmlns:'+prefix,uri)
+-                payload=ET.tostring(root,encoding='utf-8',xml_declaration=True)
++                # Reparse must preserve a quoted carriage return inside a scalar.
++                payload=ET.tostring(root,encoding='utf-8',xml_declaration=True).replace(b'\r', b'&#13;')
+             else:
+                 payload=source.read(info)
+             dest.writestr(info,payload)
