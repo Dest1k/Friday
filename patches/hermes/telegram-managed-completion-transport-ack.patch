@@ -1,0 +1,509 @@
+--- a/gateway/delivery_ledger.py
++++ b/gateway/delivery_ledger.py
+@@ -15,6 +15,7 @@
+ from __future__ import annotations
+ 
+ import hashlib
++import json
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ import logging
+@@ -48,17 +49,24 @@
+ _TELEGRAM_TEXT_SDK_OWNER: ContextVar[Optional[Callable[[Any, Dict[str, Any], int], bool]]] = ContextVar(
+     "ordinary_telegram_text_sdk_owner", default=None,
+ )
++TelegramTextSdkObserver = Callable[[Any, Dict[str, Any], int], Optional[Callable[[bool], None]]]
++_TELEGRAM_TEXT_SDK_OBSERVER: ContextVar[Optional[TelegramTextSdkObserver]] = ContextVar(
++    "ordinary_telegram_text_sdk_observer", default=None,
++)
+ 
+ 
+ @contextmanager
+ def telegram_text_send_scope(
+     enabled: bool, *, sdk_owner: Optional[Callable[[Any, Dict[str, Any], int], bool]] = None,
++    sdk_observer: Optional[TelegramTextSdkObserver] = None,
+ ):
+     token = _TELEGRAM_TEXT_SEND.set(enabled)
+     owner_token = _TELEGRAM_TEXT_SDK_OWNER.set(sdk_owner if enabled else None)
++    observer_token = _TELEGRAM_TEXT_SDK_OBSERVER.set(sdk_observer if enabled else None)
+     try:
+         yield
+     finally:
++        _TELEGRAM_TEXT_SDK_OBSERVER.reset(observer_token)
+         _TELEGRAM_TEXT_SDK_OWNER.reset(owner_token)
+         _TELEGRAM_TEXT_SEND.reset(token)
+ 
+@@ -69,6 +77,10 @@
+ 
+ def telegram_text_sdk_owner() -> Optional[Callable[[Any, Dict[str, Any], int], bool]]:
+     return _TELEGRAM_TEXT_SDK_OWNER.get()
++
++
++def telegram_text_sdk_observer() -> Optional[TelegramTextSdkObserver]:
++    return _TELEGRAM_TEXT_SDK_OBSERVER.get()
+ 
+ 
+ def telegram_text_no_effect(result: Any) -> bool:
+@@ -96,6 +108,19 @@
+             return False
+     return True
+ 
++def managed_completion_ack(ref: str, bot_id: str, result) -> Optional[dict]:
++    """Capture native IDs for a complete managed Telegram send with a verified route."""
++    raw = getattr(result, "raw_response", None)
++    if (not isinstance(raw, dict) or raw.get("thread_fallback") is not False
++            or raw.get("skipped") or not raw.get("message_ids")
++            or not delivery_acknowledged("telegram", result)):
++        return None
++    message_ids = [str(value) for value in raw["message_ids"]]
++    if message_ids[0] != str(result.message_id) or len(set(message_ids)) != len(message_ids):
++        return None
++    return {"completion_ref": ref, "bot_user_id": bot_id, "message_ids": message_ids}
++
++
+ # Redelivery policy knobs (deliberately not config — the ledger is gated by
+ # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
+ MAX_ATTEMPTS = 3
+@@ -269,11 +294,15 @@
+             owner_pid INTEGER,
+             owner_started_at INTEGER,
+             last_error TEXT,
+-            adapter_profile TEXT
++            adapter_profile TEXT,
++            managed_completion_ack TEXT
+         )"""
+     )
+-    if "adapter_profile" not in {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}:
++    columns = {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}
++    if "adapter_profile" not in columns:
+         add_column_if_missing(conn, "delivery_obligations", "adapter_profile", "adapter_profile TEXT")
++    if "managed_completion_ack" not in columns:
++        add_column_if_missing(conn, "delivery_obligations", "managed_completion_ack", "managed_completion_ack TEXT")
+ 
+ 
+ def _transaction():
+@@ -397,8 +426,18 @@
+         return bool(cursor.rowcount)
+ 
+ 
+-def mark_delivered(obligation_id: str) -> None:
+-    _update_state(obligation_id, "delivered")
++def mark_delivered(obligation_id: str, *, managed_ack: Optional[dict] = None) -> None:
++    """Commit observed final delivery and its optional native receipt under the same owner fence."""
++    receipt = json.dumps(managed_ack, separators=(",", ":")) if managed_ack is not None else None
++    with _DB_LOCK, _transaction() as conn:
++        conn.execute(
++            """UPDATE delivery_obligations
++               SET state='delivered', updated_at=?, last_error=NULL,
++                   managed_completion_ack=CASE WHEN platform='telegram' AND owner_started_at IS NOT NULL
++                       THEN COALESCE(managed_completion_ack, ?) ELSE managed_completion_ack END
++               WHERE obligation_id=? AND (platform!='telegram' OR
++                 (state IN ('attempting', 'attempting_turn_owned') AND owner_pid IS ? AND owner_started_at IS ?))""",
++            (time.time(), receipt, obligation_id, *_owner_stamp()))
+ 
+ 
+ def mark_failed(obligation_id: str, error: str = "", *, no_effect: bool = False) -> None:
+@@ -439,16 +478,6 @@
+                  AND owner_pid IS ? AND owner_started_at IS ?""",
+             (time.time(), error[:500] if error else None, obligation_id, pid, started))
+     return bool(cursor.rowcount)
+-
+-
+-def _update_state(obligation_id: str, state: str, error: str = "") -> None:
+-    with _DB_LOCK, _transaction() as conn:
+-        conn.execute(
+-            """UPDATE delivery_obligations
+-               SET state=?, updated_at=?, last_error=?
+-               WHERE obligation_id=? AND (platform!='telegram' OR
+-                 (state IN ('attempting', 'attempting_turn_owned') AND owner_pid IS ? AND owner_started_at IS ?))""",
+-            (state, time.time(), error[:500] if error else None, obligation_id, *_owner_stamp()))
+ 
+ 
+ def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -4581,6 +4581,7 @@
+     async def _finalize_delivery_obligation(
+         self, obligation_id: str, result: Any, event: MessageEvent,
+         delivery_adapter: "BasePlatformAdapter", *, allow_redelivery: bool = True,
++        confirmed_completion: Optional[tuple[str, str]] = None,
+     ) -> None:
+         """Mark the ledger row delivered/failed (best-effort). On ``send_path_degraded`` with a
+         replacement adapter live, trigger another redelivery sweep (the watcher's may have run
+@@ -4590,10 +4591,15 @@
+         try:
+             from gateway.dead_targets import classify_dead_error
+             from gateway.delivery_ledger import (
+-                delivery_acknowledged, is_reconnect_only, mark_delivered, mark_failed, telegram_text_no_effect)
++                delivery_acknowledged, is_reconnect_only, managed_completion_ack, mark_delivered,
++                mark_failed, telegram_text_no_effect,
++            )
+             platform = str(getattr(event.source.platform, "value", event.source.platform))
+             if delivery_acknowledged(platform, result):
+-                await asyncio.to_thread(mark_delivered, obligation_id)
++                ack = (managed_completion_ack(*confirmed_completion, result)
++                       if platform == "telegram" and confirmed_completion is not None else None)
++                options = {"managed_ack": ack} if ack is not None else {}
++                await asyncio.to_thread(mark_delivered, obligation_id, **options)
+                 return
+             error = str(getattr(result, "error", "") or "")
+             can_retry = allow_redelivery and telegram_text_no_effect(result)
+@@ -4708,9 +4714,48 @@
+         delivery_adapter = self._final_delivery_adapter(event.source)
+         logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
+                     len(text_content), event.source.chat_id)
+-        from gateway.delivery_ledger import delivery_acknowledged, telegram_text_send_scope
++        from gateway.delivery_ledger import (
++            compute_obligation_id, delivery_acknowledged, managed_completion_ledger_ref, telegram_text_send_scope,
++        )
+         telegram = str(getattr(event.source.platform, "value", event.source.platform)) == "telegram"
+-        sdk_current = None
++        sdk_current = sdk_observer = None
++        completion_ref = managed_completion_ledger_ref(event) if telegram else None
++        receipt_account = None
++        observed_routes: list[bool] = []
++        if completion_ref is not None:
++            # Bind the admitted account and route before the first ledger await. Later
++            # adapter or bot replacement can suppress evidence without changing the send.
++            try:
++                from hermes_cli.friday_user_scope import UserScope
++
++                scope = getattr(event.source, "_friday_user_scope", None)
++                receipt_bot = getattr(delivery_adapter, "_bot", None)
++                account = str(getattr(receipt_bot, "id", ""))
++                if (isinstance(scope, UserScope) and account == scope.principal[2]
++                        and str(event.source.user_id) == scope.principal[3]):
++                    # Receipt observation uses the admitted principal. It does not recheck
++                    # the capability in a FIFO predecessor's ambient profile.
++                    matches_receipt_route = delivery_adapter._bind_text_sdk_route(
++                        event.source.chat_id, reply_to, _thread_metadata_for_event(event),
++                    )
++                    receipt_account = account
++
++                    def sdk_observer(actual_adapter, sdk_route, chunk_index):
++                        position = len(observed_routes)
++                        observed_routes.append(False)
++                        if (actual_adapter is delivery_adapter
++                                and getattr(actual_adapter, "_bot", None) is receipt_bot
++                                and managed_completion_ledger_ref(event) == completion_ref
++                                and matches_receipt_route(sdk_route, chunk_index)):
++                            observed_routes[position] = True
++
++                            def observe_response(matches: bool) -> None:
++                                observed_routes[position] = matches
++
++                            return observe_response
++                        return None
++            except Exception:
++                sdk_observer = None
+         owned_record = {"initial_attempting": True} if any((ownership, still_current, sdk_owner)) else {}
+         try:
+             if still_current is not None and not still_current():
+@@ -4747,10 +4792,14 @@
+             if ownership is not None:
+                 ownership.require_current(delivery_adapter)
+                 metadata = {**metadata, "_friday_fifo_text_authority": ownership}
++            if (completion_ref is not None
++                    and obligation_id != compute_obligation_id(session_key, completion_ref, text_content)):
++                sdk_observer = None
+             options = {"still_current": still_current} if still_current is not None else {}
++            receipt_scope = {"sdk_observer": sdk_observer} if sdk_observer is not None else {}
+             with telegram_text_send_scope(
+                 telegram and (obligation_id is not None or ownership is not None or sdk_owner is not None),
+-                sdk_owner=sdk_current,
++                sdk_owner=sdk_current, **receipt_scope,
+             ):
+                 result = await delivery_adapter._send_with_retry(
+                     chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata, **options)
+@@ -4762,6 +4811,8 @@
+         if obligation_id is not None:
+             revoked = still_current is not None and not still_current()
+             policy = {"allow_redelivery": False} if ownership is not None or sdk_owner is not None or revoked else {}
++            if observed_routes and all(observed_routes):
++                policy["confirmed_completion"] = (completion_ref, receipt_account)
+             await self._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter, **policy)
+         return result, delivery_adapter
+ 
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -14,7 +14,7 @@
+ from datetime import datetime, timezone
+ from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set
+ from hermes_cli import setup_platforms
+-from gateway.delivery_ledger import telegram_text_sdk_owner, telegram_text_send_fenced
++from gateway.delivery_ledger import telegram_text_sdk_observer, telegram_text_sdk_owner, telegram_text_send_fenced
+ 
+ 
+ def _ordinary_text_unsent(result):
+@@ -1595,9 +1595,14 @@
+                 message_id = (msg.get("result") or {}).get("message_id")
+         else:
+             message_id = getattr(msg, "message_id", None)
+-        if message_id is not None:
+-            await self._record_rich_sent(chat_id, message_id, content)
+-        return SendResult(success=True, message_id=str(message_id) if message_id is not None else None)
++        if message_id is None:
++            return SendResult(success=True)
++        await self._record_rich_sent(chat_id, message_id, content)
++        message_id = str(message_id)
++        return SendResult(
++            success=True, message_id=message_id,
++            raw_response={"message_ids": [message_id], "thread_fallback": False},
++        )
+ 
+     def _rich_payload_base(self, chat_id: str, content: str) -> Dict[str, Any]:
+         payload: Dict[str, Any] = {"chat_id": normalize_telegram_chat_id(chat_id), "rich_message": self._rich_message_payload(content)}
+@@ -4097,14 +4102,81 @@
+         except ImportError:
+             return False
+ 
++    @staticmethod
++    def _text_sdk_response_matches_route(response, sdk_route: Dict[str, Any], bot_id) -> bool:
++        """Check native fields when Telegram returns them, for the optional exact receipt."""
++        if isinstance(response, dict) and response.get("message_id") is None:
++            inner = response.get("result")
++            if isinstance(inner, dict):
++                response = inner
++
++        def field(record, key, attribute=None):
++            return record.get(key) if isinstance(record, dict) else getattr(record, attribute or key, None)
++
++        def matches_id(observed, expected):
++            if observed is None:
++                return True
++            return type(observed) in (int, str) and expected is not None and str(observed) == str(expected)
++
++        chat = field(response, "chat")
++        intended_chat = sdk_route.get("chat_id")
++        chat_alias = isinstance(intended_chat, str) and intended_chat.startswith("@")
++        observed_chat = field(chat, "id")
++
++        def matches_chat(candidate):
++            candidate_id = field(candidate, "id")
++            if not chat_alias:
++                return matches_id(candidate_id, intended_chat)
++            username = field(candidate, "username")
++            if username is not None and (
++                    not isinstance(username, str) or username.casefold() != intended_chat[1:].casefold()):
++                return False
++            return observed_chat is None or matches_id(candidate_id, observed_chat)
++
++        sender = field(response, "from", "from_user")
++        if (not matches_chat(chat) or field(sender, "is_bot") is False
++                or not matches_id(field(sender, "id"), bot_id)):
++            return False
++
++        sent_reply = sdk_route.get("reply_to_message_id")
++        reply_parameters = sdk_route.get("reply_parameters")
++        if isinstance(reply_parameters, dict):
++            sent_reply = reply_parameters.get("message_id")
++        native_reply = field(response, "reply_to_message")
++        native_id = field(response, "message_id")
++        if (field(response, "external_reply") is not None
++                or (native_id is not None and matches_id(native_id, sent_reply))
++                or not matches_id(field(native_reply, "message_id"), sent_reply)
++                or not matches_chat(field(native_reply, "chat"))):
++            return False
++
++        direct_topic = field(response, "direct_messages_topic")
++        if not matches_id(field(direct_topic, "topic_id"), sdk_route.get("direct_messages_topic_id")):
++            return False
++
++        thread = sdk_route.get("message_thread_id")
++        observed_thread = field(response, "message_thread_id")
++        forum_chat = field(chat, "is_forum") is True
++        if thread is not None:
++            if observed_thread is not None and not forum_chat and field(response, "is_topic_message") is False:
++                return False  # The returned ID names the reply chain, not a topic.
++            return matches_id(observed_thread, thread)
++        if observed_thread is None:
++            return True
++        if forum_chat and matches_id(observed_thread, 1):
++            return True  # The forum's General thread is sent without an explicit ID.
++        # Non-topic replies may carry the UI reply-chain anchor in message_thread_id.
++        return not (forum_chat or field(response, "is_topic_message") is True)
++
+     async def _await_text_sdk_call(
+         self, make_call: Callable[[], Awaitable[Any]], metadata: Optional[Dict[str, Any]], sdk_route: Dict[str, Any],
+         *, require_reply: bool = True, chunk_index: int = 0,
+     ) -> Any:
+         authority = (metadata or {}).get("_friday_fifo_text_authority")
+         sdk_owner = telegram_text_sdk_owner()
++        sdk_observer = telegram_text_sdk_observer()
+         owned_route = isinstance(authority, _OrdinaryFifoTextAuthority)
+-        if owned_route or sdk_owner is not None:
++        if owned_route or sdk_owner is not None or sdk_observer is not None:
+             async def send_owned():
+                 # The deadline runs this coroutine in a child task. Check after that scheduling gap.
+                 if sdk_owner is not None and not sdk_owner(self, sdk_route, chunk_index):
+@@ -4113,7 +4185,22 @@
+                     if self._reply_to_mode == "off":
+                         raise _OrdinaryFifoTextOwnerLost()
+                     authority.require_current(self, sdk_route, require_reply=require_reply)
+-                return await make_call()
++                observe_response = None
++                bot_id = None
++                if sdk_observer is not None:
++                    with contextlib.suppress(Exception):
++                        observe_response = sdk_observer(self, sdk_route, chunk_index)
++                        bot_id = self._bot.id
++                response = await make_call()
++                if observe_response is not None:
++                    matches = False
++                    with contextlib.suppress(Exception):
++                        matches = bot_id is not None and self._text_sdk_response_matches_route(
++                            response, sdk_route, bot_id,
++                        )
++                    with contextlib.suppress(Exception):
++                        observe_response(matches)
++                return response
+             call = send_owned()
+         else:
+             call = make_call()
+@@ -4172,7 +4259,8 @@
+                     msg = await self._send_chunk_markdown_or_plain(
+                         chunk, send_kwargs, metadata, require_reply=require_reply, chunk_index=index)
+                 else:
+-                    msg = await self._send_chunk_markdown_or_plain(chunk, send_kwargs)
++                    observer_options = {"chunk_index": index} if telegram_text_sdk_observer() is not None else {}
++                    msg = await self._send_chunk_markdown_or_plain(chunk, send_kwargs, **observer_options)
+                 return msg, used_thread_fallback
+             except _OrdinaryFifoTextOwnerLost:
+                 raise
+--- a/tests/gateway/test_delivery_ledger.py
++++ b/tests/gateway/test_delivery_ledger.py
+@@ -9,6 +9,7 @@
+ - poison rows abandon at the attempts cap / stale cutoff
+ """
+ 
++import json
+ import os
+ import sqlite3
+ import threading
+@@ -18,6 +19,8 @@
+ import pytest
+ 
+ from gateway import delivery_ledger as dl
++from gateway.platforms.base import SendResult
++from gateway.platforms.event import MessageEvent
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -115,6 +118,67 @@
+         obligation_id=current, legacy_obligation_id=legacy, initial_attempting=True, **reply)
+     assert _row(legacy) == previous
+     assert _row(current) is None
++
++
++def test_managed_completion_receipt_commits_once_under_the_send_owner(monkeypatch):
++    reference = dl.MANAGED_COMPLETION_LEDGER_PREFIX + "deleg_01234567"
++    event = MessageEvent(text="", internal=True, ledger_message_id=reference)
++    result = SendResult(success=True, message_id="501",
++                        raw_response={"message_ids": ["501", "502"], "thread_fallback": False})
++    ack = dl.managed_completion_ack(dl.managed_completion_ledger_ref(event), "101", result)
++    assert ack == {"completion_ref": reference, "bot_user_id": "101", "message_ids": ["501", "502"]}
++
++    monkeypatch.setattr(dl, "_owner_stamp", lambda: (101, 1))
++    assert dl.record_obligation(
++        obligation_id="managed", session_key="one-session", platform="telegram", chat_id="202",
++        thread_id=None, content="Report ready.", initial_attempting=True)
++    monkeypatch.setattr(dl, "_owner_stamp", lambda: (102, 2))
++    dl.mark_delivered("managed", managed_ack=ack)
++    with dl._connect() as conn:
++        row = conn.execute(
++            "SELECT state, managed_completion_ack FROM delivery_obligations WHERE obligation_id='managed'"
++        ).fetchone()
++    assert row == ("attempting_turn_owned", None)
++
++    monkeypatch.setattr(dl, "_owner_stamp", lambda: (101, 1))
++    dl.mark_delivered("managed", managed_ack=ack)
++    dl.mark_delivered("managed", managed_ack={"completion_ref": reference, "message_ids": ["503"]})
++    with dl._connect() as conn:
++        state, encoded_ack = conn.execute(
++            "SELECT state, managed_completion_ack FROM delivery_obligations WHERE obligation_id='managed'"
++        ).fetchone()
++    assert state == "delivered"
++    assert json.loads(encoded_ack) == ack
++
++    monkeypatch.setattr(dl, "_owner_stamp", lambda: (101, None))
++    assert dl.record_obligation(
++        obligation_id="unstamped", session_key="one-session", platform="telegram", chat_id="202",
++        thread_id=None, content="Other report ready.", initial_attempting=True)
++    dl.mark_delivered("unstamped", managed_ack=ack)
++    with dl._connect() as conn:
++        row = conn.execute(
++            "SELECT state, managed_completion_ack FROM delivery_obligations WHERE obligation_id='unstamped'"
++        ).fetchone()
++    assert row == ("delivered", None)
++
++
++@pytest.mark.parametrize("ids, extra", [
++    (["502"], {}),
++    (["501", "501"], {}),
++    (["501", "0"], {}),
++    (["501"], {"thread_fallback": True}),
++    (["501"], {"partial_overflow": True}),
++    (["501"], {"skipped": True}),
++    (None, {}),
++])
++def test_managed_completion_does_not_infer_ack_from_incomplete_result(ids, extra):
++    event = MessageEvent(
++        text="", internal=True, ledger_message_id=dl.MANAGED_COMPLETION_LEDGER_PREFIX + "deleg_01234567")
++    raw = {"message_ids": ids, "thread_fallback": False, **extra}
++    assert dl.managed_completion_ack(
++        dl.managed_completion_ledger_ref(event), "101",
++        SendResult(success=True, message_id="501", raw_response=raw),
++    ) is None
+ 
+ 
+ class TestSchemaMigration:
+--- a/tests/gateway/test_telegram_rich_messages.py
++++ b/tests/gateway/test_telegram_rich_messages.py
+@@ -94,10 +94,47 @@
+     )
+ 
+     assert result.success is True
++    assert result.raw_response == {"message_ids": [result.message_id], "thread_fallback": False}
+     bot = adapter._bot
+     assert bot is not None
+     bot.do_api_request.assert_awaited_once()
+     bot.send_message.assert_not_called()
++
++
++@pytest.mark.parametrize("route, fields, expected", [
++    ({"chat_id": 202}, {"chat": {"id": 202}, "from": {"id": 101}}, True),
++    ({"chat_id": 202}, {"chat": {"id": 203}}, False),
++    ({"chat_id": 202}, {"from": {"id": 102}}, False),
++    ({"chat_id": 202}, {"from": {"id": True}}, False),
++    ({"chat_id": 202}, {"from": {"id": 101, "is_bot": False}}, False),
++    ({"chat_id": 202, "reply_to_message_id": 9},
++     {"reply_to_message": {"message_id": 9, "chat": {"id": 202}}}, True),
++    ({"chat_id": 202, "reply_parameters": {"message_id": 9}},
++     {"reply_to_message": {"message_id": 8}}, False),
++    ({"chat_id": 202, "reply_to_message_id": 9},
++     {"reply_to_message": {"message_id": 9, "chat": {"id": 203}}}, False),
++    ({"chat_id": 202}, {"reply_to_message": {"message_id": 9}}, False),
++    ({"chat_id": 202, "reply_to_message_id": 9}, {"external_reply": {"message_id": 9}}, False),
++    ({"chat_id": 202, "reply_to_message_id": 501}, {}, False),
++    ({"chat_id": 202}, {"message_thread_id": 77, "is_topic_message": False}, True),
++    ({"chat_id": 202}, {"message_thread_id": 77, "is_topic_message": True}, False),
++    ({"chat_id": -202}, {"chat": {"id": -202, "is_forum": True}, "message_thread_id": 1}, True),
++    ({"chat_id": 202, "message_thread_id": 77}, {"message_thread_id": 77}, True),
++    ({"chat_id": 202, "message_thread_id": 77}, {"message_thread_id": 78}, False),
++    ({"chat_id": 202, "message_thread_id": 77},
++     {"message_thread_id": 77, "is_topic_message": False}, False),
++    ({"chat_id": 202, "direct_messages_topic_id": 7}, {"direct_messages_topic": {"topic_id": 7}}, True),
++    ({"chat_id": 202, "direct_messages_topic_id": 7}, {"direct_messages_topic": {"topic_id": 8}}, False),
++    ({"chat_id": 202, "message_thread_id": 7}, {"direct_messages_topic": {"topic_id": 7}}, False),
++    ({"chat_id": "@fixture"}, {"chat": {"id": 202}}, True),
++    ({"chat_id": "@fixture"}, {"chat": {"username": "Fixture"}}, True),
++    ({"chat_id": "@fixture"}, {"chat": {"username": "Elsewhere"}}, False),
++    ({"chat_id": 202}, {}, True),
++])
++def test_exact_text_receipt_vetoes_only_conflicting_native_route(route, fields, expected):
++    result = {"message_id": 501, **fields}
++    assert TelegramAdapter._text_sdk_response_matches_route(result, route, 101) is expected
++    assert TelegramAdapter._text_sdk_response_matches_route({"result": result}, route, 101) is expected
+ 
+ 
+ @pytest.mark.asyncio
