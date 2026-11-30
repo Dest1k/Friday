@@ -1,0 +1,397 @@
+--- a/gateway/platforms/event.py
++++ b/gateway/platforms/event.py
+@@ -19,6 +19,13 @@
+ # The pattern matches to end-of-line (not just whitespace-bounded) to handle
+ # Windows paths that may contain spaces (e.g. "C:\Users\John Doe\image.png").
+ _ATTACHMENT_REF_RE = re.compile(r"^(?:@(?:image|file|url):[^\n]+\n?)+", re.IGNORECASE)
++
++
++def finish_gateway_handoff(event: "MessageEvent", accepted: bool) -> None:
++    """Notify an optional transport waiter at the session claim or queue boundary."""
++    handoff = getattr(event, "_gateway_handoff", None)
++    if handoff is not None and not handoff.done():
++        handoff.set_result(accepted)
+ 
+ 
+ class MessageType(Enum):
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -431,7 +431,7 @@
+ from gateway.platforms.base_exec_approval import (
+     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
+     ea_reason_label_text, ea_smart_deny_line_text, format_approval_deadline_line)
+-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
++from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, finish_gateway_handoff
+ from gateway.warning_notifications import diagnostic_wake_muted
+ from hermes_cli.observability.shared_metrics_gateway import records_delivery, stop_reply_clock
+ from hermes_cli.home_data_layout import X02_QUOTE_KEY_DIRECTORY
+@@ -4094,7 +4094,7 @@
+                        "done", None)
+         return bool(done and done())
+ 
+-    def _heal_stale_session_lock(self, session_key: str) -> bool:
++    def _heal_stale_session_lock(self, session_key: str, *, preserve_pending: bool = False) -> bool:
+         """Clear a stale session lock; True if healed. On-entry safety net: without it a split-brain
+         (guard held, nothing processing) traps the chat in "Interrupting..." until restart."""
+         if session_key not in self._active_sessions or not self._session_task_is_stale(session_key):
+@@ -4102,7 +4102,8 @@
+         logger.warning("[%s] Healing stale session lock for %s (owner task is done/absent)",
+                        self.name, session_key)
+         _baseline_old_guard = self._active_sessions.pop(session_key, None)
+-        self._pending_messages.pop(session_key, None)
++        if not preserve_pending:
++            self._pending_messages.pop(session_key, None)
+         self._requeue_counts.pop(session_key, None)
+         self._session_tasks.pop(session_key, None)
+         self._discard_text_debounce(session_key)
+@@ -4123,6 +4124,20 @@
+             self._session_tasks.pop(session_key, None)
+             self._release_session_guard(session_key, guard=guard)
+             return False
++        finish_gateway_handoff(event, True)
++        return True
++
++    def _start_pending_if_idle(self, session_key: str, *, preserve_fifo: bool = False) -> bool:
++        if preserve_fifo:
++            # The busy handler has just admitted an event to this FIFO.
++            self._heal_stale_session_lock(session_key, preserve_pending=True)
++        if session_key in self._active_sessions:
++            return False
++        pending = self.get_pending_message(session_key)
++        if pending is None:
++            return False
++        self._promote_external_word_tail(pending, session_key, ordinary_handoff=preserve_fifo)
++        self._start_session_processing(pending, session_key)
+         return True
+ 
+     def _track_session_task(self, session_key: str, task: Any, event: MessageEvent) -> bool:
+@@ -4332,9 +4347,11 @@
+                            expected_session_key, session_key)
+             return
+         # On-entry self-heal: clear a guard whose owner task already exited.
++        restarting_album = self._is_album_handoff_during_restart(event)
+         if session_key in self._active_sessions:
+-            self._heal_stale_session_lock(session_key)
+-        if session_key in self._active_sessions:
++            self._heal_stale_session_lock(session_key, preserve_pending=restarting_album)
++        if (session_key in self._active_sessions
++                or (restarting_album and session_key in self._pending_messages)):
+             await self._handle_message_while_active(event, session_key)
+             return
+         if event.get_command() in {"new", "reset"}:
+@@ -4350,6 +4367,10 @@
+                 return
+         # Guard installed synchronously BEFORE the task spawns so a second message can't race in.
+         event._gateway_accepted = self._start_session_processing(event, session_key)
++
++    def _is_album_handoff_during_restart(self, event: MessageEvent) -> bool:
++        return (getattr(event, "_gateway_handoff", None) is not None
++                and getattr(getattr(self, "gateway_runner", None), "_draining", False) is True)
+ 
+     async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
+         """Route a message that arrived while ``session_key`` is busy: bypass
+@@ -4403,6 +4424,8 @@
+                 # It may have stored the event before raising: queuing or starting it again below
+                 # would run it twice.
+                 handled = event._gateway_accepted is True
++            if handled and self._is_album_handoff_during_restart(event):
++                return  # Leave restart-queued album items for the existing shutdown flush.
+             # The handler awaits (profile scope load, compression-lock read). If the owner task
+             # finished meanwhile, it found the slot empty and released the guard, so nothing would
+             # drain what the handler queued: start that now. If the handler left this event to the
+@@ -4426,14 +4449,7 @@
+                     if (delivery_adapter is not None and delivery_adapter is not self
+                             and session_key not in delivery_adapter._active_sessions):
+                         owners.append(delivery_adapter)
+-                orphan = None
+-                for owner in owners:
+-                    orphan = owner.get_pending_message(session_key)
+-                    if orphan is not None:
+-                        owner._promote_external_word_tail(orphan, session_key)
+-                        owner._start_session_processing(orphan, session_key)
+-                        break
+-                if orphan is None and not handled:
++                if not any(owner._start_pending_if_idle(session_key) for owner in owners) and not handled:
+                     event._gateway_accepted = self._start_session_processing(event, session_key)
+                     return
+             if handled:
+--- a/gateway/run_busy.py
++++ b/gateway/run_busy.py
+@@ -20,7 +20,7 @@
+ from agent.session_activity import format_iteration_progress
+ from gateway.config import Platform
+ from gateway.platforms.base import EphemeralReply
+-from gateway.platforms.event import MessageEvent, MessageType
++from gateway.platforms.event import MessageEvent, MessageType, finish_gateway_handoff
+ from gateway.session import SessionSource
+ from gateway.whatsapp_identity import canonical_whatsapp_identifier
+ from typing import Any, Dict, List, Optional, Tuple, Union
+@@ -114,6 +114,12 @@
+         else:
+             pending_slot[session_key] = queued_event
+         queued_event._gateway_accepted = True
++        if getattr(queued_event, "_gateway_handoff", None) is not None:
++            if not getattr(self, "_draining", False):
++                # The old guard can end while busy admission awaits. Recover a
++                # stranded FIFO head before a later member can claim the session.
++                adapter._start_pending_if_idle(session_key, preserve_fifo=True)
++            finish_gateway_handoff(queued_event, True)
+         return True
+ 
+     def _promote_queued_event(
+@@ -526,6 +532,8 @@
+             message = t("gateway.busy.drain_queued", action=self._status_action_gerund())
+         else:
+             message = t("gateway.busy.queue_rejected")
++        if not event._gateway_accepted:
++            finish_gateway_handoff(event, False)
+         await self._send_busy_reply(event, adapter, message)
+ 
+     # Bare-word approval replies → (verb, args) for the synthesized slash command. English words
+@@ -952,6 +960,7 @@
+             not _steer.steered and not redirected
+             and not self._queue_or_replace_pending_event(session_key, event)
+         ):
++            finish_gateway_handoff(event, False)
+             await self._send_busy_ack_reply(event, adapter, t("gateway.busy.queue_rejected"))
+             return True
+         is_queue_mode = effective_mode == "queue"
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -7584,6 +7584,8 @@
+         current_task = asyncio.current_task()
+         event = None
+         dispatching_photos = None
++        album_position = getattr(current_task, "_telegram_album_position", None)
++        handoff = album_position[2] if album_position is not None else None
+         try:
+             await asyncio.sleep(delay)
+             if (where == "text" and tasks.get(key) is current_task and key in pending
+@@ -7592,6 +7594,9 @@
+                 # Keep the event in the queue while waiting. A newer chunk may
+                 # re-arm this flush, and teardown still owns the pending text.
+                 await wait_for_earlier_photo_batches(self, pending[key])
++            if album_position is not None and tasks.get(key) is current_task and key in pending:
++                from .telegram_ingress import wait_for_earlier_document_album_members
++                await wait_for_earlier_document_album_members(self, album_position)
+             if where == "photo":
+                 dispatching_photos = getattr(self, "_dispatching_photos", None)
+                 if dispatching_photos:
+@@ -7616,10 +7621,16 @@
+                 if dispatching_photos is None:
+                     self._dispatching_photos = dispatching_photos = {}
+                 dispatching_photos[current_task] = (key, event)
+-            await self.handle_message(event)
++            if handoff is not None:
++                event._gateway_handoff = handoff
++            try:
++                await self.handle_message(event)
++            finally:
++                if handoff is not None:
++                    del event._gateway_handoff
+             event = None
+         except asyncio.CancelledError:
+-            if event is not None:
++            if event is not None and (handoff is None or (not handoff.done() and not event._gateway_accepted)):
+                 self._hold_inbound_event(event, where=f"{where}-flush-cancelled")
+             raise
+         finally:
+--- a/plugins/platforms/telegram/telegram_ingress.py
++++ b/plugins/platforms/telegram/telegram_ingress.py
+@@ -135,21 +135,53 @@
+             return
+ 
+ 
++async def wait_for_earlier_document_album_members(adapter, position) -> None:
++    """Wait for earlier members' handoffs, independently of their reply acknowledgements."""
++    album, update_id, _ = position
++    while not adapter._should_drop_delayed_delivery():
++        predecessors = []
++        for task in adapter._media_group_tasks.values():
++            earlier = getattr(task, "_telegram_album_position", None)
++            if earlier is not None and earlier[0] == album and earlier[1] < update_id and not earlier[2].done():
++                predecessors.append(earlier[2])
++        if not predecessors:
++            return
++        # A waiter does not own these futures. On rearm, scan the task map again.
++        await asyncio.wait(predecessors)
++
++
++def _settle_unclaimed_member(task) -> None:
++    _, _, handoff = task._telegram_album_position
++    if not handoff.done():
++        handoff.set_result(False)
++
++
+ async def queue_media_group_event(adapter, media_group_id, event):
+     """Use existing album timers/hold queue, retaining each managed SDK event."""
+-    import asyncio
++    from gateway.platforms.event import MessageType
++    from gateway.run_plugin_commands import should_dispatch_inline
++
+     if adapter._should_drop_delayed_delivery():
+         adapter._hold_inbound_event(event, where="media-group-enqueue")
+         return
++    album = None
+     key = media_group_id
+     if _original_event(adapter, event):
+-        key = _per_event_key(f"{adapter._event_session_key(event)}:album:{media_group_id}", event)
++        album = f"{adapter._event_session_key(event)}:album:{media_group_id}"
++        key = _per_event_key(album, event)
+     adapter._merge_into_pending(adapter._media_group_events, key, event)
+     adapter._accept_update()
+     prior_task = adapter._media_group_tasks.get(key)
+     if prior_task:
+         prior_task.cancel()
+-    adapter._media_group_tasks[key] = asyncio.create_task(adapter._flush_media_group_event(key))
++    task = asyncio.create_task(adapter._flush_media_group_event(key))
++    adapter._media_group_tasks[key] = task
++    member = adapter._media_group_events[key]
++    if (album is not None and member.message_type == MessageType.DOCUMENT
++            and type(member.platform_update_id) is int and not should_dispatch_inline(copy(member))):
++        handoff = asyncio.get_running_loop().create_future()
++        task._telegram_album_position = (album, member.platform_update_id, handoff)
++        task.add_done_callback(_settle_unclaimed_member)
+ 
+ 
+ def _id(value, *, signed=False):
+--- a/tests/gateway/test_telegram_documents.py
++++ b/tests/gateway/test_telegram_documents.py
+@@ -310,6 +310,137 @@
+         assert len(event.media_types) == 2
+ 
+ 
++    @pytest.mark.asyncio
++    @pytest.mark.parametrize("guard_state", ["ended", "stale", "stale_with_head"])
++    async def test_original_document_album_releases_at_fifo_handoff_not_sdk_ack(self, adapter, monkeypatch, guard_state):
++        from gateway.run import GatewayRunner
++        from plugins.platforms.telegram import telegram_ingress
++
++        session_key = "fixture-album-session"
++        runner = GatewayRunner.__new__(GatewayRunner)
++        runner._queued_events = {}
++        adapter.gateway_runner = runner
++        monkeypatch.setattr(telegram_ingress, "_original_event", lambda *_: True)
++        monkeypatch.setattr(adapter, "_event_session_key", lambda _event: session_key)
++        monkeypatch.setattr(adapter, "MEDIA_GROUP_WAIT_SECONDS", 0)
++        monkeypatch.setattr(adapter, "_hold_inbound_event", MagicMock())
++        source = adapter.build_source("100", chat_type="dm", user_id="1")
++        earlier = MessageEvent("first", MessageType.DOCUMENT, source=source, message_id="303", platform_update_id=404)
++        later = MessageEvent("/", MessageType.DOCUMENT, source=source, message_id="304", platform_update_id=405)
++        control = MessageEvent("/stop", MessageType.DOCUMENT, source=source, message_id="305", platform_update_id=406)
++        previous_head = MessageEvent("already queued", MessageType.DOCUMENT, source=source, message_id="302")
++        waiting_before_fifo = asyncio.Event()
++        release_before_fifo = asyncio.Event()
++        earlier_ack_started = asyncio.Event()
++        release_ack = asyncio.Event()
++        later_queued = asyncio.Event()
++        control_dispatched = asyncio.Event()
++        session_turns = []
++
++        async def run_turn(event, _key):
++            session_turns.append(event)
++            await release_ack.wait()
++
++        async def handle(event):
++            if event is control:
++                control_dispatched.set()
++                return
++            if event is earlier:
++                waiting_before_fifo.set()
++                await release_before_fifo.wait()
++            # The earlier active guard has ended during asynchronous busy admission.
++            # The FIFO must start the first admitted event before waking its successor.
++            assert runner._enqueue_fifo(session_key, event, adapter)
++            if event is earlier:
++                earlier_ack_started.set()
++                await release_ack.wait()
++            else:
++                later_queued.set()
++
++        monkeypatch.setattr(adapter, "handle_message", handle)
++        monkeypatch.setattr(adapter, "_process_message_background", run_turn)
++        flush_tasks = []
++        try:
++            for event in (earlier, later, control):
++                await adapter._queue_media_group_event("fixture", event)
++                flush_tasks.append(list(adapter._media_group_tasks.values())[-1])
++            async with asyncio.timeout(3):
++                await waiting_before_fifo.wait()
++                await control_dispatched.wait()
++                assert not later_queued.is_set()
++                if guard_state != "ended":
++                    stale = asyncio.create_task(asyncio.sleep(0))
++                    await stale
++                    adapter._active_sessions[session_key] = asyncio.Event()
++                    adapter._session_tasks[session_key] = stale
++                if guard_state == "stale_with_head":
++                    adapter._pending_messages[session_key] = previous_head
++                    monkeypatch.setattr(adapter, "_same_ordinary_fifo_route", lambda *_: True)
++                release_before_fifo.set()
++                await earlier_ack_started.wait()
++                await later_queued.wait()
++            assert not release_ack.is_set()
++            if guard_state == "stale_with_head":
++                assert session_turns == [previous_head]
++                assert adapter._pending_messages[session_key] is earlier
++                assert runner._overflow_queue(session_key) == [later]
++            else:
++                assert session_turns == [earlier]
++                assert adapter._pending_messages[session_key] is later
++            flush_tasks[0].cancel()
++            await asyncio.gather(flush_tasks[0], return_exceptions=True)
++            adapter._hold_inbound_event.assert_not_called()
++        finally:
++            release_before_fifo.set()
++            release_ack.set()
++            tasks = set(flush_tasks) | set(adapter._session_tasks.values())
++            for task in tasks:
++                task.cancel()
++            await asyncio.gather(*tasks, return_exceptions=True)
++
++    @pytest.mark.asyncio
++    async def test_original_album_fifo_during_restart_keeps_event_for_shutdown(self, adapter, monkeypatch):
++        from gateway.run import GatewayRunner
++
++        runner = GatewayRunner.__new__(GatewayRunner)
++        runner._queued_events = {}
++        runner._draining = True
++        adapter.gateway_runner = runner
++        key = "fixture-restart-session"
++        source = adapter.build_source("100", chat_type="dm", user_id="1")
++        event = MessageEvent("queued for restart", MessageType.DOCUMENT, source=source, message_id="303")
++        handoff = asyncio.get_running_loop().create_future()
++        event._gateway_handoff = handoff
++
++        following = MessageEvent("same album", MessageType.DOCUMENT, source=source, message_id="304")
++        following._gateway_handoff = asyncio.get_running_loop().create_future()
++        acknowledgement = asyncio.Event()
++
++        async def busy_handler(message, session_key):
++            assert runner._enqueue_fifo(session_key, message, adapter)
++            if message is event:
++                await acknowledgement.wait()
++            return True
++
++        monkeypatch.setattr(adapter, "_busy_session_handler", busy_handler)
++        monkeypatch.setattr(adapter, "_drop_unresolved", lambda _event: False)
++        monkeypatch.setattr(adapter, "_event_session_key", lambda _event: key)
++        adapter.set_message_handler(AsyncMock())
++        first = asyncio.create_task(adapter._handle_message_while_active(event, key))
++        try:
++            async with asyncio.timeout(3):
++                assert await asyncio.shield(handoff) is True
++                await type(adapter).handle_message(adapter, following)
++            assert not first.done()
++            assert following._gateway_handoff.result() is True
++            assert adapter._pending_messages[key] is event
++            assert runner._overflow_queue(key) == [following]
++            assert not adapter._session_tasks
++        finally:
++            acknowledgement.set()
++            await first
++
++
+ # ---------------------------------------------------------------------------
+ # TestSendVoice — outbound audio delivery
+ # ---------------------------------------------------------------------------
