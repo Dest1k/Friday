@@ -1,0 +1,274 @@
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -815,33 +815,18 @@
+                 persist_tools=True,
+             )
+             return
+-        # Continuing session — reuse the exact system prompt from the
+-        # previous turn so the Anthropic cache prefix matches.  The one allowed
+-        # movement is the renderer-owned date block: when the persisted
+-        # composition sidecar validates (session, lineage, prompt hash, span,
+-        # owned bytes), a day rollover re-renders exactly that span and persists
+-        # once; a same-day restore writes nothing.  Quoted date text elsewhere
+-        # in the prompt is never owned and never touched.
++        # Reuse the saved prefix except for validated renderer-owned changes.
+         from agent.system_prompt import (
+-            date_ownership_from_session_row, reconstruct_static_prefix, refresh_owned_date_block,
++            date_ownership_from_session_row, reconstruct_static_prefix,
++            refresh_owned_date_block, refresh_owned_memory_block,
+             restore_plugin_prompt_sections,
+         )
+-        refreshed, ownership, date_changed = refresh_owned_date_block(
++        stored_prompt, ownership, date_changed = refresh_owned_date_block(
+             agent, stored_prompt, date_ownership_from_session_row(session_row))
++        agent._cached_system_prompt = stored_prompt
+         agent._date_ownership = ownership
+         if date_changed:
+             record_cache_break(agent, "day_rollover")
+-            stored_prompt = agent._cached_system_prompt = refreshed
+-            # Persist so the NEXT turn restores the refreshed bytes verbatim; on a
+-            # write failure the stored sidecar still holds the old owned day, so
+-            # the refresh honestly re-fires next turn.
+-            _persist_system_prompt(
+-                agent,
+-                "Session DB update_system_prompt failed for owned date refresh (session=%s): %s. "
+-                "The refresh will re-fire next turn.",
+-            )
+-        else:
+-            agent._cached_system_prompt = stored_prompt
+         # The reused bytes may describe the surface this conversation STARTED on; correct that
+         # at the tail of the request instead of rebuilding the prompt in front of it (#104414).
+         announced_switch = stage_surface_switch_note(agent, stored_prompt, conversation_history)
+@@ -863,6 +848,15 @@
+         # fresh-per-turn gateway agents fall back to the single-breakpoint layout
+         # (reconstruct_static_prefix gates on _use_prompt_caching, fails open to legacy).
+         restore_plugin_prompt_sections(agent, stored_prompt)
++        refreshed, memory_ownership = refresh_owned_memory_block(agent, stored_prompt, ownership, system_message)
++        agent._cached_system_prompt = refreshed
++        agent._date_ownership = memory_ownership
++        if date_changed or memory_ownership != ownership:
++            _persist_system_prompt(
++                agent,
++                "Session DB update_system_prompt failed for owned prompt refresh (session=%s): %s. "
++                "The refresh will re-fire next turn.",
++            )
+         reconstruct_static_prefix(agent, system_message=system_message)
+         return
+     if stored_prompt:
+--- a/agent/system_prompt.py
++++ b/agent/system_prompt.py
+@@ -568,6 +568,25 @@
+     return _render_timestamp_owned(agent)[0]
+ 
+ 
++def _valid_memory_ownership(prompt: str, date_start: int, record: Any) -> Optional[Dict[str, Any]]:
++    if not isinstance(record, dict):
++        return None
++    span = record.get("span")
++    if not (isinstance(span, (list, tuple)) and len(span) == 2
++            and all(type(i) is int for i in span)):
++        return None
++    start, end = span
++    if not 0 <= start <= end <= date_start:
++        return None
++    block = prompt[start:end]
++    if block and not block.endswith("\n\n"):
++        return None
++    digest = hashlib.sha256(block.encode("utf-8")).hexdigest()
++    if digest != record.get("sha256"):
++        return None
++    return {"span": [start, end], "sha256": digest}
++
++
+ def valid_date_ownership(session_id: Any, prompt: Any, ownership: Any) -> Optional[Dict[str, Any]]:
+     """Structural validation for persistence: the sidecar must be bound to THIS
+     session and THESE exact bytes (span in bounds, both content hashes matching).
+@@ -590,11 +609,15 @@
+     if not all(isinstance(ownership.get(k), str) and ownership[k] for k in ("start_day", "owned_day")):
+         return None
+     root = ownership.get("root_id")
+-    return {"schema": DATE_OWNERSHIP_SCHEMA, "session_id": session_id,
++    record = {"schema": DATE_OWNERSHIP_SCHEMA, "session_id": session_id,
+             "root_id": root if isinstance(root, str) and root else None,
+             "start_day": ownership["start_day"], "owned_day": ownership["owned_day"],
+             "span": [start, end], "owned_sha256": ownership["owned_sha256"],
+             "prompt_sha256": ownership["prompt_sha256"]}
++    memory = _valid_memory_ownership(prompt, start, ownership.get("memory"))
++    if memory is not None:
++        record["memory"] = memory
++    return record
+ 
+ 
+ def date_ownership_from_session_row(session_row: Any) -> Optional[Dict[str, Any]]:
+@@ -686,6 +709,81 @@
+             if _ext_mem_block:
+                 parts.append(_ext_mem_block)
+     return parts
++
++
++def _ordinary_memory_snapshot(agent: Any) -> Optional[str]:
++    store = getattr(agent, "_memory_store", None)
++    if (getattr(agent, "platform", None) != "telegram"
++            or not getattr(agent, "_memory_enabled", False)
++            or getattr(store, "_memory_prompt_readable", False) is not True):
++        return None
++    cap = _ordinary_prompt_cap(agent)
++    if cap is None or "memory" not in cap.binding.get("tools", ()):
++        return None
++    return (store.format_for_system_prompt("memory") or "").strip()
++
++
++def refresh_owned_memory_block(
++    agent: Any, prompt: str, ownership: Optional[Dict[str, Any]], system_message: Optional[str]
++) -> Tuple[str, Optional[Dict[str, Any]]]:
++    """Refresh built-in MEMORY from this agent's admitted load-time snapshot.
++
++    The caller has already validated the prompt's admission, runtime and date
++    lineage. For a legacy prompt, an exact render can identify an unchanged
++    block. Adding to an empty slot requires every other byte to match.
++    """
++    if ownership is None:
++        return prompt, ownership
++    snapshot = _ordinary_memory_snapshot(agent)
++    if snapshot is None:
++        return prompt, ownership
++    block = snapshot + "\n\n" if snapshot else ""
++    date_start, date_end = ownership["span"]
++    memory = _valid_memory_ownership(prompt, date_start, ownership.get("memory"))
++    if memory is None:
++        if "memory" in ownership or not block or getattr(agent, "_memory_manager", None) is not None:
++            return prompt, ownership
++        from hermes_cli.friday_user_scope import ScopeDenied
++        from tools.memory_tool_store import MEMORY_BLOCK_HEADERS
++
++        prior_emission = getattr(agent, "_date_ownership_emission", None)
++        try:
++            parts = build_system_prompt_parts(agent, system_message)
++            rendered = "\n\n".join(parts[tier] for tier in ("stable", "context", "volatile") if parts[tier])
++            emitted = _ownership_from_emission(agent, parts, rendered)
++        except ScopeDenied:
++            raise
++        except Exception as exc:
++            logger.debug("Keeping saved prompt after legacy memory render failed (%s)", type(exc).__name__)
++            return prompt, ownership
++        finally:
++            agent._date_ownership_emission = prior_emission
++        if emitted is None or "memory" not in emitted or any(
++                emitted[key] != ownership[key] for key in ("root_id", "start_day", "owned_day")):
++            return prompt, ownership
++        start, end = emitted["memory"]["span"]
++        if start > date_start or rendered[start:end] != block:
++            return prompt, ownership
++        if rendered == prompt and tuple(emitted["span"]) == (date_start, date_end):
++            # Learn the span before a future write changes this legacy snapshot.
++            return prompt, {**ownership, "memory": emitted["memory"]}
++        if (MEMORY_BLOCK_HEADERS["memory"] in prompt[:date_start]
++                or tuple(edge - len(block) for edge in emitted["span"]) != (date_start, date_end)
++                or rendered[:start] + rendered[end:] != prompt):
++            return prompt, ownership
++        end = start
++    else:
++        start, end = memory["span"]
++    if block == prompt[start:end]:
++        return prompt, ownership
++    refreshed = prompt[:start] + block + prompt[end:]
++    delta = len(block) - (end - start)
++    return refreshed, {
++        **ownership,
++        "span": [date_start + delta, date_end + delta],
++        "prompt_sha256": hashlib.sha256(refreshed.encode("utf-8")).hexdigest(),
++        "memory": {"span": [start, start + len(block)], "sha256": hashlib.sha256(block.encode("utf-8")).hexdigest()},
++    }
+ 
+ 
+ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> Tuple[List[str], bool]:
+@@ -958,6 +1056,14 @@
+         pre = _join_tier(_pre_timestamp_parts)
+         start = len(pre) + 2 if pre else 0
+         agent._date_ownership_emission = {**owned_date, "volatile_span": (start, start + len(owned_date["block"]))}
++        snapshot = _ordinary_memory_snapshot(agent)
++        if snapshot is not None:
++            skills = skills_prompt.strip()
++            memory_start = len(skills) + 2 if skills else 0
++            block = snapshot + "\n\n" if snapshot else ""
++            memory_end = memory_start + len(block)
++            if memory_end <= start and volatile_text[memory_start:memory_end] == block:
++                agent._date_ownership_emission["memory_span"] = (memory_start, memory_end)
+     else:
+         agent._date_ownership_emission = None
+     return {"stable": _join_tier(stable_parts), "context": _join_tier(context_parts), "volatile": volatile_text}
+@@ -1029,10 +1135,15 @@
+     span = [offset + start, offset + end]
+     if prompt[span[0]:span[1]] != emission["block"]:
+         return None
+-    return {"schema": DATE_OWNERSHIP_SCHEMA, "session_id": session_id, "root_id": emission.get("root_id"),
++    record = {"schema": DATE_OWNERSHIP_SCHEMA, "session_id": session_id, "root_id": emission.get("root_id"),
+             "start_day": emission["start_day"], "owned_day": emission["owned_day"], "span": span,
+             "owned_sha256": hashlib.sha256(emission["block"].encode("utf-8")).hexdigest(),
+             "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
++    if "memory_span" in emission:
++        memory_start, memory_end = (offset + i for i in emission["memory_span"])
++        block = prompt[memory_start:memory_end]
++        record["memory"] = {"span": [memory_start, memory_end], "sha256": hashlib.sha256(block.encode("utf-8")).hexdigest()}
++    return record
+ 
+ 
+ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str:
+--- a/tools/memory_tool_store.py
++++ b/tools/memory_tool_store.py
+@@ -158,6 +158,7 @@
+         self.memory_char_limit, self.user_char_limit = memory_char_limit, user_char_limit
+         self.memory_enabled, self.user_profile_enabled = memory_enabled, user_profile_enabled
+         self._system_prompt_snapshot: Dict[str, str] = {"memory": "", "user": ""}
++        self._memory_prompt_readable = False
+         self._consolidation_failures = 0  # per turn; reset by reset_consolidation_failures()
+ 
+     # Per-turn counter of failed at-capacity consolidation attempts; reset at each turn boundary by
+@@ -195,6 +196,9 @@
+         check_memory(self)
+         from tools.threat_patterns import scan_for_threats
+ 
++        self._memory_prompt_readable = False
++        memory_readable = False
++
+         def _sanitize(entry, filename):
+             # Strict scope, same as writes; empty / already-blocked entries pass through.
+             findings = scan_for_threats(entry, scope="strict") if entry and not entry.startswith("[BLOCKED:") else None
+@@ -210,7 +214,10 @@
+ 
+             mkdir_under_hermes_home(path.parent)
+             # Deduplicate (order-preserving, first occurrence wins).
+-            entries = list(dict.fromkeys(self._read_file(path)))
++            raw, readable = self._read_raw_checked(path)
++            entries = list(dict.fromkeys(self._parse_entries(raw)))
++            if target == "memory":
++                memory_readable = readable
+             self._set_entries(target, entries)
+             # External writers (MCP bridges, hand edits) can exceed the cap; the limit only fires on
+             # add/replace, so the oversized block would silently ride in the prompt while every later
+@@ -220,6 +227,7 @@
+                                "further additions are blocked until it is back under the limit.",
+                                path.name, count, limit)
+             self._system_prompt_snapshot[target] = self._render_block(target, [_sanitize(e, path.name) for e in entries])
++        self._memory_prompt_readable = memory_readable
+ 
+     @staticmethod
+     @contextmanager
+@@ -564,8 +572,6 @@
+         """``(raw, read_ok)``; ``read_ok`` is False ONLY when the file EXISTS but can't be
+         read. Decoding stays STRICT (``errors="replace"`` would hand callers a lossy view
+         a save then persists); ``utf-8-sig`` strips a Notepad BOM off the first entry."""
+-        if not path.exists():
+-            return "", True
+         try:
+             # utf-8-sig strips a leading UTF-8 BOM (Notepad-edited memory files on Windows) and is
+             # byte-identical to utf-8 otherwise. Plain utf-8 kept U+FEFF glued to the first entry,
+@@ -574,6 +580,8 @@
+             # subsequent save persists over the real bytes — the wipe class documented above. Undecodable
+             # bytes must surface as read_ok=False.
+             return path.read_text(encoding="utf-8-sig"), True
++        except FileNotFoundError:
++            return "", True
+         except (OSError, UnicodeDecodeError):
+             return "", False
+ 
