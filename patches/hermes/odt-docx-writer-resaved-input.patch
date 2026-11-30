@@ -1,0 +1,129 @@
+--- a/tools/scoped_word_conversion.py
++++ b/tools/scoped_word_conversion.py
+@@ -31,6 +31,9 @@
+ _WORD2247_SETTINGS_SHA = '9ea6f6d5852d7df55a39e134459488f3b653a3619aebb381b2d973cd21b67ee0'
+ _WRITER_RESAVED_STYLES_SHA = '5b89d148b8efa7881518b6af08d3f76b8b1f4caf1f8164388af3ed822fc4a429'
+ _WRITER_RESAVED_REPAIRED_STYLES_SHA = 'c8dc279d7391b0554e5c01982df3dfb34012ed8e9c00b88fe3b46df690bb82fc'
++_WRITER_RESAVED_ODT_INPUT_STYLES_SHA = '299485b03cee5dde7ada778e13d2d3ed4327c0f7a83cf100a83d3433142c85b0'
++_WRITER_RESAVED_ODT_SETTINGS_SHA = '5125d7facef717b0a610aef148c17e50f2a4a5c50a10a67664d16683034f17bd'
++_WRITER_RESAVED_ODT_CONTENT_SHA = 'b82c3ab92362d8d6cd142dee61d8102b3dce0fcfa6c1d2d1bd04554b2dec92a4'
+ MAX_TEXT = 100_000
+ MAX_PARAGRAPHS = 8192
+ MAX_CELLS = 4096
+@@ -1343,7 +1346,9 @@
+             parser.Parse(b'', True)
+         allowed = {'mimetype', 'META-INF/manifest.xml', 'content.xml', 'styles.xml',
+                    'meta.xml', 'settings.xml', 'Thumbnails/thumbnail.png'}
+-        self._writer_defaults = native_output or (writer_source and self._passive_writer_source(allowed))
++        resaved_source = writer_source and self._passive_writer_resaved_source(allowed)
++        self._writer_defaults = native_output or resaved_source or (
++            writer_source and self._passive_writer_source(allowed))
+         if self._writer_defaults:
+             allowed.add('manifest.rdf')
+         if set(self.pkg.parts) - allowed:
+@@ -1512,6 +1517,8 @@
+               and hashlib.sha256(self.pkg.parts.get('styles.xml', b'')).hexdigest()
+               == _WRITER_RESAVED_REPAIRED_STYLES_SHA):
+             self._writer_resaved_standard = self._writer_resaved_odt_standard(paired_docx)
++        if resaved_source:
++            self._writer_resaved_source_styles()
+         if self.structured_output:
+             self._word2247_output_links_and_charsets(parents)
+         # Resolve the complete graph once: an unused cycle/dangling definition
+@@ -1838,8 +1845,13 @@
+                 or generators[0].text != 'LibreOffice/26.2.5.2$Linux_X86_64 LibreOffice_project/620$Build-2'
+                 or not _writer_settings_match(
+                     parts['settings.xml'], roots['settings.xml'], checkpoint,
+-                    expected_sha='5125d7facef717b0a610aef148c17e50f2a4a5c50a10a67664d16683034f17bd')):
++                    expected_sha=_WRITER_RESAVED_ODT_SETTINGS_SHA)):
+             _fail('unsupported_odt_visibility_envelope')
++        if not self._writer_resaved_content_matches():
++            _fail('unsupported_odt_visibility_envelope')
++        return self.styles[('paragraph', 'Standard')].find(q(S, 'paragraph-properties'))
++
++    def _writer_resaved_content_matches(self):
+         # Keep the style graph, selectors and content grammar in the envelope.
+         # The normal inline inventory checks text, including ODF space tokens.
+         paragraphs = set(self.pkg.body.iter(q(T, 'p')))
+@@ -1849,16 +1861,27 @@
+         tail_tags = {q(T, n) for n in ('span', 'tab', 'line-break')}
+         tails = {child for node in text for child in node if child.tag in tail_tags}
+         projection = []
+-        for node in roots['content.xml'].iter():
+-            _tick(checkpoint)
++        for node in self.pkg.xml['content.xml'].iter():
++            _tick(self.state.checkpoint)
+             if node not in spaces:
+                 projection.append((node.tag, sum(child not in spaces for child in node),
+                                    sorted(node.attrib.items()), None if node in text else node.text,
+                                    None if node in tails else node.tail))
+         raw = json.dumps(projection, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+-        if hashlib.sha256(raw).hexdigest() != 'b82c3ab92362d8d6cd142dee61d8102b3dce0fcfa6c1d2d1bd04554b2dec92a4':
+-            _fail('unsupported_odt_visibility_envelope')
+-        return self.styles[('paragraph', 'Standard')].find(q(S, 'paragraph-properties'))
++        return hashlib.sha256(raw).hexdigest() == _WRITER_RESAVED_ODT_CONTENT_SHA
++
++    def _writer_resaved_source_styles(self):
++        standard = self.styles['paragraph', 'Standard']
++        self._writer_resaved_standard = standard.find(q(S, 'paragraph-properties'))
++        owners = (self.default_styles['paragraph'], self.default_styles['graphic'], standard)
++        nodes = [owner.find(q(S, 'text-properties')) for owner in owners]
++        # The exact style profile uses Writer's automatic window font color at
++        # these placements. An arbitrary named, direct or explicit paint
++        # opacity still cannot enter the source profile.
++        if any(node is None or node.get(q(LO, 'opacity')) != '0%'
++               or node.get(q(S, 'use-window-font-color')) != 'true' for node in nodes):
++            _fail('unsupported_odt_style')
++        self._paint_opacity.update(nodes)
+ 
+     def visual_properties(self, node):
+         # Finite passive typography only. No visible descendants, URI targets,
+@@ -2099,6 +2122,48 @@
+                 and not generator.attrib and not len(generator)
+                 and generator.text == 'LibreOffice/26.2.5.2$Linux_X86_64 LibreOffice_project/620$Build-2')
+ 
++    def _passive_writer_resaved_source(self, allowed):
++        """Recognize the closed post-save Writer envelope without changing input bytes."""
++        parts, roots = self.pkg.parts, self.pkg.xml
++        if (parts.keys() != allowed | {'manifest.rdf'}
++                or any(name not in roots or roots[name].get(q(O, 'version')) != '1.4'
++                       for name in ('content.xml', 'styles.xml', 'meta.xml', 'settings.xml'))
++                or hashlib.sha256(parts['styles.xml']).hexdigest() != _WRITER_RESAVED_ODT_INPUT_STYLES_SHA
++                or hashlib.sha256(parts['META-INF/manifest.xml']).hexdigest()
++                   != '59a0926acbc5785c67b474521a413ccb21ce59c481c448e871c61143220bcc64'
++                or hashlib.sha256(parts['manifest.rdf']).hexdigest()
++                   != 'aeb297984b26a30bd9a26f304b39bc7d91a2645749b35e7bf3f44c4b9511dc75'
++                or not _writer_settings_match(parts['settings.xml'], roots['settings.xml'],
++                                              self.state.checkpoint, expected_sha=_WRITER_RESAVED_ODT_SETTINGS_SHA)
++                or not self._writer_resaved_content_matches()):
++            return False
++        meta = roots['meta.xml']
++        container = meta.find(q(O, 'meta'))
++        dc = 'http://purl.org/dc/elements/1.1/'
++        names = [q(dc, 'language'), q(dc, 'date')] + [q(META, name) for name in (
++            'editing-cycles', 'editing-duration', 'generator', 'document-statistic', 'user-defined')]
++        if (meta.tag != q(O, 'document-meta') or meta.attrib != {q(O, 'version'): '1.4'}
++                or container is None or list(meta) != [container] or container.attrib
++                or [node.tag for node in container] != names or any(len(node) for node in container)
++                or any(node.attrib for node in container[:5])):
++            return False
++        _white(meta)
++        _white(container)
++        language, date, cycles, duration, generator, stats, app = container
++        _white(stats)
++        stat_names = {q(META, name) for name in (
++            'table-count', 'image-count', 'object-count', 'page-count', 'paragraph-count',
++            'word-count', 'character-count', 'non-whitespace-character-count')}
++        return (language.text == 'en-US' and cycles.text == '2' and duration.text == 'P0D'
++                and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?',
++                                 date.text or '') is not None
++                and generator.text == 'LibreOffice/26.2.5.2$Linux_X86_64 LibreOffice_project/620$Build-2'
++                and stats.attrib.keys() == stat_names
++                and all(re.fullmatch(r'(?:0|[1-9][0-9]{0,6})', value) for value in stats.attrib.values())
++                and all(stats.get(q(META, name)) == '0' for name in ('table-count', 'image-count', 'object-count'))
++                and stats.get(q(META, 'page-count')) == '1' and stats.get(q(META, 'paragraph-count')) == '3'
++                and app.attrib == {q(META, 'name'): 'AppVersion'} and app.text == '15.0000')
++
+     def passive_metadata(self):
+         # Only the exact native document-type RDF assertion is passive here.
+         # The URI is a fixed vocabulary identifier, never a resolved resource.
