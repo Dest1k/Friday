@@ -1,0 +1,313 @@
+--- a/tools/scoped_word_located.py
++++ b/tools/scoped_word_located.py
+@@ -4,6 +4,7 @@
+ from xml.etree import ElementTree as ET
+ from xml.parsers import expat
+ from xml.sax.saxutils import escape
++from zipfile import ZIP_DEFLATED
+ 
+ from hermes_cli.friday_workspace_docx import (
+     _text, _edit_xml, _check_edit_fields, _check_edit_runs, _EditRefused, _XML_SPACE,
+@@ -14,6 +15,23 @@
+ 
+ 
+ from tools.scoped_word_stories import _guide
++from tools.scoped_zip import ZipRewriteError, rewrite_zip32_members
++
++
++def _rewrite_located(data, package, changes):
++    # Writer's UTF-8, descriptor-based DOCX records lose flags if rewritten by
++    # seekable ZipFile. Keep the established path for other package layouts.
++    if package.format == 'docx' and all(
++        info.flag_bits == 0x0808 and info.compress_type == ZIP_DEFLATED and not info.is_dir()
++        for info in package.infos
++    ):
++        try:
++            return rewrite_zip32_members(
++                data, package.infos, changes, MAX_BYTES, require_zeroed_descriptor_fields=True,
++            )
++        except ZipRewriteError as error:
++            raise WordProfileError(str(error)) from None
++    return _rewrite(data, changes)
+ 
+ 
+ def edit_paragraph(data,old,new,paragraph,format,*,checkpoint=None):
+@@ -56,7 +74,7 @@
+         checked,_=_edit_xml(changed)
+         if ET.tostring(checked)!=ET.tostring(root):raise WordProfileError('invalid_edit')
+         if checkpoint:checkpoint()
+-        result=_rewrite(data,{'word/document.xml':changed})
++        result=_rewrite_located(data,package,{'word/document.xml':changed})
+         if len(result)>MAX_BYTES:raise WordProfileError('output_limit')
+         _Package(result,format,checkpoint);_preserved(data,result,{'word/document.xml'})
+         if checkpoint:checkpoint()
+@@ -337,7 +355,7 @@
+                    for part, entries in parts.items()}
+         if checkpoint:
+             checkpoint()
+-        result = _rewrite(data, changes)
++        result = _rewrite_located(data, package, changes)
+         if len(result) > MAX_BYTES:
+             raise WordProfileError('output_limit')
+         validated = _Package(result, format, checkpoint)
+--- a/tools/scoped_word_macro_edit.py
++++ b/tools/scoped_word_macro_edit.py
+@@ -7,17 +7,16 @@
+ from io import BytesIO
+ import hashlib
+ import re
+-import struct
+ import stat
+-import zlib
+ import zipfile
+-from zipfile import ZipFile
+ 
+ from tools.scoped_word_profiles import (
+     _Package, _preserved, _q, _tick, WordProfileError, MAX_BYTES,
+     MACRO_FORMATS, MAIN_TYPES, VBA_TYPE, VBA_REL, W, R, PKG, CT,
+     _part_name, _xml, MAX_MEMBERS, MAX_NODES, MAX_PARAGRAPHS,
+ )
++
++from tools.scoped_zip import ZipRewriteError, rewrite_zip32_members, zip32_envelope
+ 
+ _BASE = 'application/vnd.openxmlformats-officedocument.'
+ _A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+@@ -237,16 +236,10 @@
+ 
+ 
+ def _envelope(data):
+-    if not data.startswith(b'PK\x03\x04'):
+-        _fail('unsupported_zip_envelope')
+-    end = data.rfind(b'PK\x05\x06', max(0, len(data)-65557))
+-    if end < 0 or end+22 > len(data):
+-        _fail('unsupported_zip_envelope')
+-    disk, cd_disk, count, total, size, offset, comment = struct.unpack_from('<4H2IH', data, end+4)
+-    if (disk or cd_disk or count != total or not count or count == 65535
+-            or offset+size != end or end+22+comment != len(data)
+-            or data[offset:offset+4] != b'PK\x01\x02'):
+-        _fail('unsupported_zip_envelope')
++    try:
++        _, _, count = zip32_envelope(data)
++    except ZipRewriteError as error:
++        raise WordProfileError(str(error)) from None
+     return count
+ 
+ 
+@@ -501,80 +494,13 @@
+ 
+ 
+ def _rewrite_main(data, changed):
+-    """Retain every unselected local ZIP record, including compressed bytes.
+-
+-    Only selected CRC/sizes/payload and central offsets change. No prefix, gaps,
+-    ZIP64 records or trailing envelope are accepted. Streaming descriptors are
+-    supported in their original signed/unsigned form.
+-    """
+-    end = data.rfind(b'PK\x05\x06', max(0, len(data)-65557))
+-    central_offset = struct.unpack_from('<I', data, end+16)[0]
+-    with ZipFile(BytesIO(data)) as archive:
+-        infos = archive.infolist()
+-        central = []; cursor = central_offset
+-        for info in infos:
+-            if data[cursor:cursor+4] != b'PK\x01\x02':
+-                _fail('unsupported_zip_layout')
+-            names, extra, comment = struct.unpack_from('<HHH', data, cursor+28)
+-            stop = cursor+46+names+extra+comment
+-            if stop > end or struct.unpack_from('<I', data, cursor+42)[0] != info.header_offset:
+-                _fail('unsupported_zip_layout')
+-            if 0xffffffff in (info.compress_size, info.file_size, info.header_offset):
+-                _fail('unsupported_zip_layout')
+-            central.append((info, bytearray(data[cursor:stop])))
+-            cursor = stop
+-        if cursor != end:
+-            _fail('unsupported_zip_layout')
+-        offsets = {}; changed_info = None; selected_crc = selected_size = selected_compressed = None
+-        local = bytearray()
+-        ordered = sorted(infos, key=lambda item: item.header_offset)
+-        for index, info in enumerate(ordered):
+-            begin = info.header_offset
+-            boundary = ordered[index+1].header_offset if index+1 < len(ordered) else central_offset
+-            if (index == 0 and begin != 0) or data[begin:begin+4] != b'PK\x03\x04':
+-                _fail('unsupported_zip_layout')
+-            names, extra = struct.unpack_from('<HH', data, begin+26)
+-            payload_start = begin+30+names+extra
+-            payload_end = payload_start+info.compress_size
+-            descriptor = data[payload_end:boundary]
+-            if info.flag_bits & 8:
+-                signed = descriptor.startswith(b'PK\x07\x08')
+-                expected = (b'PK\x07\x08' if signed else b'')+struct.pack('<III',info.CRC,info.compress_size,info.file_size)
+-                if descriptor != expected:
+-                    _fail('unsupported_zip_descriptor')
+-            elif payload_end != boundary:
+-                _fail('unsupported_zip_layout')
+-            offsets[begin] = len(local)
+-            if info.filename != 'word/document.xml':
+-                local.extend(data[begin:boundary]); continue
+-            changed_info = info
+-            if info.compress_type == zipfile.ZIP_DEFLATED:
+-                level = {0:6,2:9,4:3,6:1}[info.flag_bits & 6]
+-                compressor = zlib.compressobj(level, zlib.DEFLATED, -15)
+-                compressed = compressor.compress(changed)+compressor.flush()
+-            else:
+-                compressed = changed
+-            selected_crc = zlib.crc32(changed); selected_size = len(changed); selected_compressed = len(compressed)
+-            header = bytearray(data[begin:payload_start])
+-            if not info.flag_bits & 8:
+-                struct.pack_into('<III',header,14,selected_crc,selected_compressed,selected_size)
+-            local.extend(header); local.extend(compressed)
+-            if info.flag_bits & 8:
+-                local.extend((b'PK\x07\x08' if signed else b'')+struct.pack('<III',selected_crc,selected_compressed,selected_size))
+-        if changed_info is None:
+-            _fail('main_part_missing_or_namespace')
+-        result = bytearray(local)
+-        for info, record in central:
+-            struct.pack_into('<I',record,42,offsets[info.header_offset])
+-            if info is changed_info:
+-                struct.pack_into('<III',record,16,selected_crc,selected_compressed,selected_size)
+-            result.extend(record)
+-        final = bytearray(data[end:])
+-        struct.pack_into('<II',final,12,len(result)-len(local),len(local))
+-        result.extend(final)
+-        if len(result) > MAX_BYTES:
+-            _fail('output_limit')
+-        return bytes(result)
++    try:
++        with zipfile.ZipFile(BytesIO(data)) as archive:
++            return rewrite_zip32_members(
++                data, archive.infolist(), {'word/document.xml': changed}, MAX_BYTES,
++            )
++    except ZipRewriteError as error:
++        raise WordProfileError(str(error)) from None
+ 
+ 
+ def edit_text(data, profile, spec, *, checkpoint=None):
+--- a/tools/scoped_zip.py
++++ b/tools/scoped_zip.py
+@@ -1,4 +1,4 @@
+-"""Bounded, exact reads of stored/deflated members from an in-memory ZIP."""
++"""Bounded member operations on in-memory ZIP archives."""
+ import struct
+ import zlib
+ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED
+@@ -18,6 +18,121 @@
+ 
+ class ZipMemberCRCError(ZipMemberDataError):
+     """The bounded payload does not match the member CRC."""
++
++
++class ZipRewriteError(ValueError):
++    """A finite refusal reason for a preserving ZIP32 rewrite."""
++
++
++def zip32_envelope(data):
++    """Locate the exact single-disk ZIP32 central directory and end record."""
++    end = data.rfind(b'PK\x05\x06', max(0, len(data) - 65557))
++    if not data.startswith(b'PK\x03\x04') or end < 0 or end + 22 > len(data):
++        raise ZipRewriteError('unsupported_zip_envelope')
++    disk, cd_disk, count, total, size, offset, comment = struct.unpack_from('<4H2IH', data, end + 4)
++    if (disk or cd_disk or count != total or not 0 < count < 65535
++            or offset + size != end or end + 22 + comment != len(data)
++            or data[offset:offset + 4] != b'PK\x01\x02'):
++        raise ZipRewriteError('unsupported_zip_envelope')
++    return offset, end, count
++
++
++def rewrite_zip32_members(data, infos, changes, max_bytes, *, require_zeroed_descriptor_fields=False):
++    """Replace selected payloads in a validated archive, preserving record order.
++
++    The caller supplies validated member metadata for the original bytes.
++    Keep the exact untouched local records and each descriptor's signature
++    form. Only selected payload CRC/sizes and displaced offsets are updated.
++    """
++    if len(data) > max_bytes or sum(map(len, changes.values())) > max_bytes:
++        raise ZipRewriteError('output_limit')
++    central_offset, end, count = zip32_envelope(data)
++    if count != len(infos):
++        raise ZipRewriteError('unsupported_zip_layout')
++    central = []
++    names = {}
++    cursor = central_offset
++    for info in infos:
++        if cursor + 46 > end or data[cursor:cursor + 4] != b'PK\x01\x02':
++            raise ZipRewriteError('unsupported_zip_layout')
++        name_size, extra_size, comment_size, disk = struct.unpack_from('<4H', data, cursor + 28)
++        name_end = cursor + 46 + name_size
++        stop = name_end + extra_size + comment_size
++        offset, = struct.unpack_from('<I', data, cursor + 42)
++        if stop > end or disk or offset != info.header_offset or offset in names:
++            raise ZipRewriteError('unsupported_zip_layout')
++        names[offset] = data[cursor + 46:name_end]
++        central.append((info, data[cursor:stop]))
++        cursor = stop
++    if cursor != end or not changes.keys() <= {info.filename for info in infos if not info.is_dir()}:
++        raise ZipRewriteError('unsupported_zip_layout')
++
++    local = bytearray()
++    offsets = {}
++    replacement_sizes = {}
++    ordered = sorted(infos, key=lambda info: info.header_offset)
++    if ordered[0].header_offset != 0:
++        raise ZipRewriteError('unsupported_zip_layout')
++    for index, info in enumerate(ordered):
++        begin = info.header_offset
++        boundary = ordered[index + 1].header_offset if index + 1 < len(ordered) else central_offset
++        if begin + 30 > boundary or data[begin:begin + 4] != b'PK\x03\x04':
++            raise ZipRewriteError('unsupported_zip_layout')
++        flags, method = struct.unpack_from('<HH', data, begin + 6)
++        name_size, extra_size = struct.unpack_from('<HH', data, begin + 26)
++        name_end = begin + 30 + name_size
++        payload_start = name_end + extra_size
++        payload_end = payload_start + info.compress_size
++        sizes = (info.CRC, info.compress_size, info.file_size)
++        if (payload_end > boundary or (flags, method) != (info.flag_bits, info.compress_type)
++                or data[begin + 30:name_end] != names[begin]
++                or method not in (ZIP_STORED, ZIP_DEFLATED)):
++            raise ZipRewriteError('unsupported_zip_layout')
++        descriptor_prefix = b''
++        if flags & 8:
++            descriptor = data[payload_end:boundary]
++            if len(descriptor) == 16:
++                descriptor_prefix = b'PK\x07\x08'
++            if descriptor != descriptor_prefix + struct.pack('<III', *sizes):
++                raise ZipRewriteError('unsupported_zip_descriptor')
++            if require_zeroed_descriptor_fields and data[begin + 14:begin + 26] != b'\0' * 12:
++                raise ZipRewriteError('unsupported_zip_layout')
++        elif payload_end != boundary:
++            raise ZipRewriteError('unsupported_zip_layout')
++        offsets[begin] = len(local)
++        if info.filename not in changes:
++            local.extend(data[begin:boundary])
++            continue
++
++        payload = changes[info.filename]
++        compressed = payload
++        if method == ZIP_DEFLATED:
++            level = {0: 6, 2: 9, 4: 3, 6: 1}[flags & 6]
++            compressor = zlib.compressobj(level, zlib.DEFLATED, -15)
++            compressed = compressor.compress(payload) + compressor.flush()
++        updated_sizes = (zlib.crc32(payload), len(compressed), len(payload))
++        replacement_sizes[info.filename] = updated_sizes
++        header = bytearray(data[begin:payload_start])
++        if not flags & 8:
++            struct.pack_into('<III', header, 14, *updated_sizes)
++        local.extend(header)
++        local.extend(compressed)
++        if flags & 8:
++            local.extend(descriptor_prefix + struct.pack('<III', *updated_sizes))
++
++    new_central_offset = len(local)
++    for info, original_record in central:
++        record = bytearray(original_record)
++        struct.pack_into('<I', record, 42, offsets[info.header_offset])
++        if info.filename in replacement_sizes:
++            struct.pack_into('<III', record, 16, *replacement_sizes[info.filename])
++        local.extend(record)
++    final = bytearray(data[end:])
++    struct.pack_into('<I', final, 16, new_central_offset)
++    local.extend(final)
++    if len(local) > max_bytes:
++        raise ZipRewriteError('output_limit')
++    return bytes(local)
+ 
+ 
+ def read_zip_member(archive, data, info, max_bytes):
