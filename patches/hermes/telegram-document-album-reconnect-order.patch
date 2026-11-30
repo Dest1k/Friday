@@ -1,0 +1,399 @@
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -3853,6 +3853,7 @@
+                 getattr(self, "_polling_error_task", None), getattr(self, "_polling_progress_verifier_task", None),
+                 # Hold-queue redispatch must be cancellable+awaitable on teardown too.
+                 getattr(self, "_held_inbound_redispatch_task", None),
++                *getattr(self, "_held_album_dispatch_tasks", ()),
+            ],
+             current_task)
+         awaitable_tasks = [t for t in pending_tasks if asyncio.isfuture(t) or asyncio.iscoroutine(t)]
+@@ -7596,7 +7597,7 @@
+                 await wait_for_earlier_photo_batches(self, pending[key])
+             if album_position is not None and tasks.get(key) is current_task and key in pending:
+                 from .telegram_ingress import wait_for_earlier_document_album_members
+-                await wait_for_earlier_document_album_members(self, album_position)
++                await wait_for_earlier_document_album_members(self, album_position[:2])
+             if where == "photo":
+                 dispatching_photos = getattr(self, "_dispatching_photos", None)
+                 if dispatching_photos:
+@@ -7615,6 +7616,12 @@
+                 self._hold_inbound_event(event, where=f"{where}-flush")
+                 event = None
+                 return
++            if album_position is not None:
++                from .telegram_ingress import earlier_held_album_member
++                if earlier_held_album_member(self, album_position[:2]):
++                    self._hold_inbound_event(event, where="album-predecessor-held")
++                    event = None
++                    return
+             if log_fn is not None:
+                 log_fn(event)
+             if where == "photo" and current_task is not None:
+--- a/plugins/platforms/telegram/telegram_ingress.py
++++ b/plugins/platforms/telegram/telegram_ingress.py
+@@ -3,6 +3,7 @@
+ 
+ import asyncio
+ from copy import copy
++from itertools import chain
+ import math
+ 
+ _ORIGINAL_MESSAGE_SEPARATOR = ":message:"
+@@ -135,9 +136,23 @@
+             return
+ 
+ 
+-async def wait_for_earlier_document_album_members(adapter, position) -> None:
++def earlier_held_album_member(adapter, order) -> bool:
++    """Check both the hold queue and the batch already taken by its drain."""
++    album, update_id = order
++    held = getattr(adapter, "_held_inbound_events", None) or ()
++    replaying = getattr(adapter, "_redispatching_album_events", {})
++    for event in chain(held, replaying.values()):
++        earlier = getattr(event, "_telegram_album_order", None)
++        if earlier is not None and earlier[0] == album and earlier[1] < update_id:
++            handoff = getattr(event, "_gateway_handoff", None)
++            if not event._gateway_accepted and (handoff is None or not handoff.done()):
++                return True
++    return False
++
++
++async def wait_for_earlier_document_album_members(adapter, order) -> None:
+     """Wait for earlier members' handoffs, independently of their reply acknowledgements."""
+-    album, update_id, _ = position
++    album, update_id = order
+     while not adapter._should_drop_delayed_delivery():
+         predecessors = []
+         for task in adapter._media_group_tasks.values():
+@@ -161,14 +176,17 @@
+     from gateway.platforms.event import MessageType
+     from gateway.run_plugin_commands import should_dispatch_inline
+ 
+-    if adapter._should_drop_delayed_delivery():
+-        adapter._hold_inbound_event(event, where="media-group-enqueue")
+-        return
+-    album = None
+     key = media_group_id
+     if _original_event(adapter, event):
+         album = f"{adapter._event_session_key(event)}:album:{media_group_id}"
+         key = _per_event_key(album, event)
++        if (event.message_type == MessageType.DOCUMENT and type(event.platform_update_id) is int
++                and not should_dispatch_inline(copy(event))):
++            # Scheduling only. The original SDK message remains the source of provenance.
++            event._telegram_album_order = (album, event.platform_update_id)
++    if adapter._should_drop_delayed_delivery():
++        adapter._hold_inbound_event(event, where="media-group-enqueue")
++        return
+     adapter._merge_into_pending(adapter._media_group_events, key, event)
+     adapter._accept_update()
+     prior_task = adapter._media_group_tasks.get(key)
+@@ -176,11 +194,10 @@
+         prior_task.cancel()
+     task = asyncio.create_task(adapter._flush_media_group_event(key))
+     adapter._media_group_tasks[key] = task
+-    member = adapter._media_group_events[key]
+-    if (album is not None and member.message_type == MessageType.DOCUMENT
+-            and type(member.platform_update_id) is int and not should_dispatch_inline(copy(member))):
++    order = getattr(adapter._media_group_events[key], "_telegram_album_order", None)
++    if order is not None:
+         handoff = asyncio.get_running_loop().create_future()
+-        task._telegram_album_position = (album, member.platform_update_id, handoff)
++        task._telegram_album_position = (*order, handoff)
+         task.add_done_callback(_settle_unclaimed_member)
+ 
+ 
+--- a/plugins/platforms/telegram/telegram_held_inbound.py
++++ b/plugins/platforms/telegram/telegram_held_inbound.py
+@@ -16,6 +16,19 @@
+ 
+ logger = logging.getLogger("plugins.platforms.telegram.adapter")
+ _CAPACITY_DROP_COPY = "Запрос снят с очереди из-за переполнения."
++
++
++def _order_held_album_members(events):
++    """Sort members of the same album in their existing slots; keep other FIFO slots intact."""
++    slots = {}
++    for index, event in enumerate(events):
++        order = getattr(event, "_telegram_album_order", None)
++        if order is not None:
++            slots.setdefault(order[0], []).append((index, order[1], event))
++    for members in slots.values():
++        ordered = sorted(members, key=lambda member: member[1])
++        for (index, _, _), (_, _, event) in zip(members, ordered):
++            events[index] = event
+ 
+ 
+ @dataclass
+@@ -274,6 +287,41 @@
+         for rest in events[idx:]:
+             self._hold_inbound_event(rest, where=where, schedule=False)
+ 
++    async def _dispatch_held_album_member(self, event: MessageEvent, handoff: asyncio.Future) -> bool:
++        """Release at handoff; return False if disconnect fenced the child before dispatch."""
++        tasks = getattr(self, "_held_album_dispatch_tasks", None)
++        if tasks is None:
++            self._held_album_dispatch_tasks = tasks = set()
++
++        async def dispatch():
++            if self._is_permanent_fatal() or self._should_drop_delayed_delivery():
++                return False
++            await self.handle_message(event)
++            return True
++
++        task = asyncio.create_task(dispatch())
++
++        def retire(done):
++            tasks.discard(done)
++            if getattr(event, "_gateway_handoff", None) is handoff:
++                del event._gateway_handoff
++            if not done.cancelled():
++                error = done.exception()
++                if handoff.done() and error is not None:
++                    logger.warning("[Telegram] Held album response failed after handoff (%s)", type(error).__name__)
++
++        task.add_done_callback(retire)
++        try:
++            await asyncio.wait((task, handoff), return_when=asyncio.FIRST_COMPLETED)
++            if handoff.done():
++                if not task.done():
++                    tasks.add(task)  # The drain owned the task until this transfer.
++                return True
++            return await task
++        except asyncio.CancelledError:
++            await cancel_task(task)
++            raise
++
+     async def _redispatch_held_inbound(self, prior: Optional[asyncio.Task] = None) -> None:
+         """Drain the hold queue after reconnect or a connected-path hold; ``prior`` (previous
+         redispatch task) is cancelled+awaited here so ``_mark_connected`` stays synchronous."""
+@@ -289,8 +337,13 @@
+         if not held:
+             return
+         # Take ownership atomically; concurrent holds append to the fresh list for a follow-up.
++        from .telegram_ingress import earlier_held_album_member, wait_for_earlier_document_album_members
++
+         events = list(held)
+         held.clear()
++        _order_held_album_members(events)
++        album_events = {id(event): event for event in events if getattr(event, "_telegram_album_order", None) is not None}
++        self._redispatching_album_events = album_events
+         logger.warning("[Telegram] Redispatching %d held inbound message(s)", len(events))
+         allow_followup_schedule = True
+         try:
+@@ -298,20 +351,42 @@
+                 if self._is_permanent_fatal() or self._should_drop_delayed_delivery():
+                     self._rehold_from(events, idx, "redispatch-interrupted")
+                     return
++                handoff = None
+                 try:
+-                    await self.handle_message(event)
++                    order = getattr(event, "_telegram_album_order", None)
++                    if order is not None:
++                        await wait_for_earlier_document_album_members(self, order)
++                        if self._is_permanent_fatal() or self._should_drop_delayed_delivery():
++                            self._rehold_from(events, idx, "redispatch-interrupted")
++                            return
++                        if earlier_held_album_member(self, order):
++                            # An earlier live timer was cancelled into the fresh hold queue.
++                            self._hold_inbound_event(event, where="album-predecessor-held", schedule=False)
++                            continue
++                        handoff = asyncio.get_running_loop().create_future()
++                        event._gateway_handoff = handoff
++                        if not await self._dispatch_held_album_member(event, handoff):
++                            self._rehold_from(events, idx, "redispatch-interrupted")
++                            return
++                    else:
++                        await self.handle_message(event)
+                 except asyncio.CancelledError:
+-                    self._rehold_from(events, idx, "redispatch-cancelled")
++                    settled = handoff is not None and (handoff.done() or event._gateway_accepted)
++                    self._rehold_from(events, idx + 1 if settled else idx, "redispatch-cancelled")
+                     raise
+                 except Exception:
+-                    # Retryable failure: re-hold but do NOT reschedule now (a poison event would
+-                    # tight-loop); the next mark_connected/live hold drains.
++                    # Retryable failure: retain the unclaimed suffix and wait for a fresh trigger.
+                     logger.exception(
+                         "[Telegram] Failed to redispatch held inbound (%d chars); re-holding", len(getattr(event, "text", None) or ""))
+-                    self._rehold_from(events, idx, "redispatch-failed")
++                    settled = handoff is not None and (handoff.done() or event._gateway_accepted)
++                    self._rehold_from(events, idx + 1 if settled else idx, "redispatch-failed")
+                     allow_followup_schedule = False
+                     return
++                finally:
++                    album_events.pop(id(event), None)
+         finally:
++            if getattr(self, "_redispatching_album_events", None) is album_events:
++                self._redispatching_album_events = {}
+             # Events that arrived mid-drain while still connected need another pass.
+             if (
+                 allow_followup_schedule
+--- a/tests/gateway/test_telegram_text_batching.py
++++ b/tests/gateway/test_telegram_text_batching.py
+@@ -202,7 +202,7 @@
+         from plugins.platforms.telegram.update_admission import _Claim
+ 
+         old, new = _make_adapter(), _make_adapter()
+-        old._update_admission = ContextVar("claim", default=_Claim("1:1", None))
++        old._update_admission = ContextVar("claim", default=_Claim("1:1", dispatch_task=None, lease=None))
+         old._mark_disconnected()
+         new.adopt_held_inbound(old)
+         old._pending_text_batches["k"] = _make_event("late-salvage")
+@@ -531,3 +531,156 @@
+         await adapter._redispatch_held_inbound()
+         held_texts = [e.text for e in adapter._held_inbound_events]
+         assert held_texts == ["boom", "after"]
++
++
++    @pytest.mark.asyncio
++    async def test_document_album_reconnect_orders_original_slots_only(self):
++        adapter = _make_adapter()
++        earlier = _make_event("earlier")
++        earlier._telegram_album_order = ("first-album", 9)
++        later = _make_event("later")
++        later._telegram_album_order = ("first-album", 10)
++        other = _make_event("other topic")
++        other._telegram_album_order = ("second-album", 3)
++        control = _make_event("/stop")
++        adapter._held_inbound_events = [later, control, earlier, other]
++        await adapter._redispatch_held_inbound()
++        assert [call.args[0] for call in adapter.handle_message.await_args_list] == [earlier, control, later, other]
++        assert adapter._held_inbound_events == []
++
++    @pytest.mark.asyncio
++    async def test_unclaimed_album_replay_precedes_later_live_flush(self, monkeypatch):
++        from plugins.platforms.telegram import telegram_ingress
++
++        adapter = _make_adapter()
++        monkeypatch.setattr(telegram_ingress, "_original_event", lambda *_: True)
++        monkeypatch.setattr(adapter, "_event_session_key", lambda _event: "fixture")
++        monkeypatch.setattr(adapter, "MEDIA_GROUP_WAIT_SECONDS", 0)
++        older = _make_event("older")
++        older.message_type = MessageType.DOCUMENT
++        older.platform_update_id = 9
++        older._telegram_album_order = ("fixture:album:album", 9)
++        younger = _make_event("younger")
++        younger.message_type = MessageType.DOCUMENT
++        younger.platform_update_id = 10
++        younger.message_id = "702"
++        entered = asyncio.Event()
++        release = asyncio.Event()
++        younger_seen = asyncio.Event()
++        seen = []
++
++        async def handle(event):
++            seen.append(event)
++            if event is older:
++                entered.set()
++                await release.wait()
++            else:
++                younger_seen.set()
++
++        adapter.handle_message = handle
++        adapter._held_inbound_events = [older]
++        adapter._schedule_held_inbound_redispatch()
++        try:
++            async with asyncio.timeout(3):
++                await entered.wait()
++                assert adapter._held_inbound_events == []
++                await adapter._queue_media_group_event("album", younger)
++                await next(iter(adapter._media_group_tasks.values()))
++                assert seen == [older]
++                assert adapter._held_inbound_events == [younger]
++                release.set()
++                await younger_seen.wait()
++                await adapter._held_inbound_redispatch_task
++            assert seen == [older, younger]
++        finally:
++            release.set()
++            adapter._mark_disconnected()
++            await adapter._cancel_pending_delivery_tasks()
++
++    @pytest.mark.asyncio
++    @pytest.mark.parametrize("accepted", [False, True])
++    async def test_album_reconnect_cancels_owned_ack_without_replaying_claimed_member(self, accepted):
++        from gateway.platforms.event import finish_gateway_handoff
++
++        adapter = _make_adapter()
++        earlier = _make_event("first document")
++        earlier._telegram_album_order = ("album", 9)
++        later = _make_event("next document")
++        later._telegram_album_order = ("album", 10)
++        entered = asyncio.Event()
++        later_seen = asyncio.Event()
++        block_ack = asyncio.Event()
++        attempts = []
++
++        async def handle(event):
++            attempts.append(event)
++            if event is earlier:
++                if accepted:
++                    event._gateway_accepted = True
++                    finish_gateway_handoff(event, True)
++                entered.set()
++                await block_ack.wait()
++            else:
++                event._gateway_accepted = True
++                finish_gateway_handoff(event, True)
++                later_seen.set()
++
++        adapter.handle_message = handle
++        adapter._held_inbound_events = [earlier, later]
++        adapter._schedule_held_inbound_redispatch()
++        try:
++            async with asyncio.timeout(3):
++                await entered.wait()
++                if accepted:
++                    await later_seen.wait()
++                    assert not block_ack.is_set()
++                else:
++                    assert not later_seen.is_set()
++                adapter._mark_disconnected()
++                await adapter._cancel_pending_delivery_tasks()
++            assert attempts == ([earlier, later] if accepted else [earlier])
++            assert adapter._held_inbound_events == ([] if accepted else [earlier, later])
++            assert not adapter._held_album_dispatch_tasks
++        finally:
++            block_ack.set()
++            adapter._mark_disconnected()
++            await adapter._cancel_pending_delivery_tasks()
++
++    @pytest.mark.asyncio
++    async def test_album_reconnect_rechecks_disconnect_before_entering_gateway(self):
++        adapter = _make_adapter()
++        earlier = _make_event("earlier")
++        earlier._telegram_album_order = ("album", 9)
++        later = _make_event("later")
++        later._telegram_album_order = ("album", 10)
++        adapter._held_inbound_events = [earlier, later]
++        asyncio.get_running_loop().call_soon(adapter._mark_disconnected)
++        await adapter._redispatch_held_inbound()
++        adapter.handle_message.assert_not_called()
++        assert adapter._held_inbound_events == [earlier, later]
++        assert not adapter._held_album_dispatch_tasks
++
++    @pytest.mark.asyncio
++    async def test_album_reconnect_continues_after_error_on_owned_ack(self):
++        from gateway.platforms.event import finish_gateway_handoff
++
++        adapter = _make_adapter()
++        first = _make_event("first")
++        first._telegram_album_order = ("album", 9)
++        next_doc = _make_event("next")
++        next_doc._telegram_album_order = ("album", 10)
++        seen = []
++
++        async def handle(event):
++            seen.append(event)
++            event._gateway_accepted = True
++            finish_gateway_handoff(event, True)
++            if event is first:
++                raise RuntimeError("ack failed")
++
++        adapter.handle_message = handle
++        adapter._held_inbound_events = [first, next_doc]
++        await adapter._redispatch_held_inbound()
++        assert seen == [first, next_doc]
++        assert not adapter._held_inbound_events
++        assert not adapter._held_album_dispatch_tasks
