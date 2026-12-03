@@ -1,0 +1,763 @@
+"""Offline installer checks using only protected, synthetic pytest roots."""
+
+import copy
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+
+import pytest
+
+from scripts import friday_release as release
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = 'friday.release-offline.v1'
+PLUGIN = 'friday-fixture'
+_FLOCK = fcntl.flock
+LAYOUT = {
+    'native_receipt_sha256': 'metadata/native-receipt.json',
+    'project_sha256': 'metadata/project.json',
+    'runtime_lock_sha256': 'metadata/runtime-lock.json',
+    'stamp_sha256': 'hermes-agent/install-stamp.json',
+    'source_receipt_sha256': 'hermes-agent.source.json',
+    'declaration_sha256': 'metadata/data-format.json',
+    'compatibility_sha256': 'metadata/compatibility.json',
+}
+
+
+def _sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _mkdir(path):
+    path.mkdir(mode=0o700)
+    path.chmod(0o700)
+    return path
+
+
+def _write(path, raw):
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return path
+
+
+def _write_json(path, value):
+    return _write(path, release.encoded(value))
+
+
+def _read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def _inventory(path):
+    entries = []
+    for member in sorted(path.rglob('*')):
+        if member.parent == path and member.name in ('MANIFEST.json', 'ADMISSION.json'):
+            continue
+        mode = stat.S_IMODE(member.stat().st_mode)
+        row = {'path': member.relative_to(path).as_posix(), 'mode': mode}
+        if member.is_dir():
+            row['kind'] = 'dir'
+        else:
+            raw = member.read_bytes()
+            row.update(kind='file', size=len(raw), sha256=_sha(raw))
+        entries.append(row)
+    return sorted(entries, key=lambda row: row['path'])
+
+
+def _anchor(path):
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _tree(path):
+    """Record occupied names, bytes and object identities, ignoring read atime."""
+    if not path.exists():
+        return None
+    result = {'.': _anchor(path)}
+    for member in path.rglob('*'):
+        info = _anchor(member)
+        data = _sha(member.read_bytes()) if stat.S_ISREG(info[2]) else None
+        result[member.relative_to(path).as_posix()] = (info, data)
+    return result
+
+
+def _restamp(path, release_id, seed, *, declared=True):
+    provenance = {
+        'source_commit': hashlib.sha1(f'commit:{seed}'.encode()).hexdigest(),
+        'source_tree': hashlib.sha1(f'tree:{seed}'.encode()).hexdigest(),
+        'variant': 'offline-fixture',
+    }
+    for key, name in LAYOUT.items():
+        member = path / name
+        provenance[key] = _sha(member.read_bytes()) if member.exists() else None
+    assert (provenance['declaration_sha256'] is not None) is declared
+    allocation = {'kind': 'friday.product.release-allocation.v1', 'product': 'friday',
+                  'release_id': release_id, 'allocator': 'pytest-fixture'}
+    manifest = {'kind': 'friday.product.release-manifest.v1', 'product': 'friday',
+                'release_id': release_id, 'allocation_sha256': _sha(release.encoded(allocation)),
+                'provenance': provenance, 'managed_plugins': [PLUGIN], 'entries': _inventory(path)}
+    manifest_sha = _sha(_write_json(path / 'MANIFEST.json', manifest).read_bytes())
+    admission = {'kind': 'friday.product.release-admission.v1', 'product': 'friday',
+                 'release_id': release_id, 'manifest_sha256': manifest_sha, 'allocation': allocation,
+                 'provenance_sha256': _sha(release.encoded(provenance))}
+    admission_sha = _sha(_write_json(path / 'ADMISSION.json', admission).read_bytes())
+    return (release_id, manifest_sha, admission_sha)
+
+
+def _artifact(incoming, name, release_id, seed, *, declared=True):
+    path = _mkdir(incoming / name)
+    _mkdir(path / 'hermes-agent')
+    _mkdir(path / 'hermes-agent/empty-fixture-dir')
+    _mkdir(path / 'plugins')
+    _mkdir(path / 'plugins' / PLUGIN)
+    _mkdir(path / 'metadata')
+    _write(path / 'hermes-agent/native.txt', f'native-{seed}'.encode())
+    _write(path / 'plugins' / PLUGIN / 'plugin.txt', f'plugin-{seed}'.encode())
+    for key, name in LAYOUT.items():
+        if declared or key not in ('declaration_sha256', 'compatibility_sha256'):
+            _write_json(path / name, {'fixture': seed, 'role': key, 'release_id': release_id})
+    return path, _restamp(path, release_id, seed, declared=declared)
+
+
+def _add(path, store, pins, *, authorized=True):
+    parent_fd = release.dirfd(path.parent)
+    try:
+        store_fd = release.dirfd(store)
+        try:
+            auth = release._FixtureReleaseApproval(*pins) if authorized else {'pins': pins}
+            return release.add_artifact(parent_fd, path.name, store_fd, *pins, auth)
+        finally:
+            os.close(store_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _verify(store, pins):
+    store_fd = release.dirfd(store)
+    try:
+        return release.verify_artifact(store_fd, pins[0], *pins)
+    finally:
+        os.close(store_fd)
+
+
+@pytest.fixture
+def layout(tmp_path):
+    parent = _mkdir(tmp_path / 'fixture-private')
+    incoming = _mkdir(parent / 'incoming')
+    store = _mkdir(parent / 'store')
+    journal = _mkdir(parent / 'journal')
+    _mkdir(journal / 'operations')
+    _write(journal / 'admission.lock', b'')
+    _write(journal / 'writer.lock', b'')
+    install = _mkdir(parent / 'install-parent')
+    return incoming, store, journal, install / 'H'
+
+
+def test_store_two_allocated_releases_and_exact_no_replace(layout):
+    incoming, store, _, _ = layout
+    first, first_pins = _artifact(incoming, 'incoming-first', 'fixture-r07', 'first')
+    second, second_pins = _artifact(incoming, 'incoming-second', 'fixture-q81', 'second', declared=False)
+    _add(first, store, first_pins)
+    _add(second, store, second_pins)
+    for source, pins in ((first, first_pins), (second, second_pins)):
+        _verify(store, pins)
+        installed = store / pins[0]
+        assert _inventory(installed) == _inventory(source)
+        for name in ('MANIFEST.json', 'ADMISSION.json'):
+            assert (installed / name).read_bytes() == (source / name).read_bytes()
+    old = _tree(store)
+    _add(first, store, first_pins)
+    assert _tree(store) == old
+    conflict, conflict_pins = _artifact(incoming, 'incoming-conflict', first_pins[0], 'another')
+    with pytest.raises(release.ReleaseError):
+        _add(conflict, store, conflict_pins)
+    assert _tree(store) == old
+
+
+def test_store_requires_nonserialized_exact_approval(layout):
+    incoming, store, _, _ = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    old = _tree(store)
+    with pytest.raises(release.ReleaseError):
+        _add(path, store, pins, authorized=False)
+    assert _tree(store) == old
+
+
+@pytest.mark.parametrize('defect', ('extra', 'bytes', 'mode', 'symlink', 'hardlink', 'fifo',
+                                    'duplicate_manifest_key', 'allocation_join'))
+def test_store_rejects_bad_roster_or_detached_join(layout, defect):
+    incoming, store, _, _ = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    victim = path / 'hermes-agent/native.txt'
+    release_id, manifest_sha, admission_sha = pins
+    if defect == 'extra':
+        _write(path / 'metadata/unclaimed.txt', b'not on the admitted roster')
+    elif defect == 'bytes':
+        _write(victim, b'native-other')  # Same length, different hash.
+    elif defect == 'mode':
+        victim.chmod(0o700)
+    elif defect == 'symlink':
+        outside = _write(incoming / 'external.txt', victim.read_bytes())
+        victim.unlink()
+        victim.symlink_to(outside)
+    elif defect == 'hardlink':
+        outside = _write(incoming / 'external.txt', victim.read_bytes())
+        victim.unlink()
+        os.link(outside, victim)
+    elif defect == 'fifo':
+        victim.unlink()
+        os.mkfifo(victim, 0o600)
+    elif defect == 'duplicate_manifest_key':
+        manifest_path = path / 'MANIFEST.json'
+        raw = manifest_path.read_bytes()
+        raw = raw.replace(b'{', b'{"product":"friday",', 1)
+        manifest_sha = _sha(_write(manifest_path, raw).read_bytes())
+        admission_path = path / 'ADMISSION.json'
+        admission = _read_json(admission_path)
+        admission['manifest_sha256'] = manifest_sha
+        admission_sha = _sha(_write_json(admission_path, admission).read_bytes())
+    elif defect == 'allocation_join':
+        admission_path = path / 'ADMISSION.json'
+        admission = _read_json(admission_path)
+        admission['allocation']['allocator'] = 'wrong-fixture-allocator'
+        admission_sha = _sha(_write_json(admission_path, admission).read_bytes())
+    with pytest.raises(release.ReleaseError):
+        _add(path, store, (release_id, manifest_sha, admission_sha))
+    assert list(store.iterdir()) == []
+
+
+def test_verify_rejects_stored_content_drift(layout):
+    incoming, store, _, _ = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    _write(store / pins[0] / 'hermes-agent/native.txt', b'native-other')
+    drift = _tree(store)
+    with pytest.raises(release.ReleaseError):
+        _verify(store, pins)
+    assert _tree(store) == drift
+
+
+def test_verify_requires_exact_detached_admission_pin(layout):
+    incoming, store, _, _ = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    _verify(store, pins)
+    before = _tree(store)
+    with pytest.raises(release.ReleaseError):
+        _verify(store, (pins[0], pins[1], None))
+    assert _tree(store) == before
+
+
+@pytest.fixture
+def cold_entry(tmp_path):
+    checkout = _mkdir(tmp_path / 'cold-source')
+    scripts = _mkdir(checkout / 'scripts')
+    for name in ('friday_install.py', 'friday_release.py', '__init__.py'):
+        source = ROOT / 'scripts' / name
+        if source.is_file():
+            _write(scripts / name, source.read_bytes())
+    return scripts / 'friday_install.py'
+
+
+def _dispatch(entry, phase, input_path, *, no_bytecode=True):
+    prefix = [sys.executable, '-I']
+    if no_bytecode:
+        prefix.append('-B')
+    return subprocess.run([*prefix, str(entry), phase, '--input', str(input_path)],
+                          cwd=entry.parent.parent, capture_output=True, text=True, timeout=15)
+
+
+def test_cold_cli_is_read_only_without_bytecode_or_private_error(layout, cold_entry):
+    incoming, store, journal, home = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    fields = {'schema': SCHEMA, 'store': str(store), 'release_id': pins[0],
+              'manifest_sha256': pins[1], 'admission_sha256': pins[2]}
+    input_path = _write_json(incoming / 'verify.json', fields)
+    status_path = _write_json(incoming / 'status.json', {'schema': SCHEMA, 'home': str(home),
+                              'store': str(store), 'journal': str(journal), 'op': 'fixture-missing-op'})
+    broken = _write_json(incoming / 'bad.json', dict(fields, store=str(incoming / 'PRIVATE_FILENAME')))
+    before = (_tree(home.parent.parent), _tree(cold_entry.parent.parent))
+
+    verified = _dispatch(cold_entry, 'release-verify', input_path)
+    assert verified.returncode == 0, verified.stderr
+    assert json.loads(verified.stdout)['state'] == 'VERIFIED_FILE_ONLY'
+    assert not verified.stderr
+
+    status = _dispatch(cold_entry, 'release-status', status_path)
+    assert status.returncode == 2
+    assert json.loads(status.stderr)['state'] == 'HOLD_UNKNOWN'
+    assert not status.stdout
+
+    absent = _dispatch(cold_entry, 'release-verify', broken)
+    assert absent.returncode == 2
+    assert 'PRIVATE_FILENAME' not in absent.stderr + absent.stdout
+    assert str(incoming) not in absent.stderr + absent.stdout
+    assert 'Traceback' not in absent.stderr + absent.stdout
+
+    unguarded = _dispatch(cold_entry, 'release-verify', input_path, no_bytecode=False)
+    assert unguarded.returncode == 2
+    assert 'release_no_bytecode_required' in unguarded.stderr
+    assert (_tree(home.parent.parent), _tree(cold_entry.parent.parent)) == before
+
+
+@pytest.mark.parametrize('phase', ('release-add', 'release-install', 'release-update'))
+def test_effectful_cli_phases_have_no_fixture_authority(layout, cold_entry, phase):
+    incoming, _, _, home = layout
+    input_path = _write_json(incoming / 'unbound.json', {'schema': SCHEMA})
+    before = _tree(home.parent.parent)
+    result = _dispatch(cold_entry, phase, input_path)
+    assert result.returncode == 2
+    assert 'OFFLINE_ADMISSION_UNBOUND' in result.stderr
+    assert not result.stdout
+    assert _tree(home.parent.parent) == before
+
+
+def _hold(layout):
+    _, store, journal, home = layout
+    return release.Lease(home, store, journal)
+
+
+def _request(lease, pins, *, mode='FRESH_INSTALL', op='fixture-attempt'):
+    return {'op': op, 'instance': 'fixture-instance', 'mode': mode, 'release_id': pins[0],
+            'manifest_sha256': pins[1], 'admission_sha256': pins[2],
+            'preimage': release.preimage(lease, [PLUGIN])}
+
+
+def _operation(journal, op):
+    return journal / 'operations' / op
+
+
+def _journal(journal, op):
+    return [_read_json(record) for record in sorted(_operation(journal, op).glob('[0-9]*.json'))]
+
+
+def _events(journal, op):
+    return [record['event'] for record in _journal(journal, op)]
+
+
+def _assert_exclusive(path):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        with pytest.raises(BlockingIOError):
+            _FLOCK(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
+class _Evidence(release._FixtureEvidence):
+    """Credential-free test double. No stopped backup, P0 or IC2 is created."""
+
+    def __init__(self, journal, source=None, *, source_kind='TYPED_INSTALL', alter=None):
+        self.journal = journal
+        self.pins = source
+        self.source_kind = source_kind
+        self.alter = alter
+        self.approvals = []
+        self.observed = []
+        self.targets = []
+        self.preseal = []
+        self.point = None
+        self.op = None
+
+    def approve(self, phase, challenge):
+        events = _events(self.journal, self.op)
+        self.approvals.append((phase, copy.deepcopy(challenge), events))
+        _assert_exclusive(self.journal / 'admission.lock')
+        if phase in ('copy', 'seal', 'admit') and self.pins is not None:
+            assert 'STOPPED_SOURCE' in events
+            _assert_exclusive(self.journal / 'writer.lock')
+        return self.alter(phase, copy.deepcopy(challenge)) if self.alter else challenge
+
+    def source(self, observation):
+        assert self.pins is not None, 'fresh install must not ask about a source'
+        release_id, manifest_sha, declaration_sha = self.pins
+        self.observed.append(copy.deepcopy(observation))
+        _assert_exclusive(self.journal / 'admission.lock')
+        _assert_exclusive(self.journal / 'writer.lock')
+        answer = {'kind': self.source_kind, 'release_id': release_id, 'manifest_sha256': manifest_sha,
+                  'declaration_sha256': declaration_sha, 'current_generation': 'fixture-source-generation',
+                  'historical_generation': None, 'historical_generation_discovered': False,
+                  'writer_roster': ['fixture-writer']}
+        return self.alter('source', answer) if self.alter else answer
+
+    def target(self, challenge):
+        assert self.pins is not None, 'fresh install must not ask about a qualified target generation'
+        self.targets.append(copy.deepcopy(challenge))
+        return {'kind': 'QUALIFIED_TARGET_DECLARATION', 'release_id': challenge['release_id'],
+                'manifest_sha256': challenge['manifest_sha256'],
+                'declaration_sha256': challenge['declaration_sha256'],
+                'generation': 'fixture-target-generation'}
+
+    def custody(self, preseal):
+        assert self.pins is not None, 'fresh install must not request recovery custody'
+        assert 'STOPPED_SOURCE' in _events(self.journal, self.op)
+        _assert_exclusive(self.journal / 'admission.lock')
+        _assert_exclusive(self.journal / 'writer.lock')
+        self.preseal.append(copy.deepcopy(preseal))
+        self.point = {'recovery_point_id': 'fixture-recovery-point', 'cut_id': preseal['cut_id']}
+        for field in ('payload_manifest', 'manifest', 'archive', 'seal'):
+            self.point[f'{field}_sha256'] = _sha(f'fixture-point:{field}'.encode())
+        answer = {'p0_point': copy.deepcopy(self.point), 'edge': {'source_generation': 'fixture-source-generation',
+                  'target_generation': 'fixture-target-generation'}}
+        return self.alter('custody', answer) if self.alter else answer
+
+
+def _run(lease, request, evidence, *, fault=None):
+    evidence.op = request['op']
+    return release.execute(lease, request, evidence, fault=fault)
+
+
+def _source_pins(path, pins):
+    return pins[0], pins[1], _sha((path / LAYOUT['declaration_sha256']).read_bytes())
+
+
+def _place_legacy(home, payload):
+    _mkdir(home)
+    shutil.copytree(payload / 'hermes-agent', home / 'hermes-agent')
+    shutil.copytree(payload / 'plugins', home / 'plugins')
+    shutil.copy2(payload / 'hermes-agent.source.json', home / 'hermes-agent.source.json')
+    _write_json(home / 'FRIDAY-INSTALL.json', {'fixture_marker': 'legacy-evidence-only'})
+
+
+def _fresh(layout, pins, op='fixture-fresh'):
+    _, _, journal, _ = layout
+    evidence = _Evidence(journal)
+    with _hold(layout) as lease:
+        result = _run(lease, _request(lease, pins, op=op), evidence)
+        assert result['state'] == release.status(lease, op)['state'] == 'FILE_COMMITTED'
+    assert not evidence.observed and not evidence.targets and not evidence.preseal
+    return result
+
+
+def test_fresh_commit_uses_empty_admission_and_terminal_exact_readback(layout, cold_entry):
+    incoming, store, journal, home = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    op = 'fixture-fresh'
+    _fresh(layout, pins, op)
+
+    events = _events(journal, op)
+    assert events[0] == 'LIFECYCLE_INTENT'
+    assert events[1] == 'PREPLACEMENT_INTENT'
+    assert events[-2:] == ['COMMIT_COMPLETE', 'FINAL_READBACK']
+    assert not any(event.startswith(('STOP_', 'P0_', 'START_PERMIT_')) for event in events)
+    assert not (journal / 'start.permit').exists()
+    assert not (home / 'FRIDAY-INSTALL.json').exists()
+    assert not (home / f'.friday-retained-{op}').exists()
+    assert (home / 'hermes-agent/native.txt').read_bytes() == b'native-first'
+    assert (home / 'hermes-agent/empty-fixture-dir').is_dir()
+    assert (home / 'plugins' / PLUGIN / 'plugin.txt').read_bytes() == b'plugin-first'
+    assert (home / 'hermes-agent.source.json').read_bytes() == (path / 'hermes-agent.source.json').read_bytes()
+
+    attempt = _operation(journal, op)
+    receipt_raw = (attempt / 'receipt.json').read_bytes()
+    seal_raw = (attempt / 'seal.json').read_bytes()
+    assert pins[1].encode() in receipt_raw
+    assert _sha(receipt_raw).encode() in seal_raw
+    records = sorted(attempt.glob('[0-9]*.json'))
+    terminal, after = [item.read_bytes() for item in records[-2:]]
+    assert _sha(receipt_raw).encode() in terminal
+    assert _sha(seal_raw).encode() in terminal
+    assert _sha(terminal).encode() in after
+
+    input_path = _write_json(incoming / 'status.json', {'schema': SCHEMA, 'home': str(home),
+                              'store': str(store), 'journal': str(journal), 'op': op})
+    before = _tree(home.parent.parent)
+    cli = _dispatch(cold_entry, 'release-status', input_path)
+    assert cli.returncode == 0, cli.stderr
+    assert json.loads(cli.stdout)['state'] == 'FILE_COMMITTED'
+    assert _tree(home.parent.parent) == before
+
+
+@pytest.mark.parametrize('kind', ('TYPED_INSTALL', 'LEGACY_SOURCE_BINDING'))
+def test_update_fences_source_preserves_stable_objects_and_retains_previous(layout, monkeypatch, kind):
+    incoming, store, journal, home = layout
+    first, first_pins = _artifact(incoming, 'incoming-first', 'fixture-r07', 'first')
+    second, second_pins = _artifact(incoming, 'incoming-second', 'fixture-q81', 'second')
+    _add(first, store, first_pins)
+    _add(second, store, second_pins)
+    if kind == 'TYPED_INSTALL':
+        _fresh(layout, first_pins)
+    else:
+        _place_legacy(home, first)
+
+    data = _write(_mkdir(home / 'stable-data') / 'state.bin', b'do not change this data')
+    unrelated = _write(_mkdir(home / 'plugins/unmanaged') / 'plugin.txt', b'not managed by Friday')
+    stable = [data, unrelated]
+    if kind == 'LEGACY_SOURCE_BINDING':
+        stable.append(home / 'FRIDAY-INSTALL.json')
+    stable_before = [(_anchor(path), path.read_bytes()) for path in stable]
+    old_roles = [home / 'hermes-agent/native.txt', home / 'hermes-agent/install-stamp.json',
+                 home / 'plugins' / PLUGIN / 'plugin.txt', home / 'hermes-agent.source.json']
+    old_inodes = [(path.name, path.stat().st_ino, path.read_bytes()) for path in old_roles]
+    op = 'fixture-upgrade'
+    permit = _write(journal / 'start.permit', b'fixture permit, no actual authority')
+    evidence = _Evidence(journal, _source_pins(first, first_pins), source_kind=kind)
+    lock_calls = []
+
+    def trace_flock(fd, operation):
+        info = os.fstat(fd)
+        lock_calls.append((info.st_dev, info.st_ino, operation))
+        return _FLOCK(fd, operation)
+
+    lock_keys = [(_anchor(journal / name)[:2]) for name in ('admission.lock', 'writer.lock')]
+    monkeypatch.setattr(fcntl, 'flock', trace_flock)
+    with _hold(layout) as lease:
+        request = _request(lease, second_pins, mode='EXISTING_UPGRADE', op=op)
+        assert _run(lease, request, evidence)['state'] == 'FILE_COMMITTED'
+
+    exclusive = [entry[:2] for entry in lock_calls if entry[-1] & fcntl.LOCK_EX]
+    assert exclusive == lock_keys, 'handoff must neither drop nor reacquire an already held lock'
+    events = _events(journal, op)
+    required_order = ('LIFECYCLE_INTENT', 'START_PERMIT_INTENT', 'START_PERMIT_DONE',
+                      'STOP_INTENT', 'STOP_DONE', 'STOPPED_SOURCE', 'P0_COPY_INTENT', 'P0_COPY_DONE',
+                      'P0_SEAL_INTENT', 'P0_SEAL_DONE', 'PREPLACEMENT_INTENT', 'COMMIT_COMPLETE',
+                      'FINAL_READBACK')
+    positions = [events.index(name) for name in required_order]
+    assert positions == sorted(set(positions))
+    assert events.count('STOP_INTENT') == 1
+    assert not permit.exists()
+    assert evidence.observed and evidence.preseal
+    target_id, target_sha, target_declaration = _source_pins(second, second_pins)
+    assert len(evidence.targets) == 1
+    target = evidence.targets[0]
+    assert (target['release_id'], target['manifest_sha256'], target['declaration_sha256']) == (
+        target_id, target_sha, target_declaration)
+    for phase in ('copy', 'seal', 'admit'):
+        _, challenge, snapshot = next(entry for entry in evidence.approvals if entry[0] == phase)
+        assert 'STOPPED_SOURCE' in snapshot
+        assert 'PREPLACEMENT_INTENT' not in snapshot
+        if phase in ('copy', 'seal'):
+            assert challenge['cut_id'] == evidence.point['cut_id']
+        if phase == 'seal':
+            assert challenge['first_readback_sha256'] == challenge['second_readback_sha256']
+    _, stop, stopped_events = next(entry for entry in evidence.approvals if entry[0] == 'stop')
+    assert stop['permit_absent'] is True and stop['cut_id'] == evidence.point['cut_id']
+    assert 'LIFECYCLE_INTENT' in stopped_events and 'START_PERMIT_DONE' in stopped_events
+    preplacement = next(record for record in _journal(journal, op) if record['event'] == 'PREPLACEMENT_INTENT')
+    for key, value in evidence.point.items():
+        assert key in json.dumps(preplacement) and str(value) in json.dumps(preplacement)
+    assert [(_anchor(path), path.read_bytes()) for path in stable] == stable_before
+    for active, fixture in zip(old_roles, ('hermes-agent/native.txt', 'hermes-agent/install-stamp.json',
+                                           f'plugins/{PLUGIN}/plugin.txt', 'hermes-agent.source.json')):
+        assert active.read_bytes() == (second / fixture).read_bytes()
+    retained = home / f'.friday-retained-{op}'
+    for name, old_inode, old_bytes in old_inodes:
+        assert any(path.stat().st_ino == old_inode and path.read_bytes() == old_bytes
+                   for path in retained.rglob(name))
+
+
+@pytest.mark.parametrize(('defect', 'last_gate'), (
+    ('wrong_admitted_archive', 'P0_SEAL_DONE'),
+    ('missing_current_generation', 'STOP_DONE'),
+    ('wrong_target_edge', 'P0_SEAL_INTENT'),
+    ('marker_as_committed', 'STOP_DONE'),
+    ('source_cut_drift', 'P0_COPY_INTENT'),
+))
+def test_existing_source_and_p0_must_join_before_any_placement(layout, defect, last_gate):
+    incoming, store, journal, home = layout
+    first, first_pins = _artifact(incoming, 'incoming-first', 'fixture-r07', 'first')
+    second, second_pins = _artifact(incoming, 'incoming-second', 'fixture-q81', 'second')
+    _add(first, store, first_pins)
+    _add(second, store, second_pins)
+    _place_legacy(home, first)
+    op = 'fixture-divergent-admit'
+    expected_home = _tree(home)
+    marker = home / 'FRIDAY-INSTALL.json'
+    marker_before = (_anchor(marker), marker.read_bytes())
+
+    def failed_join(phase, challenge):
+        nonlocal expected_home
+        if defect == 'wrong_admitted_archive' and phase == 'admit':
+            # Exact point name but different admitted archive digest.
+            challenge['p0']['archive_sha256'] = _sha(b'wrong synthetic archive')
+        elif defect == 'missing_current_generation' and phase == 'source':
+            challenge['current_generation'] = None
+        elif defect == 'wrong_target_edge' and phase == 'custody':
+            challenge['edge']['target_generation'] = 'another-target-generation'
+        elif defect == 'marker_as_committed' and phase == 'source':
+            challenge['kind'] = 'TYPED_INSTALL'
+        elif defect == 'source_cut_drift' and phase == 'copy':
+            # Inject drift after the staged readback while copying the same cut.
+            _write(home / 'hermes-agent/native.txt', b'externally changed fixture source')
+            expected_home = _tree(home)
+        return challenge
+
+    evidence = _Evidence(journal, _source_pins(first, first_pins),
+                         source_kind='LEGACY_SOURCE_BINDING', alter=failed_join)
+    with _hold(layout) as lease:
+        with pytest.raises(release.ReleaseError):
+            _run(lease, _request(lease, second_pins, mode='EXISTING_UPGRADE', op=op), evidence)
+    assert _events(journal, op)[-1] == last_gate
+    assert release.status_paths(home, store, journal, op)['state'] == 'HOLD_UNKNOWN'
+    assert _tree(home) == expected_home
+    assert (_anchor(marker), marker.read_bytes()) == marker_before
+
+
+@pytest.mark.parametrize('which', ('serialized_lock', 'serialized_evidence', 'competing_writer'))
+def test_forged_or_unheld_lock_authority_cannot_place(layout, which):
+    incoming, store, journal, home = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    evidence = _Evidence(journal)
+    if which == 'competing_writer':
+        fd = os.open(journal / 'writer.lock', os.O_RDWR | os.O_CLOEXEC)
+        try:
+            _FLOCK(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(release.ReleaseError):
+                with _hold(layout) as lease:
+                    _run(lease, _request(lease, pins), evidence)
+        finally:
+            os.close(fd)
+    else:
+        with _hold(layout) as lease:
+            request = _request(lease, pins)
+            with pytest.raises(release.ReleaseError):
+                if which == 'serialized_lock':
+                    fake_lease = {'home': str(home), 'store': str(store), 'journal': str(journal),
+                                  'admission': 'HELD', 'writer': 'HELD'}
+                    _run(fake_lease, request, evidence)
+                else:
+                    release.execute(lease, request, {'begin': 'ALLOW', 'admit': 'ALLOW'})
+    assert not home.exists()
+    assert not list((journal / 'operations').iterdir())
+
+
+@pytest.mark.parametrize('mutation', ('endpoint', 'parent'))
+def test_fresh_cas_rejects_live_drift_before_any_placement(layout, mutation):
+    incoming, store, journal, home = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    with _hold(layout) as lease:
+        request = _request(lease, pins)
+        assert request['preimage']
+        if mutation == 'endpoint':
+            _write(_mkdir(home) / 'foreign.txt', b'not installer-owned')
+        else:
+            home.parent.rename(home.parent.with_name('original-parent'))
+            _mkdir(home.parent)
+        before = _tree(home.parent.parent)
+        with pytest.raises(release.ReleaseError):
+            _run(lease, request, _Evidence(journal))
+        assert _tree(home.parent.parent) == before
+
+
+@pytest.mark.parametrize('foreign_kind', ('stage_tail', 'late_live_marker'))
+def test_first_rename_rechecks_full_stage_roster_and_live_cas(layout, foreign_kind):
+    incoming, store, journal, home = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    op = 'fixture-late-drift'
+    foreign = (home / f'.friday-stage-{op}' / 'plugins' / 'unclaimed-tail'
+               if foreign_kind == 'stage_tail' else home / 'FRIDAY-INSTALL.json')
+    injected = []
+
+    def drift(phase):
+        if phase == 'before_first_rename':
+            _write(foreign, b'foreign fixture bytes')
+            injected.append(_anchor(foreign))
+
+    with _hold(layout) as lease:
+        with pytest.raises(release.ReleaseError):
+            _run(lease, _request(lease, pins, op=op), _Evidence(journal), fault=drift)
+    assert injected == [_anchor(foreign)]
+    assert foreign.read_bytes() == b'foreign fixture bytes'
+    assert not (home / 'hermes-agent').exists()
+    assert not (home / 'hermes-agent.source.json').exists()
+    assert 'PLACE_ROLE_DONE' not in _events(journal, op)
+    assert release.status_paths(home, store, journal, op)['state'] == 'HOLD_UNKNOWN'
+
+
+class _Cut(RuntimeError):
+    pass
+
+
+@pytest.mark.parametrize(('cut', 'receipt_exists', 'seal_exists'), (
+    ('before_first_rename', False, False),
+    ('receipt_before_seal', True, False),
+    ('seal_before_parent_fsync', True, True),
+    ('before_terminal_j', True, True),
+    ('before_final_readback', True, True),
+))
+def test_fresh_fault_cuts_are_read_only_and_cannot_reuse_empty(layout, cut, receipt_exists, seal_exists):
+    incoming, store, journal, home = layout
+    path, pins = _artifact(incoming, 'candidate', 'fixture-r07', 'first')
+    _add(path, store, pins)
+    op = 'fixture-interrupted'
+    reached = []
+
+    def interrupt(phase):
+        reached.append(phase)
+        if phase == cut:
+            raise _Cut(phase)
+
+    with _hold(layout) as lease:
+        request = _request(lease, pins, op=op)
+        with pytest.raises(_Cut, match=cut):
+            _run(lease, request, _Evidence(journal), fault=interrupt)
+    assert reached.count(cut) == 1
+
+    attempt = _operation(journal, op)
+    assert (attempt / 'receipt.json').exists() is receipt_exists
+    assert (attempt / 'seal.json').exists() is seal_exists
+    events = _events(journal, op)
+    assert events[:2] == ['LIFECYCLE_INTENT', 'PREPLACEMENT_INTENT']
+    if cut == 'before_first_rename':
+        assert not (home / 'hermes-agent').exists()
+    if cut in ('before_first_rename', 'receipt_before_seal', 'seal_before_parent_fsync', 'before_terminal_j'):
+        assert 'COMMIT_COMPLETE' not in events
+    assert 'FINAL_READBACK' not in events
+
+    snapshot = _tree(home.parent.parent)
+    assert release.status_paths(home, store, journal, op)['state'] == 'HOLD_UNKNOWN'
+    with _hold(layout) as lease:
+        with pytest.raises(release.ReleaseError):
+            _run(lease, request, _Evidence(journal))
+        another_attempt = dict(request, op='fixture-not-the-same-op')
+        with pytest.raises(release.ReleaseError):
+            _run(lease, another_attempt, _Evidence(journal))
+    assert _tree(home.parent.parent) == snapshot
+
+
+def test_cut_after_permit_removal_cannot_replay_or_authorize_j1(layout):
+    incoming, store, journal, home = layout
+    first, first_pins = _artifact(incoming, 'incoming-first', 'fixture-r07', 'first')
+    second, second_pins = _artifact(incoming, 'incoming-second', 'fixture-q81', 'second')
+    _add(first, store, first_pins)
+    _add(second, store, second_pins)
+    _place_legacy(home, first)
+    initial_home = _tree(home)
+    permit = _write(journal / 'start.permit', b'fixture permit, no actual authority')
+    op = 'fixture-interrupted-upgrade'
+    source = _source_pins(first, first_pins)
+    evidence = _Evidence(journal, source, source_kind='LEGACY_SOURCE_BINDING')
+
+    def interrupt(phase):
+        if phase == 'after_permit_removal':
+            raise _Cut(phase)
+
+    with _hold(layout) as lease:
+        request = _request(lease, second_pins, mode='EXISTING_UPGRADE', op=op)
+        with pytest.raises(_Cut, match='after_permit_removal'):
+            _run(lease, request, evidence, fault=interrupt)
+    assert not permit.exists()
+    events = _events(journal, op)
+    assert events[:2] == ['LIFECYCLE_INTENT', 'START_PERMIT_INTENT']
+    assert not any(event in events for event in ('STOP_INTENT', 'STOPPED_SOURCE', 'PREPLACEMENT_INTENT'))
+    assert _tree(home) == initial_home
+    assert not evidence.observed and not evidence.preseal
+
+    snapshot = _tree(home.parent.parent)
+    assert release.status_paths(home, store, journal, op)['state'] == 'HOLD_UNKNOWN'
+    with _hold(layout) as lease, pytest.raises(release.ReleaseError):
+        _run(lease, request, evidence)
+    assert _tree(home.parent.parent) == snapshot
