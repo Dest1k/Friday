@@ -1,0 +1,258 @@
+Ниже — план Кими, не CONTROL и не execution authority. Использован accepted R3 `475ca26d…7adcd`; его статус подтверждён в `analysis/2026-12-01-operational-reliability/OR8-CURRENT.json:90`. Исторический сценарий использован только как источник staged identities/fixtures. OR7 installer, B8 causal START и остановленные IC5/B8 designs в новый контур не переносятся.
+
+**Основное упрощение:** один integrated прогон с `LEGACY_SOURCE_BINDING` Core315→Source424, один P0, один P1, один Source424 START/STOP и один fresh-FS restore последнего P1. Typed normal source — обязательная synthetic ветвь; отдельный integrated normal-source credit требует второго CONTROL. Core315 START, P0-restore в основном прогоне и restored-copy START не нужны.
+
+## 1. Минимальная последовательность future admitted case
+
+1. **Preflight и inventory**
+   - Подтвердить exact stopped physical baseline, canonical accepted unit, synthetic-only home/config/profiles, отсутствие внешних writers/activators.
+   - Проверить непересекающиеся `H/S/J`, protected custody и будущий restore root; зафиксировать UID/modes, current/release/receipt/marker, unit digest, writer roster, lock objects, CAS и полный presence/absence inventory.
+   - Source424 product release заранее добавить в S и проверить через существующие `release-add`/`release-verify`, без H exposure. Проверить protected-A roster, final manifest, detached admission и qualified declarations.
+   - Не повторять VM qualification или native-artifact reviews; выполняется только execution-boot custody binding.
+
+2. **J0 — до permit/STOP/custody effects**
+   - Взять stable admission, опубликовать/fsync/readback `LIFECYCLE_INTENT`.
+   - Зафиксировать `instance/op/attempt/boot/manager_epoch`, clocks/deadline, source/unit/permit preimages, roots/locks/CAS, writer roster, recovery-custody scope и пустой H/stage/retire write set.
+   - Без durable J0 никаких permit, STOP или P0-эффектов.
+
+3. **STOP + P0**
+   - Удалить `J/start.permit`, fsync/readback; settled jobs подтвердить. Baseline предполагается уже stopped, поэтому STOP dispatch обычно не нужен; если он необходим — не более одного.
+   - Получить `STOPPED_FENCED`; только после STOP взять source writer locks в accepted order и удерживать тот же coordination context без release/reacquire.
+   - Опубликовать staged stopped-source observation: `source_observation_id`, `cut_id`, non-null current/root/lock/CAS, roster и first readback digest.
+   - Скопировать полный inventory, включая absences и protected semantic copies; повторить readback. Затем seal P0 и независимо выполнить `verify=VERIFIED_RETRIEVABLE`.
+
+4. **IC2**
+   - Передать exact source/target release IDs, manifests, declarations, operation, `source_cut_id` и полный `p0_point={recovery_point_id,payload_manifest_sha256,manifest_sha256,archive_sha256,seal_sha256,cut_id}`.
+   - `ALLOW` обязан связывать observed current source generations, qualified target generations и explicit directional edge. Historical generation UNKNOWN допустим; unknown source release identity, current generation или missing edge — HOLD.
+
+5. **J1 и file commit**
+   - Только после sealed/verified P0 и IC2 ALLOW записать durable `PREPLACEMENT_INTENT` со ссылкой на terminal J0, полным P0/IC2 join и исчерпывающим write set.
+   - Выполнить whole-role stage/retire/place, сохраняя stable data и исторический marker; проверить active+retained inventory.
+   - Опубликовать receipt → seal → `COMMIT_COMPLETE` → final-tip readback. Лишь после этого объявить `FILE_COMMITTED`; порядок соответствует `scripts/friday_release.py:1981-2023`.
+
+6. **Latch и permit**
+   - После commit, но **до** permit или иной target-writer границы, durable записать `target_write_possible=true`, связанный с target receipt/seal/commit tip.
+   - Отдельным return decision атомарно опубликовать permit через accepted lifecycle API. Исходный J0 не переиспользовать для последующего STOP.
+
+7. **Ordinary systemd START + health**
+   - При fresh stopped/no-job состоянии выполнить один `systemctl --user start`; если approved enablement уже активировал unit, второй START не посылать.
+   - Принять только текущую healthy instance: stock manager readbacks + существующий `hermes gateway status`. Не требовать job↔first-invocation causal proof, monitor, D02 или новый observer.
+   - PASS: `READY`, expected home/release/runtime/UID/profiles/adapters, heartbeat age 0–60 с, затем `IDLE` перед STOP.
+
+8. **P1**
+   - Открыть новый recovery op/cut и отдельный lifecycle intent с областью permit/STOP/P1; H/stage write set снова пустой.
+   - Удалить permit, выполнить один ordinary STOP, получить `STOPPED_FENCED`.
+   - Создать P1 с новым `recovery_point_id/backup_operation_id`, `parent_p0=P0`, всеми post-P0 writes/effects/UNKNOWN; независимо verify.
+   - **P1 всегда использует typed Source424 target receipt+seal**, даже если P0 был legacy.
+
+9. **Fresh-FS restore/readback/no-replay**
+   - Restore только P1 в пустой, отдельный, non-exposed filesystem без unit/socket/permit/writers.
+   - `target_admission` и `effect_admission`: `disposition=SEALED_P1_PRESENT`, `restore_mode=STOPPED_FULL`, полная reconciliation.
+   - Создать fresh install/genesis/current/locks/CAS, `previous=null`; старые receipt/journal/CAS остаются immutable history, а не live authority.
+   - Выполнить raw inventory, provenance joins и semantic readback на detached DB copies. PASS: `gateway_state_byte_exact=true`, UNKNOWN preserved, нулевые новые delivery/ACK/resume/obligation, `start_eligible=false`.
+   - Restored copy не запускать.
+
+10. **Cleanup + Off**
+    - Экспортировать credential-free evidence вне active disk; удалить только owned SQLite/readback scratch.
+    - P0/P1 и restore custody автоматически не удалять; pinned inputs не изменять; reset не выполнять.
+    - После no-job/no-writer readback — unmount/non-expose scratch и штатный VM poweroff. При unresolved writers/custody — HOLD и сохранение среды, а не принудительное «успешное» cleanup.
+
+### Source normal против legacy
+
+- **Normal:** `TYPED_INSTALL`; observed-format и final manifest содержат `runtime_install_receipt_sha256`, legacy member отсутствует. Source receipt должен быть настоящим COMMITTED typed receipt, не synthetic substitute.
+- **Legacy:** staged observation создаётся до copying; canonical `friday.product.legacy-source-binding.v1` завершается только после second same-cut readback. Raw SHA связывается с `metadata/legacy-source-binding.json`; binding не содержит future descriptor/archive/P0-seal hashes. Marker остаётся evidence-only.
+- Наличие/отсутствие typed receipt не выбирает ветку автоматически: выбранный `source_kind` фиксируется в CONTROL, mixed/wrong wire => HOLD.
+
+### P0/P1/UNKNOWN forks
+
+- **P0 failure:** `NO_P0_NO_EXPOSURE`; нет J1, placement, permit или START.
+- **До Source424 write:** P0 остаётся последним point; его restore возможен только при `PROVEN_NO_LATER_EFFECTS`, отдельным допуском — не в этом success-path.
+- **После возможного Source424 write:** обязателен новый P1. При существующем P1 выбранный P0 допускает лишь `INSPECTION_ONLY`; P0-over-P1 и code-only Core315 rollback запрещены.
+- **UNKNOWN response:** сохранить `START_RESPONSE_UNKNOWN`/`STOP_RESPONSE_UNKNOWN`, не повторять dispatch. Текущий READY/stopped фиксируется отдельно.
+- **UNKNOWN physical cut:** только raw custody; clean P1 и semantic restore PASS запрещены.
+- **UNKNOWN later effects:** `UNKNOWN_HOLD` обязан отказать до restore payload effect, как уже предусмотрено в `scripts/friday_recovery.py:202-219`.
+
+## 2. Synthetic fixtures и inputs
+
+### Уже staged
+
+- **Core315 native input:**  
+  `/home/frw/frw-or8-candidate/inputs/core315/native/CORE315-NATIVE`; native manifest `04a5f2cc…a9656e`, receipt `3b4e232e…f4a1ba`; 17 931 regular files, staged receipt match PASS. Это accepted native input, **не stopped baseline**.
+- **Core315 project:**  
+  `inputs/core315/project`, 712 files, canonical map `629bb2cc…578b`.
+- **Runtime:** CPython `3.14.7+20260901`, binary `8dfa9757…b176`, tree `c344cc17…e9`; builtin SQLite 3.53.1. Base closure staged в `runtime/uv/archive-v0`; PM worker не нужен.
+- **Synthetic data:**
+  - `IC2-SYNTHETIC-FIXTURE.tar` — `8f2e7916…065`;
+  - descriptor — `8cb63b4d…05f`;
+  - `historical-stopped-fixture.tar` — `9ea1bee9…a0`;
+  - `IC2-NO-REPLAY-FIXTURE.tar` — `61d1154e…c1d7`.
+- **No-replay inputs:** `SEEDS.json`, `SEED.sql`, `ORACLE.sql`, `ORACLE-READBACK.txt`, before/after manifests и scoped static review под `evidence/ic2-no-replay/`. Роли: receipt content, managed completion ACK, pending resume route.
+- **Repo drafts, ещё не qualified:**  
+  `draft-metadata/CORE315-DRAFT-DATA-FORMAT.json` SHA `e9587e75…831e1`;  
+  `SOURCE424-DRAFT-DATA-FORMAT.json` SHA `a03c3a3c…e671`. Оба имеют `DRAFT_UNATTESTED` и historical UNKNOWN.
+- OR7 package остаётся staged historical/reference input, но не является installer/dependency нового case.
+
+### Нужно подготовить
+
+1. Новые opaque product release IDs, final manifests и detached admissions для Core315 reference и Source424 protected-A; не присваивать OR7 A/B/C identities или generation labels.
+2. Qualified Core315/Source424 declarations с producer+independent PASS, DECLARED store generations и exact qualified directional edge. Drafts сами по себе IC2 не закрывают.
+3. Два file-only baseline fixtures:
+   - normal: реально committed typed receipt/current/seal/CAS/locks;
+   - legacy: exact native/source/project/variant/runtime/unit evidence и marker-as-evidence, без fake COMMITTED receipt.
+4. Tagged normal|legacy P0/P1 bundles с observed-format, legacy member, two-readback joins, full inventory/absences, P1 parentage и fixed semantic oracle.
+5. Restore target/effect admissions для `PROVEN_NO_LATER_EFFECTS`, `SEALED_P1_PRESENT`, `UNKNOWN_HOLD`; fresh-genesis fixture с non-null current/locks/CAS и `previous=null`.
+6. Post-P0 synthetic Source424 writes и ожидаемый P1 semantic digest; fault vectors для stale CAS, lost lock, divergent readbacks, missing generation/edge, wrong member/SHA, future-manifest reference и J0/J1 interruptions.
+
+Использовать существующие `_Evidence`, `make_bundle`, `make_admissions`, `SyntheticGenesis` в tests, не создавая fixture framework. Реальные credentials/user rows не нужны; X02 представляется credential-free descriptors.
+
+## 3. Pass/fail evidence и stop rules
+
+Минимальный evidence record:
+
+```text
+common:
+  control_sha256, code_sha256, source_kind, instance, op, attempt,
+  boot_id, manager_epoch, monotonic/wall timestamps, phase, outcome,
+  H/S/J/custody/restore identities, unit_sha256, lock_ids, CAS, continuity
+
+J0/J1:
+  event, raw_sha256, journal_tip, fsync_readback, cut_id,
+  writer_roster, allowed_write_set, h_stage_retire_write_set=[]
+
+STOPPED_FENCED:
+  request_outcome, permit_present=false, MainPID=0, ControlPID=0,
+  jobs_pending=false, source_exited=true, cgroup_empty=true,
+  forced=false, shutdown_complete=true, hooks_ok=true,
+  result=success, exec_main_code=exited, exec_main_status=0,
+  writers_excluded=true, cut_verified=true, continuity=true
+
+P0/P1:
+  point_kind, recovery_point_id, backup_operation_id, parent_p0,
+  source_observation_id, source_cut_id, first/second_readback_sha256,
+  payload_manifest_sha256, manifest_sha256, archive_sha256, seal_sha256,
+  observed_format_sha256, source_binding kind/SHA/member,
+  semantic_contract_sha256, entries/absences/counts,
+  verification_receipt_sha256, source_before_after_metadata
+
+IC2:
+  source/target release+manifest+declaration SHA,
+  observed source/target generation bindings, edge_id/endpoints,
+  operation, complete p0_point, decision=ALLOW
+
+commit/latch/permit:
+  active_retained_inventory_sha256, receipt_sha256, seal_sha256,
+  seal_readback_tip, COMMIT_COMPLETE_sha256, final_tip_readback,
+  FILE_COMMITTED, target_write_possible_record_sha256,
+  permit_path/SHA/presence, latch_durable_before_permit=true
+
+ordinary READY:
+  request_outcome, LoadState=loaded, ActiveState=active, SubState=running,
+  MainPID, InvocationID/pid_start/cgroup, home, release_sha256,
+  runtime_sha256, owner_uid, profiles, adapters, ready=true,
+  heartbeat_age_seconds, activity=IDLE
+
+restore/readback:
+  target_admission_sha256, effect_admission_sha256, restore_id,
+  effect_disposition, effect_reconciliation_sha256, restore_mode,
+  new_install_id, genesis_operation_id, genesis_current_sha256,
+  fresh_local_CAS_sha256, previous=null,
+  restore_record_sha256, external_record_sha256,
+  restored_payload_inventory_sha256, closed_target_inventory_sha256,
+  semantic_result_sha256, gateway_state_byte_exact=true,
+  unknown_classes_preserved=true, new_delivery_attempts=0,
+  new_ACKs=0, new_resume_dispatches=0, new_obligations=0,
+  start_eligible=false, start_calls=0, external_effects=0
+
+terminal:
+  exported_evidence_sha256, owned_cleanup_roster,
+  unexpected_objects=0, pinned_inputs_unchanged=true, vm_state=Off
+```
+
+**Немедленные stop rules:** mismatch/extra writer/root overlap/unsupported metadata/insufficient space до J0 — no-effect STATIC_HOLD; lost lock/CAS/readback — `HOLD_UNKNOWN`; no J1 — no H effect; incomplete terminal commit — no latch/permit; ACTIVE_NOT_READY или RESPONSE_UNKNOWN — no retry/restart; post-effect restore failure — сохранить owned target без overlay/retry/delete. Overall PASS недопустим при operational UNKNOWN, даже если последующий custody/readback успешен.
+
+## 4. VM resources и длительность
+
+- Только существующая `FRW-OR8-QUAL`, без reset/requalification; сеть, host shares, forwarded sockets, workers/receivers/LLM отключены.
+- Плановый case envelope: **4 vCPU**, dynamic RAM `min 512 MiB / startup 1 GiB / max 4 GiB`. Применять только после fresh host free-RAM readback и подтверждённой практической пользы для hashing/copy+runtime. Иначе заранее зафиксировать в CONTROL существующие 2 vCPU/max2 GiB; не менять ресурсы импровизированно.
+- Один owned scratch VHDX с двумя непересекающимися filesystems: protected custody и freshly formatted restore. Ёмкость фиксируется до CONTROL по формуле `P0+P1+restore+semantic scratch+evidence+reserve`; автоматического расширения/удаления нет.
+- Runtime: base Gateway + Friday plugin только; без DSH/A0/PM worker.
+
+Оценка success-path после готового stopped baseline:
+
+- boot/custody/preflight — 15 мин;
+- J0/STOP/P0/IC2 — 15 мин;
+- J1/commit/latch — 10 мин;
+- START/health/STOP/P1 — 20 мин;
+- fresh-FS restore/readback — 20 мин;
+- export/cleanup/Off — 10 мин.
+
+**Итого около 90 минут; CONTROL window 120 минут с 30-минутным reserve.** Baseline materialization сюда не входит. По `hard_end` новых dispatch/effects нет: только read-only reconcile и evidence preservation.
+
+## 5. Dependency DAG
+
+```text
+accepted code + release/declaration/fixture pins + stopped baseline
+  → preflight/inventory
+  → J0
+  → permit removal / STOP / writer fence
+  → staged source observation + cut
+  → P0 copy + second observation + binding + seal + verify
+  → IC2 ALLOW
+  → J1
+  → placement
+  → receipt/seal/COMMIT_COMPLETE/final-tip
+  → target_write_possible latch
+  → permit
+  → ordinary START/current READY
+  → new P1 lifecycle intent + permit removal + STOP/fence
+  → P1(parent=P0)+verify
+  → target/effect admissions
+  → fresh-FS restore
+  → raw+semantic readback/no-replay
+  → evidence export/owned cleanup/Off
+```
+
+Это топологический порядок без back edges. Дополнительно:
+
+- legacy binding ссылается только на staged observation/readbacks, но не на будущий P0 manifest;
+- J1 ссылается на J0/P0, P0 не ссылается на J1;
+- seal ссылается на receipt, `COMMIT_COMPLETE` — на pre-completion tip, не на собственный hash;
+- P1 parent указывает на ранее sealed P0;
+- restored genesis имеет `previous=null` и не образует rollback edge к старому current/CAS.
+
+## 6. Что готовить statically, что требует CONTROL
+
+**Static/offline, без VM/native/integrated effects:**
+
+- Заполнить runbook и CONTROL template, allowed-write inventory, exact effect counts, DAG и evidence schema.
+- Подготовить release/manifest/admission/declaration packages, fixtures и expected semantic projections.
+- Отрендерить accepted unit и выполнять только isolated static verification.
+- После адресного acceptance deferred implementation design расширить существующие файлы, не новые подсистемы:
+  - tagged legacy wire в `friday_recovery_format.py`/`friday_recovery.py`;
+  - pure `evaluate_upgrade` conversion в `product_metadata.py`;
+  - G3 semantic readback и G4 reconciliation;
+  - real evidence-provider integration и latch/permit wiring в существующем installer/release lane;
+  - существующие tests/helpers, без нового CLI installer, manager, observer или collector.
+- Получить non-author review только нового diff и affected tests; accepted native/component reviews не повторять.
+
+**Требует owner CONTROL:**
+
+- VM boot/resource/scratch-VHDX changes и execution-boot custody binding.
+- Любую baseline materialization; minimal update CONTROL предполагает, что она уже завершена отдельно.
+- Integrated release-add/update/J0/J1/file commit.
+- Real systemd START/STOP/health как native execution scope.
+- Actual P0/P1 capture, SQLite protected copies, custody, fresh-FS restore/readback/export/cleanup как data-custody scope.
+
+Допустим один composite owner CONTROL, но эти три области должны быть явно и независимо reviewable; либо оформляются отдельными взаимно pinned CONTROL. Restored START, DEV/promotion и дополнительный normal-source integrated прогон в них не входят.
+
+## 7. Точные блокеры к independently reviewable CONTROL
+
+Сейчас блокируют не старые OR7/B8/IC5 findings, а конкретные product-candidate пробелы:
+
+1. Effectful `release-add/install/update` всё ещё возвращают `OFFLINE_ADMISSION_UNBOUND`; placement принимает только `_FixtureEvidence` и не делает product/manager/custody calls — `scripts/friday_release.py:1653-1655`, `scripts/friday_release.py:2084-2090`.
+2. Recovery отклоняет legacy как `LEGACY_WIRE_DEFERRED`, semantic readback остаётся `DEFERRED_G3` — `scripts/friday_recovery.py:97-98`, `scripts/friday_recovery.py:869-879`.
+3. Нет qualified final release/declaration/edge package и новых tagged P0/P1 fixtures.
+4. R3 staging прямо фиксирует `stopped_physical_baseline=NOT_QUALIFIED` — `OR8-FRW-OR8-QUAL-STAGING-MANIFEST-R3.json:48-52`. Для minimal CONTROL нужен заранее supplied baseline либо отдельный предшествующий baseline/install CONTROL.
+5. Нужны final unit/writer roster, latch/permit integration, exact scratch/custody layout и independent review нового integrated diff.
+
+После закрытия пунктов 1–5 **архитектурных blockers к подготовке reviewable CONTROL не остаётся**. Будущие `boot_id`, cut, P0/P1 hashes, CAS и health являются execution readbacks, а не заранее выдумываемыми static pins; CONTROL должен порождать и проверять их на одном boot и завершаться HOLD при mismatch. До owner подписи exact reviewed package execution authority остаётся отсутствующей.
