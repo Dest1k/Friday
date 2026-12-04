@@ -1,0 +1,299 @@
+gateway/run.py
+Full source SHA-256: 0f8ae8327311cbc823831b07dbe3a5b96834aa9eb40b5f54efd593bcd70feb82
+Lines: 971-997, 4606-4645, 4842-4907, 5319-5375, 5857-5901, 6114-6146, 6281-6301
+
+971: def _warm_turn_machinery_sync() -> int:
+972:     """Synchronously initialize first-turn prerequisites (executor thread); returns the schema count.
+973: 
+974:     Covers the lazy init seen in skeleton turns: ``run_agent`` import graph, tool schemas (+ ``check_fn``
+975:     TTL cache), the local Python toolchain probe (#106064), and the default route's context-window
+976:     metadata (#105986) — a catalog HTTP probe that must not sit between the first inbound turn and its
+977:     inference request. Context files remain lazy because they need the active turn's agent."""
+978:     import run_agent  # noqa: F401  # heavy import graph, cached in sys.modules
+979:     import model_tools
+980: 
+981:     tool_defs = model_tools.get_tool_definitions(quiet_mode=True)
+982:     from hermes_cli.config import load_config_readonly
+983: 
+984:     agent_cfg = load_config_readonly().get("agent")
+985:     if not isinstance(agent_cfg, dict) or agent_cfg.get("environment_probe", True):
+986:         # The resolver owns remote-backend omission, the single worker, its cache and the bounded
+987:         # wait; calling it here is what the first prompt build would otherwise do on the hot path.
+988:         from tools.env_probe import get_environment_probe_line
+989: 
+990:         get_environment_probe_line()
+991:     try:
+992:         # Same route/credential/profile rules as the turn itself; primes the process-local catalog
+993:         # caches (codex OAuth, OpenRouter) so AIAgent construction on the first turn is a cache hit.
+994:         ctx = _resolve_gateway_model_context()
+995:         logger.info("Model context warmed: %s -> %d tokens (%s)", ctx.model, ctx.context_length, ctx.context_source)
+996:     except Exception:
+997:         logger.debug("model-context warm-up failed (non-fatal)", exc_info=True)
+
+4606: def _run_planned_stop_watcher(
+4607:     stop_event: threading.Event, runner, loop: asyncio.AbstractEventLoop, shutdown_handler, *,
+4608:     poll_interval: float = 0.5) -> None:
+4609:     """Poll for the planned-stop marker and trigger graceful shutdown (Windows lacks
+4610:     ``add_signal_handler``, so ``hermes gateway stop`` would never drain). Runs everywhere; on POSIX
+4611:     the signal handler consumes the marker first and ``_running``/``_draining`` guard re-triggers.
+4612: 
+4613:     On Windows, ``asyncio.add_signal_handler`` raises NotImplementedError for SIGTERM/SIGINT, so the
+4614:     standard signal-driven shutdown path never runs when ``hermes gateway stop`` signals the gateway. The
+4615:     consequence is that the drain loop is skipped — in-flight agent sessions are killed mid-turn and
+4616:     ``resume_pending`` is never set, so the next gateway boot has no idea those sessions need to be
+4617:     auto-resumed (issue #33778, v0.13.0 session-resume feature broken on native Windows).
+4618:     """
+4619:     from gateway.status import (
+4620:         _get_planned_stop_marker_path, planned_stop_marker_targets_self)
+4621:     marker_path = _get_planned_stop_marker_path()
+4622:     while not stop_event.is_set():
+4623:         try:
+4624:             if (
+4625:                 marker_path.exists()
+4626:                 and not getattr(runner, "_draining", False)
+4627:                 and getattr(runner, "_running", False)):
+4628:                 # A marker may target a PREVIOUS instance that exited before stop() cleaned up;
+4629:                 # firing on it means an "UNKNOWN" exit and a watchdog crash-loop; probe unlinks stale.
+4630:                 # A marker existing is NOT sufficient — it may have been written for a PREVIOUS gateway
+4631:                 # instance (different PID) and left behind because that process exited before the CLI's
+4632:                 # stop() could clean it up. Firing the handler on a stale/foreign marker drives the gateway
+4633:                 # into shutdown, then consume_planned_stop_marker_for_self() correctly reports a PID
+4634:                 # mismatch — but by then we're already stopping, so it's logged as an unexpected "UNKNOWN"
+4635:                 # exit and the watchdog crash-loops the gateway (issue #34597, a regression from PR #33798
+4636:                 # which added this watcher without the PID check). Only fire when the marker actually
+4637:                 # targets us. The probe is non-destructive on a match (the handler does the authoritative
+4638:                 # consume on the loop thread) and self-heals by unlinking stale/malformed markers so they
+4639:                 # cannot wedge a freshly booted gateway.
+4640:                 if not planned_stop_marker_targets_self():
+4641:                     stop_event.wait(poll_interval)
+4642:                     continue
+4643:                 # Same path as a real signal; the handler consumes the marker (validates pid + start_time).
+4644:                 loop.call_soon_threadsafe(shutdown_handler, None)
+4645:                 break
+
+4842: def _start_gateway_housekeeping(
+4843:     stop_event: threading.Event, adapters=None, loop=None, interval: int = 60, cron_provider=None, runner=None,
+4844:     cron_thread=None,
+4845: ):
+4846:     """Background thread for gateway-only periodic chores (NOT cron). Separate from the cron trigger
+4847:     so chores run under any ``CronScheduler`` provider (external scale-to-zero has no 60s loop).
+4848:     Cadences are ticks of ``interval``; inner gates own the real cadence."""
+4849:     from gateway.run_delivery_queue_watch import DRAIN_LABEL, DeliveryQueueWatch, wait_for_next_tick
+4850:     from gateway.run_profile_reconcile import _mcp_config_reconciler, profile_scoped_chore
+4851:     chores: list[tuple[int, str, Any]] = [
+4852:         # First every tick: re-stamp ``updated_at`` in gateway_state.json so it is a real heartbeat.
+4853:         # ``hermes gateway status`` / ``/api/status`` warn when it ages past 2x ``interval`` with the
+4854:         # PID alive — the thread (or a chore blocked on the loop) wedged (#113372). Runs first so a
+4855:         # wedged chore stops the NEXT stamp instead of a slow one delaying this tick's.
+4856:         (1, "Runtime heartbeat", _write_runtime_status_quiet)]
+4857:     if adapters is not None or runner is not None:
+4858:         # Restart-safe cron workers run outside the gateway cgroup and queue their final send for
+4859:         # whichever gateway is live; drained here (not the scheduler tick) so external providers get it too.
+4860:         chores.append((1, DRAIN_LABEL, lambda: _drain_restart_safe_cron_deliveries(adapters, loop, runner)))
+4861:     chores += [
+4862:         (5, "Channel directory refresh", lambda: adapters and _housekeeping_channel_directory(adapters, loop)),
+4863:         (60, "Media cache cleanup", _housekeeping_media_caches),
+4864:         (60, "Paste sweep", _housekeeping_paste_sweep)]
+4865:     if cron_provider is not None:
+4866:         chores.append((5, "Misfire catch-up sweep", lambda: _housekeeping_misfire_catch_up(cron_provider, adapters, loop)))
+4867:     if cron_thread is not None:
+4868:         # The ticker's own guards keep its loop alive; this is the outer layer for a thread that has
+4869:         # already ended (#111010). Runs every tick so the outage is bounded by one housekeeping interval.
+4870:         chores.append((1, "Cron ticker supervisor", cron_thread.restart_if_dead))
+4871:     chores += [
+4872:         # Per served profile: each profile has its own skills tree, curator state, Nous login
+4873:         # and state.db.
+4874:         (60, "Curator tick", profile_scoped_chore(runner, _housekeeping_curator)),
+4875:         (60, "state.db maintenance tick", profile_scoped_chore(
+4876:             runner,
+4877:             # Default-bound now, i.e. OUTSIDE any profile scope: this is the launch home's override.
+4878:             lambda _launch=_launch_sessions_dir(getattr(runner, "config", None)):
+4879:                 _housekeeping_state_db_maintenance(_launch))),
+4880:         # Due-gated inside: the first tick after startup runs an overdue check, not tick 60.
+4881:         # Per served profile: plugins dir, last-run marker and plugins.auto_apply are all the
+4882:         # profile's own (get_hermes_home()/load_config_readonly() bind to the scope).
+4883:         (1, "Plugin update check", profile_scoped_chore(runner, _housekeeping_plugin_update_check)),
+4884:         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
+4885:         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),
+4886:         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
+4887:         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
+4888:         (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune)]
+4889: 
+4890:     # Between ticks the queue file is watched so a worker's send goes out when it is queued,
+4891:     # not up to ``interval`` later (#117307); the tick's drain above remains the fallback.
+4892:     queue_watch = None
+4893:     if adapters is not None or runner is not None:
+4894:         def served_homes() -> list:
+4895:             return [home for _name, home in _handoff_watch_scopes(runner)] if runner is not None else [None]
+4896: 
+4897:         queue_watch = DeliveryQueueWatch(
+4898:             served_homes, lambda: _drain_restart_safe_cron_deliveries(adapters, loop, runner))
+4899: 
+4900:     logger.info("Gateway housekeeping started (interval=%ds)", interval)
+4901:     tick_count = 0
+4902:     while not stop_event.is_set():
+4903:         tick_count += 1
+4904:         for every, label, fn in chores:
+4905:             if tick_count % every == 0:
+4906:                 _housekeeping_chore(label, fn)
+4907:         wait_for_next_tick(stop_event, interval, queue_watch, _housekeeping_chore)
+
+5319: def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdown: list):
+5320:     """Build the SIGINT/SIGTERM handler; ``_signal_initiated_shutdown[0]`` records an unplanned signal."""
+5321:     planned_stop_seen = [False]
+5322: 
+5323:     def shutdown_signal_handler(received_signal=None):
+5324:         # Planned --replace takeover (sibling marked this PID): exit 0 so systemd won't revive us.
+5325:         def _takeover() -> bool:
+5326:             from gateway.status import consume_takeover_marker_for_self
+5327:             return consume_takeover_marker_for_self()
+5328: 
+5329:         # Planned stop: CLI marks first, else its SIGTERM looks like an external kill. SIGINT = Ctrl+C.
+5330:         def _planned_stop() -> bool:
+5331:             from gateway.status import consume_planned_stop_marker_for_self
+5332:             return consume_planned_stop_marker_for_self()
+5333: 
+5334:         # Fast (<10ms) sync snapshot: stdlib + /proc, no subprocesses (`ps aux` here once blocked ~3s).
+5335:         def _snapshot():
+5336:             from gateway.shutdown_forensics import snapshot_shutdown_context
+5337:             return snapshot_shutdown_context(received_signal)
+5338: 
+5339:         planned_takeover = bool(_best_effort(_takeover, "Takeover marker check failed: %s"))
+5340:         planned_stop = received_signal == signal.SIGINT or (
+5341:             not planned_takeover and bool(_best_effort(_planned_stop, "Planned stop marker check failed: %s")))
+5342:         # `hermes gateway stop` writes the marker, THEN signals: the planned-stop watcher can consume
+5343:         # the marker in between, and the CLI's own SIGTERM must not then read as an external kill.
+5344:         if planned_stop:
+5345:             planned_stop_seen[0] = True
+5346:         elif planned_stop_seen[0] and not planned_takeover:
+5347:             planned_stop = True
+5348:         _shutdown_ctx = _best_effort(_snapshot, "snapshot_shutdown_context failed: %s")
+5349:         sig_name = _shutdown_ctx["signal"] if _shutdown_ctx else None
+5350: 
+5351:         if planned_takeover:
+5352:             logger.info("Received %s as a planned --replace takeover — exiting cleanly", sig_name or "SIGTERM")
+5353:         elif planned_stop:
+5354:             logger.info("Received %s as a planned gateway stop — exiting cleanly", sig_name or "SIGTERM/SIGINT")
+5355:         else:
+5356:             # Mirrored onto the runner so _stop_impl suppresses the gateway_state=stopped persist for
+5357:             # unexpected signals; operator stops take the `planned_stop` branch and leave it False (DO persist).
+5358:             _signal_initiated_shutdown[0] = runner._signal_initiated_shutdown = True
+5359:             logger.info("Received %s — initiating shutdown", sig_name or "SIGTERM/SIGINT")
+5360: 
+5361:         if _shutdown_ctx is not None:
+5362:             def _log_context() -> None:
+5363:                 # The most useful line for "gateway keeps dying" tickets.
+5364:                 from gateway.shutdown_forensics import format_context_for_log
+5365:                 logger.warning("Shutdown context: %s", format_context_for_log(_shutdown_ctx))
+5366: 
+5367:             def _diagnostic() -> None:
+5368:                 # Heavyweight (comm-only ps, pstree, dmesg), detached so it finishes even if our cgroup is torn
+5369:                 # down; bounded by an internal timeout, never blocks.
+5370:                 from gateway.shutdown_forensics import spawn_async_diagnostic
+5371:                 spawn_async_diagnostic(
+5372:                     _hermes_home / "logs" / "gateway-shutdown-diag.log", _shutdown_ctx["signal"], timeout_seconds=5.0)
+5373: 
+5374:             _best_effort(_log_context, "format_context_for_log failed: %s")
+5375:             _best_effort(_diagnostic, "spawn_async_diagnostic failed: %s")
+
+5857:     # Control socket first: once shutdown begins we are no longer a truthful "serving here" answer and a
+5858:     # successor must be able to bind. Early-exit paths rely on the atexit cleanup_files hook instead.
+5859:     if _control_server is not None:
+5860:         try:
+5861:             await _control_server.stop()
+5862:         except Exception:
+5863:             logger.debug("Control socket stop failed (non-fatal)", exc_info=True)
+5864: 
+5865:     def _stop_keepalive() -> None:
+5866:         from hermes_cli.nous_auth_keepalive import stop_nous_auth_keepalive
+5867:         stop_nous_auth_keepalive()
+5868: 
+5869:     _best_effort(_stop_keepalive)
+5870: 
+5871:     # Never join(): an in-flight cron delivery is a coroutine on THIS loop; a sync join would drop it.
+5872:     # Stop cron scheduler + housekeeping cleanly. These MUST be awaited cooperatively, not join()ed. A cron
+5873:     # delivery in flight when the gateway restarts is a coroutine scheduled onto THIS event loop
+5874:     # (safe_schedule_threadsafe); the ticker thread is blocked on its future.result(). A synchronous
+5875:     # cron_thread.join() would block the loop, so that delivery could never run — it timed out and the
+5876:     # message was silently dropped (#58818). Awaiting keeps the loop alive so the in-flight delivery
+5877:     # finishes before we tear down.
+5878:     cron_stop.set()
+5879:     _stop_cron_provider(cron_provider)
+5880:     if not await _await_thread_exit(cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT):
+5881:         logger.warning("Cron ticker did not exit within %.0fs of shutdown — an in-flight "
+5882:                        "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT)
+5883:     await _await_thread_exit(housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT)
+5884: 
+5885:     # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
+5886:     _planned_stop_watcher_stop.set()
+5887:     _planned_stop_watcher_thread.join(timeout=2)
+5888: 
+5889:     # Never suppressed: a raise here is a real teardown failure (it once hid a changed signature,
+5890:     # leaving every MCP connection and the shared loop up while the gateway reported a clean exit).
+5891:     try:
+5892:         await _shutdown_mcp_servers_nonblocking(config=getattr(runner, "config", None))
+5893:     except Exception:
+5894:         logger.warning("MCP shutdown failed; connections may be left open", exc_info=True)
+5895: 
+5896:     if not await _join_gateway_stop_for_exit(runner):
+5897:         return False
+5898: 
+5899:     # The failure verdict comes AFTER the cooperative teardown: returning early here leaked the
+5900:     # cron ticker + housekeeping threads (and open MCP connections) for embedded callers (#12175).
+5901:     return _resolve_gateway_exit_verdict(runner, _signal_initiated_shutdown[0])
+
+6114:     try:
+6115:         logger.warning(
+6116:             "FRW_STARTUP_SUFFIX_V1 event=ENTER boundary=CRON_HOUSEKEEPING mono_ns=%d",
+6117:             time.monotonic_ns(),
+6118:         )
+6119:     except Exception:
+6120:         pass
+6121:     cron_stop, cron_provider, cron_thread, housekeeping_thread = (
+6122:         _start_gateway_start_cron_and_housekeeping(runner))
+6123:     try:
+6124:         logger.warning(
+6125:             "FRW_STARTUP_SUFFIX_V1 event=RETURNED boundary=CRON_HOUSEKEEPING mono_ns=%d",
+6126:             time.monotonic_ns(),
+6127:         )
+6128:     except Exception:
+6129:         pass
+6130: 
+6131:     # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
+6132:     try:
+6133:         logger.warning(
+6134:             "FRW_STARTUP_SUFFIX_V1 event=ENTER boundary=SYSTEMD_WATCHDOG mono_ns=%d",
+6135:             time.monotonic_ns(),
+6136:         )
+6137:     except Exception:
+6138:         pass
+6139:     runner._start_systemd_watchdog()
+6140:     try:
+6141:         logger.warning(
+6142:             "FRW_STARTUP_SUFFIX_V1 event=RETURNED boundary=SYSTEMD_WATCHDOG mono_ns=%d",
+6143:             time.monotonic_ns(),
+6144:         )
+6145:     except Exception:
+6146:         pass
+
+6281:     def _mark_exited() -> None:
+6282:         # Single funnel every graceful exit passes through, so the next boot's unclean-death detector
+6283:         # fires only for genuine SIGKILL/OOM/VM deaths. Ownership-guarded against an old --replace life.
+6284:         from hermes_cli.observability.shared_metrics_process import stamp_exit
+6285:         stamp_exit("clean")  # the exit-metrics marker too: os._exit skips its atexit stamp (never raises)
+6286:         from gateway.lifecycle_ledger import mark_exited
+6287:         mark_exited(exit_code, reason="graceful_shutdown")
+6288: 
+6289:     def _drain_logs() -> None:
+6290:         # os._exit bypasses the listener's atexit drain. Bounded, no restart — NOT flush_log_queue():
+6291:         # a listener wedged on the rotation lock would re-freeze shutdown in an unbounded stop() join.
+6292:         from hermes_logging import drain_log_queue
+6293:         drain_log_queue(timeout=1.0)
+6294: 
+6295:     _best_effort(_release_gateway_runtime_on_exit)
+6296:     if _d13_runtime_ownership_unconfirmed():
+6297:         exit_code = 1
+6298:     else:
+6299:         _best_effort(_mark_exited)
+6300:     _best_effort(_drain_logs)
+6301:     os._exit(exit_code)

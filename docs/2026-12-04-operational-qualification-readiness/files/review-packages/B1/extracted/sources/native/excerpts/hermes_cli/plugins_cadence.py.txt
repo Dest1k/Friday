@@ -1,0 +1,129 @@
+hermes_cli/plugins_cadence.py
+Full source SHA-256: d8b776f991c01310f501bc2560ee6f7587523e0a50eb95149bf771238665eb29
+Lines: 40-54, 135-198, 206-249
+
+40: def check_interval_hours(config_get: Callable = None) -> float:
+41:     """plugins.auto_update_check_hours; 0 disables; default 24."""
+42:     if config_get is None:
+43:         config_get = _default_config_get
+44:     try:
+45:         value = config_get("plugins", "auto_update_check_hours")
+46:     except Exception:
+47:         return _DEFAULT_INTERVAL_HOURS
+48:     if value is None:
+49:         return _DEFAULT_INTERVAL_HOURS
+50:     try:
+51:         hours = float(value)
+52:     except (TypeError, ValueError):
+53:         return _DEFAULT_INTERVAL_HOURS
+54:     return max(0.0, hours)
+
+135:     run_checks_fn: Callable[..., list],
+136:     plugins_dir: Path,
+137:     apply_updates_fn: Optional[Callable[[str], None]],
+138:     log,
+139:     config_get: Callable = None,
+140: ) -> list:
+141:     check_ok = True
+142:     warning = ""
+143:     try:
+144:         results = run_checks_fn(plugins_dir)
+145:     except Exception:
+146:         warning = "plugin update check failed"
+147:         log.warning(warning, exc_info=True)
+148:         results = []
+149:         check_ok = False
+150: 
+151:     try:
+152:         from pm import receipt
+153:         token = receipt.begin("plugin-check")
+154:         receipt.record_plugin_checks(results)
+155:         if warning:
+156:             receipt.record_warning(warning)
+157:         updates = [r for r in results if getattr(r, "update_available", None) is True]
+158:         receipt.finalize("failed" if not check_ok else "updates-available" if updates else "ok",
+159:                          exit_code=0 if check_ok else 1, token=token)
+160:     except Exception:
+161:         log.debug("plugin-check receipt write failed", exc_info=True)
+162: 
+163:     # ONE actionable line (a log, not a system-prompt mutation — cache safe)
+164:     updates = [r for r in results if getattr(r, "update_available", None) is True]
+165:     needs_fixing = [r for r in results if getattr(r, "needs_fixing", None)]
+166:     if updates:
+167:         names = ", ".join(r.name for r in updates)
+168:         log.info(
+169:             "plugin updates available: %s — run `hermes plugins check-updates` "
+170:             "and `hermes plugins update <name>`",
+171:             names,
+172:         )
+173:     if needs_fixing:
+174:         names = ", ".join(r.name for r in needs_fixing)
+175:         log.warning(
+176:             "plugin update_url mismatches need attention: %s — run "
+177:             "`hermes plugins trust-update-url <name>` after review",
+178:             names,
+179:         )
+180: 
+181:     # Opt-in unattended apply: git rows ONLY, scan-gated by the update
+182:     # path itself. Pinned/manual/drift/pip are never auto-applied
+183:     # (their update_available is False/None or their class excludes it).
+184:     if apply_updates_fn and updates and auto_apply_enabled(config_get):
+185:         for r in updates:
+186:             if getattr(r, "klass", "") == "git":
+187:                 try:
+188:                     apply_updates_fn(r.name)
+189:                 except (Exception, SystemExit):
+190:                     log.warning("auto-apply of %s failed", r.name, exc_info=True)
+191: 
+192:     # stamp the marker AFTER a completed run (even a failed one — a
+193:     # failing check retrying every tick would hammer the network)
+194:     try:
+195:         marker = _markers_dir() / "last-run"
+196:         marker.write_text(str(int(time.time())), encoding="utf-8")
+197:     except OSError:
+198:         pass
+
+206: def maybe_run_gateway_check(
+207:     *,
+208:     run_checks_fn: Optional[Callable[..., list]] = None,
+209:     apply_updates_fn: Optional[Callable[[str], None]] = None,
+210:     plugins_dir: Optional[Path] = None,
+211:     log=None,
+212:     now: Optional[float] = None,
+213: ) -> Optional[list]:
+214:     """The tick every gateway boot / housekeeping pass calls.
+215: 
+216:     Fills in the REAL seams ``run_scheduled_check`` leaves injectable:
+217:     the same read-only ``plugins_updates.run_checks`` the manual
+218:     ``hermes plugins check-updates`` uses (urllib feed fetch, git
+219:     ls-remote, PyPI latest), the real plugins dir, and the manual
+220:     ``hermes plugins update <name>`` flow as the opt-in apply path —
+221:     auto-apply rides the identical security/consent/scan pipeline.
+222: 
+223:     Returns the check results, or None when not due / disabled. Due-gated
+224:     by ``plugins.auto_update_check_hours`` (0 disables); a network error
+225:     costs one warning and a stamped marker — never an apply.
+226:     """
+227:     if plugins_dir is None:
+228:         from hermes_cli import plugins_cmd
+229: 
+230:         plugins_dir = plugins_cmd._plugins_dir()
+231:     if run_checks_fn is None:
+232:         # ONE shared network-default implementation — plugins_updates
+233:         # owns default_fetch / default_ls_remote / _default_pypi_latest;
+234:         # the manual `hermes plugins check-updates` passes the same
+235:         # defaults. No boilerplate re-derivation here.
+236:         from hermes_cli.plugins_updates import run_checks
+237: 
+238:         run_checks_fn = run_checks
+239:     if apply_updates_fn is None:
+240:         from hermes_cli import plugins_cmd
+241: 
+242:         from functools import partial
+243:         apply_updates_fn = partial(plugins_cmd.cmd_update, interactive=False)
+244:     return run_scheduled_check(
+245:         run_checks_fn=run_checks_fn,
+246:         plugins_dir=plugins_dir,
+247:         apply_updates_fn=apply_updates_fn,
+248:         log=log,
+249:         now=now,

@@ -1,0 +1,60 @@
+gateway/status.py
+Full source SHA-256: cb8cf458955e1baa3e279d4ec37b45dfab1041434ebf6c6c57bccf51be94eb2b
+Lines: 302-330, 1806-1815, 2063-2077
+
+302: def _get_pid_path() -> Path:
+303:     return _get_process_hermes_home() / "gateway.pid"
+304: 
+305: 
+306: def _get_gateway_lock_path(pid_path: Optional[Path] = None) -> Path:
+307:     return (pid_path or _get_pid_path()).with_name(_GATEWAY_LOCK_FILENAME)
+308: 
+309: 
+310: def _get_runtime_status_path() -> Path:
+311:     return _get_process_hermes_home() / _RUNTIME_STATUS_FILE
+312: 
+313: 
+314: def _get_lock_dir() -> Path:
+315:     """Cross-profile rendezvous dir for machine-local locks; ``HERMES_GATEWAY_LOCK_DIR`` overrides.
+316: 
+317:     Scope is the **OS user**, not the kernel host: separate users have separate ``$HOME``s,
+318:     separate ``~/.hermes`` profile roots and separate credentials, so "one gateway per host"
+319:     means "one per host per OS user". Holds the token-scoped locks (:func:`acquire_scoped_lock`)
+320:     and the host-role lock + rendezvous record (``gateway/host_rendezvous.py``); the per-home
+321:     ``gateway.pid``/``gateway.lock`` above deliberately stay under each profile's HERMES_HOME.
+322:     """
+323:     override = os.getenv("HERMES_GATEWAY_LOCK_DIR")
+324:     if override:
+325:         return Path(override)
+326:     # XDG spec: a relative $XDG_STATE_HOME is INVALID and must be ignored. Honouring one made the
+327:     # lock dir CWD-relative, so two serves started from different directories shared no singleton.
+328:     state_home_env = os.getenv("XDG_STATE_HOME") or ""
+329:     state_home = Path(state_home_env) if os.path.isabs(state_home_env) else Path.home() / ".local" / "state"
+330:     return state_home / "hermes" / _LOCKS_DIRNAME
+
+1806: def _pid_marker_names_self(target_pid: int, target_start_time: Any) -> bool:
+1807:     """PID match with an optional start-time PID-reuse guard (watcher probe + consume). Both start
+1808:     times known -> must match; either unknown -> PID equality decides (bounded by the marker TTL):
+1809:     ``_get_process_start_time`` is None without /proc (macOS, native Windows -- where the
+1810:     planned-stop watcher matters most) and requiring a match there would misclassify a legitimate
+1811:     ``hermes gateway stop`` as an unexpected exit revived by the service manager."""
+1812:     if target_pid != os.getpid():
+1813:         return False
+1814:     our_start_time = _get_process_start_time(target_pid)
+1815:     return None in (target_start_time, our_start_time) or target_start_time == our_start_time
+
+2063: def write_planned_stop_marker(target_pid: int) -> bool:
+2064:     """Record that ``target_pid`` is being stopped intentionally: unexpected SIGTERM exits non-zero
+2065:     so service managers revive the gateway; the CLI writes this first so a deliberate stop exits
+2066:     cleanly."""
+2067:     return _write_marker(_get_planned_stop_marker_path(), {
+2068:         "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
+2069:         "stopper_pid": os.getpid(), "written_at": _utc_now_iso(),
+2070:     })
+2071: 
+2072: 
+2073: def consume_planned_stop_marker_for_self() -> bool:
+2074:     """Return True when the current process is being intentionally stopped."""
+2075:     return _consume_pid_marker_for_self(
+2076:         _get_planned_stop_marker_path(), ttl_s=_PLANNED_STOP_MARKER_TTL_S
+2077:     )

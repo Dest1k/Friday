@@ -1,0 +1,173 @@
+gateway/run_startup.py
+Full source SHA-256: 20d85f2e8a99a635ab4dd7db692bef16ec0b3727bd7028d93a704da03f2c55a8
+Lines: 495-525, 761-788, 805-854, 1098-1128, 1832-1856
+
+495:             phase = "target_scope"
+496:             # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
+497:             # a disconnected bot's retry budget because another bot on that platform is online.
+498:             _profile_adapters = getattr(self, "_profile_adapters", None) or {}
+499:             _pval = lambda p: getattr(p, "value", str(p))  # noqa: E731
+500:             _deliverable_targets = {(_pval(p), "default") for p in self.adapters}
+501:             # Legacy rows (no adapter_profile) are unambiguous only without multiplexing; else fail closed.
+502:             if not _profile_adapters:
+503:                 _deliverable_targets.update((_pval(p), None) for p in self.adapters)
+504:             for _profile, _adapters in _profile_adapters.items():
+505:                 _deliverable_targets.update((_pval(p), _profile) for p in _adapters)
+506:             # Observation commits to the EXACT existing target set passed below.
+507:             # Generic/manual claims and scoped reconnect do not certify a full boot.
+508:             target_scope = None
+509:             if _boot_generation is not None:
+510:                 try:
+511:                     target_scope = self._delivery_boot_target_scope(_deliverable_targets)
+512:                 except Exception:
+513:                     pass  # Observation failure cannot change the delivery policy.
+514:             self._delivery_boot_sweep_update(_boot_generation,
+515:                 target_scope_sha256=target_scope,
+516:                 target_count=len(_deliverable_targets), sweep_outcome="running",
+517:                 sweep_started_monotonic=time.monotonic())
+518:             entered = getattr(self, "_delivery_boot_sweep_entered", None)
+519:             def _sweep():
+520:                 if _boot_generation is not None and entered is not None and entered[0] == _boot_generation:
+521:                     # Synchronous invocation boundary; this is not a commit receipt.
+522:                     entered[1].set()
+523:                 return sweep_recoverable(None,
+524:                     deliverable_platforms={platform for platform, _ in _deliverable_targets},
+525:                     deliverable_targets=_deliverable_targets)
+
+761:     def _resume_pending_candidates(self, platform=None) -> Optional[list]:
+762:         """Snapshot resume-pending entries (optionally scoped to ``platform``); None when
+763:         enumeration failed or the restart-loop breaker tripped for this boot."""
+764:         try:
+765:             with self.session_store._lock:  # noqa: SLF001 — snapshot under lock
+766:                 self.session_store._ensure_loaded_locked()  # noqa: SLF001
+767:                 candidates = [
+768:                     entry for entry in self.session_store._entries.values()  # noqa: SLF001
+769:                     if entry.resume_pending
+770:                     and not entry.suspended
+771:                     and entry.origin is not None
+772:                     and entry.resume_reason in self._AUTO_RESUME_REASONS
+773:                     and (platform is None or entry.origin.platform == platform)
+774:                 ]
+775:         except Exception as exc:
+776:             logger.warning("Failed to enumerate resume-pending sessions: %s", exc)
+777:             return None
+778:         # Restart-loop breaker: only boots WITH restart-interrupted sessions count; when tripped, skip
+779:         # auto-resume for THIS boot only (inbound still served; sessions stay resume_pending).
+780:         if candidates:
+781:             try:
+782:                 from gateway import restart_loop_guard as _rlg
+783:                 _max_restarts, _window, _max_gap = self._restart_loop_guard_config()
+784:                 if _rlg.check_and_record(_max_restarts, _window, max_gap_seconds=_max_gap):
+785:                     return None
+786:             except Exception as exc:  # noqa: BLE001 — breaker must fail OPEN
+787:                 logger.debug("Restart-loop guard check skipped: %s", exc)
+788:         return candidates
+
+805:     def _schedule_resume_pending_sessions(self, platform=None) -> int:
+806:         """Auto-continue fresh restart-interrupted sessions: synthesize an empty-text turn (the
+807:         ``_is_resume_pending`` injection path owns the wording). Sessions whose adapter is offline stay
+808:         ``resume_pending`` for the reconnect watcher, which re-calls this scoped to that ``platform``;
+809:         sessions with a running agent are skipped so none is resumed twice."""
+810:         from gateway.run import (
+811:             _AGENT_PENDING_SENTINEL, _auto_continue_freshness_window, _is_fresh_gateway_interruption,
+812:         )
+813:         from gateway.session_lifecycle import managed_file_recovery_state
+814:         window = _auto_continue_freshness_window()
+815:         candidates = self._resume_pending_candidates(platform)
+816:         if candidates is None:
+817:             return 0
+818:         scheduled = 0
+819:         for entry in candidates:
+820:             if managed_file_recovery_state(entry) is not None:
+821:                 # Includes a normal marker clear with an existing pending flag;
+822:                 # only a genuinely new host turn invalidates this generation.
+823:                 continue
+824:             if (getattr(self, "_delivery_resume_recovery_failed", False)
+825:                     and entry.origin.platform == Platform.TELEGRAM):
+826:                 continue  # retain the marker until a successful ledger recovery
+827:             if self._delivery_resume_generation(entry) in getattr(self, "_delivery_resume_veto", ()):
+828:                 continue  # this exact answered generation is owned by the delivery ledger
+829:             # Epoch math: the marker was stamped naive-local by the previous process, possibly
+830:             # on the other side of a DST change; wall-clock subtraction is off by the shift.
+831:             marker = entry.last_resume_marked_at or entry.updated_at
+832:             if not _is_fresh_gateway_interruption(marker, window_secs=window):
+833:                 continue
+834:             # Already being resumed (e.g. scheduled at startup, still in-flight) — no second turn.
+835:             if self._is_session_running(entry.session_key):
+836:                 continue
+837:             source = self._restored_source(entry)
+838:             adapter = self._delivery_adapter_for(source)
+839:             if adapter is None:
+840:                 logger.debug(
+841:                     "Skipping auto-resume for %s: adapter not ready for %s", entry.session_key,
+842:                     getattr(source.platform, "value", source.platform),
+843:                 )
+844:                 continue
+845:             if not self._resume_owner_authorized(entry.session_key, source):
+846:                 continue
+847:             # Claim the slot *before* spawning so an inbound message arriving before the task's first
+848:             # await queues instead of building a duplicate AIAgent.
+849:             _resume_state = self._session_state(entry.session_key)
+850:             _resume_state.turn.agent = _AGENT_PENDING_SENTINEL
+851:             _resume_state.turn.started_ts = time.time()
+852:             self._persist_active_agents()
+853:             # Empty-text internal event: the _is_resume_pending branch prepends the reason-aware note.
+854:             event = MessageEvent(text="", message_type=MessageType.TEXT, source=source, internal=True)
+
+1098:     def _start_hosted_room_worker_sync(self):
+1099:         """Start the local Group Chat worker without importing the dashboard."""
+1100:         from hermes_cli.friday_user_scope import policy
+1101:         from hermes_constants import get_hermes_home
+1102:         if policy(get_hermes_home()) is not None:
+1103:             from gateway.hosted_room_native import get_native_room_service
+1104:             service = get_native_room_service(self)
+1105:             self._hosted_room_worker_route = "native"
+1106:         else:
+1107:             # Unmanaged local and peer rooms keep their existing session
+1108:             # backend and topology. This branch supplies no product grant.
+1109:             import tui_gateway.server  # noqa: F401
+1110:             from tui_gateway import methods_groups
+1111:             service = methods_groups.get_hosted_room_service()
+1112:             if service is None:
+1113:                 service = methods_groups.start_hosted_room_service()
+1114:             if service is None:
+1115:                 raise RuntimeError("Group Chat worker has no bound session backend")
+1116:             self._hosted_room_worker_route = "legacy"
+1117:         status = service.runtime.status()
+1118:         if not status.get("running") or status.get("stopping"):
+1119:             raise RuntimeError("Group Chat worker did not start")
+1120:         return service
+1121: 
+1122:     async def _ensure_hosted_room_worker(self):
+1123:         return await asyncio.to_thread(self._start_hosted_room_worker_sync)
+1124: 
+1125:     async def _hosted_room_worker_watcher(self, interval: float = 1.0) -> None:
+1126:         """Keep the room worker alive for the messaging gateway lifetime."""
+1127:         while self._running:
+1128:             await self._ensure_hosted_room_worker()
+
+1832:     async def _start_post_connect_services(self, connected_count: int) -> None:
+1833:         """Room worker, heartbeat, gateway:startup hook, channel directory, /update notice."""
+1834:         if self._startup_should_abort():
+1835:             return
+1836:         from gateway.run import _hermes_home
+1837:         try:
+1838:             await self._ensure_hosted_room_worker()
+1839:         except Exception:
+1840:             logger.error(
+1841:                 "Group Chat worker failed to start; mutating Group Chat commands "
+1842:                 "will fail closed until supervision recovers it", exc_info=True,
+1843:             )
+1844:         if self._startup_should_abort():
+1845:             return
+1846:         self._spawn_supervised(self._hosted_room_worker_watcher, "hosted_room_worker")
+1847:         self._start_loop_heartbeat_task()
+1848:         from gateway.run_heartbeat_restore import restore_heartbeat_watches
+1849:         self._start_heartbeat_poller()  # Keep retrying even when the first scan is empty.
+1850:         await restore_heartbeat_watches(self)
+1851:         if self._startup_should_abort():
+1852:             return
+1853:         hook_count = len(self.hooks.loaded_hooks)
+1854:         if hook_count:
+1855:             logger.info("%s hook(s) loaded", hook_count)
+1856:         await self.hooks.emit("gateway:startup", {"platforms": [p.value for p in self.adapters]})

@@ -1,0 +1,115 @@
+gateway/run_shutdown.py
+Full source SHA-256: 60e50719ade0cb0b66e1b31ede7d3a5f190b47d804f4c6fe4ef5c6de8a383daf
+Lines: 66-84, 1902-1913, 2120-2179, 2335-2351
+
+66: def _resolve_gateway_exit_verdict(runner, signal_initiated_shutdown: bool) -> bool:
+67:     """Resolve the process verdict after either startup abort or normal shutdown."""
+68:     if _exit_with_failure_verdict(runner):
+69:         return False
+70:     if runner.exit_code is not None:
+71:         raise SystemExit(runner.exit_code)
+72:     if signal_initiated_shutdown and not runner._restart_requested:
+73:         logger.info(
+74:             "Exiting with code 1 (signal-initiated shutdown without restart "
+75:             "request) so the service manager can revive the gateway."
+76:         )
+77:         return False
+78:     # Older restart paths may not set ``runner.exit_code``; retain the service-restart fallback.
+79:     if runner._restart_via_service:
+80:         logger.info(
+81:             "Exiting with code %d (service-restart requested) so the service "
+82:             "manager relaunches the gateway.",
+83:             GATEWAY_SERVICE_RESTART_EXIT_CODE,
+84:         )
+
+1902:         stop_room_worker = getattr(self, "_stop_hosted_room_worker", None)
+1903:         if callable(stop_room_worker):
+1904:             try:
+1905:                 if not await stop_room_worker(timeout=5.0):
+1906:                     logger.warning(
+1907:                         "Group Chat worker is still settling durable work; the next gateway start will recover it"
+1908:                     )
+1909:             except Exception:
+1910:                 logger.warning(
+1911:                     "Group Chat worker could not stop cleanly; the next gateway start will recover durable work",
+1912:                     exc_info=True,
+1913:                 )
+
+2120:         _exec_quiesce_budget = max(
+2121:             0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0),
+2122:         )
+2123:         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
+2124:         if _exec_live:
+2125:             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
+2126:             # SQLite recover from its WAL on next open (at worst a transient "database is locked").
+2127:             logger.warning(
+2128:                 "Shutdown phase: %d executor worker(s) still running after a %.2fs quiesce — skipping the "
+2129:                 "SessionDB close/checkpoint to avoid racing a live write (#101093); handles are left "
+2130:                 "open for SQLite to recover on next open", _exec_live, _exec_quiesce_budget,
+2131:             )
+2132:             return
+2133:         logger.info("Shutdown phase: executor quiesced at +%.2fs", ctx.elapsed())
+2134:         # Cron jobs (scheduler pool), API-server runs and deferred hygiene workers (both on the loop's
+2135:         # default executor) never touch self._executor, so the join above cannot see them. A writer that
+2136:         # outlived the drain is mid-write for the same #101093 reasons; the drain already spent its
+2137:         # budget, so no second wait — leave the handles open (#102198). The API count is the snapshot
+2138:         # taken before the adapters were released; a run whose handler task was cancelled at disconnect
+2139:         # has already left it, so that term under-counts — the live worker-scoped count below covers
+2140:         # the cancelled-handler case (#116535).
+2141:         _cron_live = self._active_cron_job_count()
+2142:         _api_live = ctx.api_live
+2143:         _api_worker_live = self._active_api_worker_count()
+2144:         _deferred_live = ctx.deferred_count()
+2145:         if _cron_live or _api_live or _api_worker_live or _deferred_live:
+2146:             logger.warning(
+2147:                 "Shutdown phase: %d cron job(s) / %d API-server run(s) / %d API-server worker(s) / "
+2148:                 "%d deferred worker(s) still running after the executor quiesce — skipping the SessionDB "
+2149:                 "close/checkpoint, leaving state.db open for the live writer (#102198, #116535)",
+2150:                 _cron_live, _api_live, _api_worker_live, _deferred_live,
+2151:             )
+2152:             return
+2153:         _step = GatewayShutdownMixin._quiet_step
+2154:         # Close SQLite session DBs so --replace's new gateway does not hit 'database is locked'.
+2155:         # ``_session_db`` is an AsyncSessionDB facade — unwrap; ``session_store`` holds ``_db``.
+2156:         _self_db = getattr(self, "_session_db", None)
+2157:         _self_db = getattr(_self_db, "_db", _self_db)
+2158:         store = getattr(self, "session_store", None)
+2159:         for _db in (_self_db, getattr(store, "_db", None)):
+2160:             if _db is not None and hasattr(_db, "close"):
+2161:                 _step("SessionDB close error", _db.close)
+2162:         # Multiplexed session_store caches one SessionDB per profile; sweep the secondary WAL locks too.
+2163:         _sweep = getattr(store, "close_all_db_handles", None)
+2164:         if _sweep is not None:
+2165:             _step("SessionDB handle sweep error", _sweep)
+2166:         # Same sweep for the runner's own per-profile session_search handles.
+2167:         _step("Runner SessionDB handle sweep error", lambda: GatewayRunner.close_all_session_db_handles(self))
+2168: 
+2169:         def _close_shared() -> None:
+2170:             # Shared SessionDB instances still held by the process-wide registry (tools, cron, mirror).
+2171:             # This is the safety net that guarantees no WAL write lock survives past gateway shutdown
+2172:             # (#90837).
+2173:             from hermes_state_registry import close_all
+2174:             closed = close_all()
+2175:             if closed:
+2176:                 logger.debug("Closed %d shared SessionDB instance(s) at shutdown", closed)
+2177: 
+2178:         _step("Shared SessionDB close error", _close_shared)
+2179:         logger.info("Shutdown phase: SessionDB close done at +%.2fs", ctx.elapsed())
+
+2335:         # Commit the verified ownership decision without yielding the loop.
+2336:         # Clean-shutdown marker skips crash-turn recovery next boot; a timed-out drain left
+2337:         # half-finished sessions, so no marker — the next startup recovers their turn markers.
+2338:         if not ctx.timed_out:
+2339:             with suppress(Exception):
+2340:                 (_hermes_home / ".clean_shutdown").touch()
+2341:         else:
+2342:             logger.info(
+2343:                 "Skipping .clean_shutdown marker — drain timed out with "
+2344:                 "interrupted agents; next startup will recover their interrupted turns."
+2345:             )
+2346:         remove_pid_file()
+2347:         release_gateway_runtime_lock()
+2348:         ctx.exit_confirmed = True
+2349:         await flush_status(terminal=True)
+2350:         _shutdown_gateway_health_export(self)
+2351:         logger.info("Gateway stopped (total teardown %.2fs)", ctx.elapsed())

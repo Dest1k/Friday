@@ -1,0 +1,47 @@
+SHA-256 of exact file: 3ad1e886fd543e706644a560f6adc77bf3dff4b8535049e2c0fd0f15035081bb
+
+735:                      and verify_artifact(store_fd, release_id, release_id, manifest_sha, admission_sha,
+736:                                          deadline=deadline) == manifest, "store_publish_readback")
+737:             return manifest
+738:         finally:
+739:             os.close(stage_fd)
+740:     finally:
+741:         os.close(source_fd)
+742: 
+743: 
+744: # File-only coordinator. Fixture providers are not product authority adapters.
+745: 
+746: 
+747: _PHASES = frozenset(('release-add', 'release-verify', 'release-install', 'release-update', 'release-status'))
+748: _SCHEMA = 'friday.release-offline.v1'
+749: _ROLE_SOURCE = 'hermes-agent.source.json'
+750: _MARKER = 'FRIDAY-INSTALL.json'
+751: _POINT_FIELDS = frozenset(('recovery_point_id', 'payload_manifest_sha256', 'manifest_sha256', 'archive_sha256', 'seal_sha256', 'cut_id'))
+752: _REQUEST_FIELDS = frozenset(('op', 'instance', 'mode', 'release_id', 'manifest_sha256', 'admission_sha256', 'preimage'))
+753: _FS_SECONDS = 30
+754: _MAX_OPS = 128
+755: _MAX_EVENTS = 512
+756: _J_LIMIT = 4 * 1024 * 1024
+757: _J_AGG_LIMIT = 8 * 1024 * 1024
+758: _J_SCAN_LIMIT = 48 * 1024 * 1024
+
+1653: def execute(lease, request, evidence, *, fault=None):
+1654:     """Test-only placement of closed file roles. No product/manager/custody calls."""
+1655:     _must(type(lease) is Lease and isinstance(evidence, _FixtureEvidence), 'HELD_CONTEXT_REQUIRED')
+1656:     lease.check()
+1657:     _must(not lease._claimed, 'LEASE_ATTEMPT_CONSUMED')
+1658:     _must(_tx_closed(request, _REQUEST_FIELDS) and all(_token(request[k]) for k in ('op','instance','release_id')) and
+1659:           all(_hex(request[k]) for k in ('manifest_sha256','admission_sha256','preimage')) and
+1660:           request['mode'] in ('FRESH_INSTALL','EXISTING_UPGRADE'), 'REQUEST_INVALID')
+1661:     lease._claimed = True
+1662:     request = strict(encoded(request))
+1663:     op = request['op']
+1664:     fresh = request['mode'] == 'FRESH_INSTALL'
+1665:     manifest = verify_artifact(lease.sfd, request['release_id'], request['release_id'],
+
+2084: def cli(phase, input_path, *, started):
+2085:     """One dispatcher; no credentials, admission issuance, or product execution."""
+2086:     try:
+2087:         _must(phase in _PHASES and 0 <= time.monotonic() - started < _FS_SECONDS, 'REQUEST_INVALID')
+2088:         if phase in ('release-add', 'release-install', 'release-update'):
+2089:             return 2, {'state': 'HOLD', 'phase': phase, 'reason': 'OFFLINE_ADMISSION_UNBOUND'}

@@ -1,0 +1,69 @@
+gateway/config_loader.py
+Full source SHA-256: dd3027d8f55b1871e5b80578538ce5a1cb9d78515cdfb1aa5b4c3c548bbaae43
+Lines: 22-34, 86-104, 513-543
+
+22: def load_legacy_gateway_json(home: Path) -> Any:
+23:     """Legacy ``gateway.json`` base layer (config.yaml keys always win). Malformed → ``{}`` + warning."""
+24:     path = home / "gateway.json"
+25:     if not path.exists():
+26:         return {}
+27:     try:
+28:         with open(path, "r", encoding="utf-8-sig") as f:
+29:             data = json.load(f) or {}
+30:         logger.info("Loaded legacy %s — consider moving settings to config.yaml", path)
+31:         return data
+32:     except Exception as e:
+33:         logger.warning("Failed to load %s: %s", path, e)
+34:         return {}
+
+86: # (yaml key, gw_data key, mode, accept(value) -> bool, transform(value))
+87: _TOPLEVEL_BRIDGE: tuple = (
+88:     ("quick_commands", "quick_commands", "none", _quick_commands_ok, None),
+89:     ("stt", "stt", "presence", lambda v: isinstance(v, dict), None),
+90:     *_presence("stt_echo_transcripts", "group_sessions_per_user", "thread_sessions_per_user"),
+91:     ("multiplex_profiles", "multiplex_profiles", "gwdata", None, None),
+92:     *_presence("room_link_url"),
+93:     ("profile_routes", "profile_routes", "none", lambda v: isinstance(v, list), None),
+94:     *_presence("max_concurrent_sessions"),
+95:     ("systemd_watchdog_seconds", "systemd_watchdog_seconds", "nested", None, None),
+96:     ("streaming", "streaming", "dict", None, None),
+97:     *_presence(
+98:         "reset_triggers", "always_log_local", "write_sessions_json", "loop_watchdog",
+99:         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s", "loop_watchdog_max_strikes",
+100:         "filter_silence_narration",
+101:     ),
+102:     ("unauthorized_dm_behavior", "unauthorized_dm_behavior", "presence", None, _dm_behavior_choice),
+103:     *_presence("unauthorized_dm_decline_message"),
+104: )
+
+513: def load_yaml_layer(home: Path, gw_data: dict) -> None:
+514:     """Overlay ``read_yaml_layers`` onto *gw_data* in place. Raises on any failure (caller warns + falls back)."""
+515:     yaml_cfg = read_yaml_layers(home)
+516:     if not yaml_cfg:
+517:         return
+518: 
+519:     gateway_section = yaml_cfg.get("gateway")
+520:     bridge_toplevel_keys(yaml_cfg, gateway_section, gw_data)
+521:     gateway_platforms = gateway_section.get("platforms") if isinstance(gateway_section, dict) else None
+522:     platforms_data = merge_platform_sections(yaml_cfg, gateway_section, gw_data)
+523: 
+524:     try:
+525:         from hermes_cli.plugins import discover_plugins
+526:         discover_plugins()  # idempotent
+527:         from gateway.platform_registry import platform_registry as registry
+528:     except Exception as e:
+529:         logger.debug("plugin discovery skipped: %s", e)
+530:         registry = None
+531: 
+532:     targets = shared_loop_targets(registry)
+533:     # "Authored" is config.yaml only: a scratch merge leaves out the legacy gateway.json extra
+534:     # already in ``platforms_data``, which stays the base layer every config.yaml key overrides.
+535:     authored = snapshot_authored_extra(merge_platform_sections(yaml_cfg, gateway_section, {}))
+536:     from hermes_cli import managed_scope
+537:     managed_extra = _apply_managed_extra(authored, managed_scope.apply_managed_overlay({}), platforms_data)
+538:     warned: set = set()  # one warning per conflicting (platform, key) across both copy sites
+539:     bridge_platform_shared_keys(
+540:         yaml_cfg, gateway_platforms, gw_data, platforms_data, targets, warned=warned, authored=authored)
+541:     apply_plugin_yaml_hooks(yaml_cfg, gateway_platforms, platforms_data, registry,
+542:                             warned=warned, authored=authored, managed_extra=managed_extra)
+543:     bridge_core_env_settings(yaml_cfg, platforms_data)

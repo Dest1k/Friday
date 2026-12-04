@@ -1,0 +1,56 @@
+gateway/run_watchers.py
+Full source SHA-256: 43fad16634bc4a8ead2c67098a5954f63382e54c75a16a56ba23c5c845a4518a
+Lines: 40-75, 214-228
+
+40:     async def _session_housekeeping_watcher(self, interval: int = 300):
+41:         """Reclaim resources without ending durable conversations."""
+42:         await asyncio.sleep(60)
+43:         while self._running:
+44:             try:
+45:                 await self._session_housekeeping()
+46:             except Exception as e:
+47:                 logger.debug("Session housekeeping error: %s", e)
+48:             await _interruptible_sleep(self, interval)
+49: 
+50:     async def _session_housekeeping(self) -> None:
+51:         """Idle/pressure agent-cache sweeps plus the hourly SessionStore prune."""
+52:         try:
+53:             if evicted := self._sweep_idle_cached_agents():
+54:                 logger.info("Agent cache idle sweep: evicted %d agent(s)", evicted)
+55:         except Exception as e:
+56:             logger.debug("Idle agent sweep failed: %s", e)
+57:         # Neither LRU cap nor idle TTL knows what a cached transcript costs in memory.
+58:         try:
+59:             # Neither the LRU cap nor the idle TTL is aware of how much memory a cached transcript costs, so
+60:             # a busy gateway keeps every warm session's tool output resident until RSS hits the cgroup limit
+61:             # (#80764). Shed LRU transcripts once the heap is over budget; they reload from the persisted
+62:             # session on the next turn.
+63:             self._sweep_agent_cache_under_pressure()
+64:         except Exception as e:
+65:             logger.debug("Agent cache pressure sweep failed: %s", e)
+66:         # Prune stale SessionStore entries: the dict + sessions.json otherwise grow unbounded.
+67:         prune_ts = getattr(self, "_last_session_store_prune_ts", 0.0)  # tests may omit
+68:         if time.time() - prune_ts > _SESSION_STORE_PRUNE_INTERVAL:
+69:             try:
+70:                 max_age = int(getattr(self.config, "session_store_max_age_days", 0) or 0)
+71:                 if max_age > 0 and (n := await self.async_session_store.prune_old_entries(max_age)):
+72:                     logger.info("SessionStore prune: dropped %d stale entries", n)
+73:             except Exception as e:
+74:                 logger.debug("SessionStore prune failed: %s", e)
+75:             self._last_session_store_prune_ts = time.time()
+
+214:     async def _model_catalog_refresh_watcher(self) -> None:
+215:         """Refresh the /model picker's remote catalogs every TTL window. The picker itself only
+216:         refreshes on a cold/stale open, so if nobody opens ``/model`` the cache never updates."""
+217:         from hermes_cli.model_catalog import refresh_catalogs, refresh_interval_seconds
+218:         await asyncio.sleep(30)  # let startup settle
+219:         while self._running:
+220:             try:
+221:                 await asyncio.to_thread(refresh_catalogs)
+222:             except Exception as exc:
+223:                 logger.debug("Model catalog refresh failed: %s", exc)
+224:             try:
+225:                 interval = refresh_interval_seconds()
+226:             except Exception:
+227:                 interval = 1200.0
+228:             deadline = time.monotonic() + interval

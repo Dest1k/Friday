@@ -1,0 +1,98 @@
+--- a/tests/test_product_lifecycle.py
++++ b/tests/test_product_lifecycle.py
+@@ -135,11 +135,15 @@
+                              stopped=stopped, fence=fence).state == 'STOPPED_UNQUALIFIED'
+ 
+ 
+-def test_manager_failed_exit_is_unqualified_even_after_processes_are_gone():
++@pytest.mark.parametrize(('result', 'code', 'status'), [
++    ('signal', 'killed', 9),
++    ('exit-code', 'exited', 1),
++])
++def test_manager_failed_exit_is_unqualified_even_after_processes_are_gone(result, code, status):
+     expected, before, after, stopped, fence = stopped_evidence()
+     for evidence in (before, after):
+-        evidence.update(active_state='failed', sub_state='failed', result='signal',
+-                        exec_main_code='killed', exec_main_status=9)
++        evidence.update(active_state='failed', sub_state='failed', result=result,
++                        exec_main_code=code, exec_main_status=status)
+     assert observe_lifecycle(expected, before, after, now=100, max_sample_age=5,
+                              stopped=stopped, fence=fence).state == 'STOPPED_UNQUALIFIED'
+ 
+@@ -162,6 +166,24 @@
+ def test_dead_state_alone_does_not_prove_original_process_and_cgroup_are_gone(change):
+     expected, before, after, stopped, fence = stopped_evidence()
+     stopped.update(change)
++    assert observe_lifecycle(expected, before, after, now=100, max_sample_age=5,
++                             stopped=stopped, fence=fence).state == 'TRANSITION_UNKNOWN'
++
++
++@pytest.mark.parametrize(('field', 'value'), [
++    ('main_pid', 43), ('pid_start', 91), ('invocation_id', 'other-invocation'), ('cgroup', '/other'),
++])
++def test_stop_readback_must_match_each_original_process_identity_field(field, value):
++    expected, before, after, stopped, fence = stopped_evidence()
++    stopped['source_instance'][field] = value
++    assert observe_lifecycle(expected, before, after, now=100, max_sample_age=5,
++                             stopped=stopped, fence=fence).state == 'TRANSITION_UNKNOWN'
++
++
++@pytest.mark.parametrize('sampled_at', [97, 101])
++def test_stop_readback_outside_the_manager_bracket_is_unknown(sampled_at):
++    expected, before, after, stopped, fence = stopped_evidence()
++    stopped['sampled_at'] = sampled_at
+     assert observe_lifecycle(expected, before, after, now=100, max_sample_age=5,
+                              stopped=stopped, fence=fence).state == 'TRANSITION_UNKNOWN'
+ 
+@@ -221,6 +243,23 @@
+     assert list(root.iterdir()) == []
+     with pytest.raises(OSError):
+         remove_start_permit(root, b'operation / release\n')
++
++
++def test_explicit_product_permit_does_not_create_the_default_name(tmp_path):
++    root = permit_root(tmp_path)
++    permit = b'operation / release\n'
++    assert read_start_permit(root, name='start.permit') is None
++
++    publish_start_permit(root, permit, name='start.permit')
++    assert {path.name for path in root.iterdir()} == {'start.permit'}
++    assert read_start_permit(root, name='start.permit') == permit
++    assert read_start_permit(root) is None
++    with pytest.raises(FileExistsError):
++        publish_start_permit(root, b'replacement', name='start.permit')
++
++    remove_start_permit(root, permit, name='start.permit')
++    assert read_start_permit(root, name='start.permit') is None
++    assert list(root.iterdir()) == []
+ 
+ 
+ def test_permit_rejects_symlink_parent_symlink_member_and_hardlink(tmp_path):
+@@ -279,16 +318,17 @@
+                                  permit_present=False) == 'HOLD'
+ 
+ 
+-def test_unit_template_renders_stock_service_without_administrative_effects(tmp_path):
++@pytest.mark.parametrize('permit_name', ['start-permit', 'start.permit'])
++def test_unit_template_renders_stock_service_without_administrative_effects(tmp_path, permit_name):
+     path = (Path(__file__).resolve().parents[1]
+             / 'deploy/systemd/user/friday-gateway.service.template')
+     home = tmp_path / 'home'
+-    permit = tmp_path / 'state' / 'start-permit'
++    permit = tmp_path / 'state' / permit_name
+     rendered = path.read_text().replace('@HERMES_HOME@', str(home)).replace('@START_PERMIT@', str(permit))
+     lines = rendered.splitlines()
+     assert all(value in lines for value in (
+         f'AssertPathExists={permit}', 'Type=notify', 'NotifyAccess=main', 'Restart=always',
+-        'KillMode=control-group', 'KillSignal=SIGTERM',
++        'KillMode=control-group', 'KillSignal=SIGTERM', 'SendSIGKILL=yes', 'FinalKillSignal=SIGKILL',
+     ))
+     assert all(any(line.startswith(prefix) for line in lines) for prefix in (
+         'TimeoutStartSec=', 'TimeoutStopSec=', 'WatchdogSec=', 'RestartSec=',
+@@ -296,4 +336,5 @@
+     ))
+     assert '@HERMES_HOME@' not in rendered and '@START_PERMIT@' not in rendered
+     assert 'systemctl' not in rendered and 'enable --now' not in rendered
+-    assert not any(line.startswith(('ExecStop=', 'ExecStartPre=', 'ExecStartPost=')) for line in lines)
++    assert not any(line.startswith(('ExecStop=', 'ExecStopPost=', 'ExecStartPre=', 'ExecStartPost='))
++                   for line in lines)

@@ -1,0 +1,39 @@
+gateway/shutdown_forensics.py
+Full source SHA-256: aa8b7020afaadda26742c2715e4fe4b5ea00c2b8695a5f53832933d50fb60b38
+Lines: 135-169
+
+135: def spawn_async_diagnostic(log_path: Path, signal_name: str, *,
+136:                            timeout_seconds: float = 5.0) -> Optional[int]:
+137:     """Fire-and-forget ``ps``-style snapshot appended to ``log_path``: a detached subprocess (own
+138:     ``timeout`` so a wedged ``ps`` self-cleans) rather than a blocking process listing in the signal
+139:     handler, which can freeze the loop >2s on a busy host. Returns the subprocess PID, or ``None``
+140:     on failure / Windows (bash -c is available on every POSIX target; Windows has no ps anyway).
+141:     The listing is comm-only: full argv is not persisted.
+142:     """
+143:     try:
+144:         log_path.parent.mkdir(parents=True, exist_ok=True)
+145:     except OSError:
+146:         return None
+147:     if sys.platform == "win32":
+148:         return None
+149:     script = _async_diagnostic_script(signal_name, os.getpid())
+150:     try:  # O_APPEND so concurrent diagnostics from rapid signals don't trample each other
+151:         fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+152:     except OSError:
+153:         return None
+154:     with contextlib.suppress(OSError):  # tighten logs created 0644 by earlier releases
+155:         os.fchmod(fd, 0o600)
+156:     # GNU ``timeout`` (Homebrew: ``gtimeout``) is absent from stock macOS; without it the detached
+157:     # script still cannot block teardown, so run it unbounded rather than skip the diagnostic.
+158:     timeout_bin = shutil.which("timeout") or shutil.which("gtimeout")
+159:     bound = [timeout_bin, f"{timeout_seconds:.0f}"] if timeout_bin else []
+160:     try:  # start_new_session: outlive systemd killing our cgroup (KillMode=control-group) to flush
+161:         return subprocess.Popen(
+162:             [*bound, "bash", "-c", script], stdout=fd,
+163:             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+164:             close_fds=True).pid
+165:     except OSError:
+166:         return None
+167:     finally:
+168:         with contextlib.suppress(OSError):  # subprocess inherited the fd; drop our handle
+169:             os.close(fd)
