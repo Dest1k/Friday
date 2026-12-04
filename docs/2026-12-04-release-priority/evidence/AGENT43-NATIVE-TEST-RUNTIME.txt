@@ -1,0 +1,240 @@
+## Bottom line
+
+Use **`scripts/run_tests.sh` from the NEW source copy**, in a completely unactivated environment, with **`HERMES_PYTHON` pointing to an explicitly admitted, prebuilt test interpreter**. Do not use bare pytest, `source ./activate`, or `scripts/run-in-hermes-env` during CONTROL; the latter can provision or synchronize dependencies.
+
+The existing Friday test venv is a plausible **core lifecycle/mocked-Telegram** runner without dependency installation, but it is not yet an admitted Source424 test environment. The **hard technical blocker for the complete requested matrix** is the absence of `python-telegram-bot` 22.8: real-Telegram imports and `test_admitted_ingress.py` cannot run with the supplied venv or shared cache as currently evidenced.
+
+No interpreters, tests, builds, services, VMs, models, or SQLite were executed during this investigation.
+
+## 1. Canonical runner and activation contract
+
+Project authorities:
+
+- `AGENTS.md:143-146`: always `scripts/run_tests.sh`, never bare pytest.
+- `tests/AGENTS.md:7-28`: runner supplies credential cleaning, deterministic locale/timezone, temporary Hermes homes, and per-file subprocess isolation.
+- `CONTRIBUTING.md:171-196` and `website/docs/reference/package-management.md:460-482`: tests use an independent interpreter prepared from locked `dev` and `test` groups; an external interpreter is selected with `HERMES_PYTHON`.
+- `scripts/run_tests.sh:49-74`: explicit `HERMES_PYTHON` is honored only when not activated and its `import pytest` check succeeds.
+- Otherwise, `scripts/run_tests.sh:60-68` re-executes through `run-in-hermes-env`; `scripts/_activation.sh:115-125` can invoke setup and synchronization. That path is unsuitable for a no-installation CONTROL.
+- The runner clears `PYTHONPATH`; pytest must exist in the interpreter’s own environment.
+- `-k` narrows within a file; file paths are the normal focused unit. A single-test example is:
+  ```bash
+  scripts/run_tests.sh tests/gateway/test_restart_drain.py \
+    -k test_request_restart_defers_stop_until_active_turn_finishes
+  ```
+
+### Exact supported CONTROL invocation
+
+Set these to controller-owned paths; `SRC` must be the **new separately controlled copy**, not the supplied native parent and not DEV:
+
+```bash
+SRC=/absolute/path/to/NEW/hermes-agent
+CONTROL=/absolute/path/to/fresh/control-root
+TEST_PY=/home/jericho/jericho/Friday_rework/.runtime/friday-normal-both-workers-frw032/installs/45eb40fd2d5351a9/test-environment/gen-2a3735d1074e4fcdbde221129bab21c7/venv/bin/python
+
+cd "$SRC" || exit 1
+
+env -i \
+  PATH=/usr/bin:/bin \
+  HOME="$CONTROL/home" \
+  HERMES_PYTHON="$TEST_PY" \
+  HERMES_TEST_FILE_RETRIES=0 \
+  /usr/bin/bash scripts/run_tests.sh -j 1 \
+  tests/gateway/test_lifecycle_ledger.py \
+  tests/gateway/test_lifecycle_state_db_check.py \
+  tests/gateway/test_shutdown_watchdog.py \
+  tests/gateway/test_shutdown_forensics.py \
+  tests/gateway/test_gateway_shutdown.py \
+  tests/gateway/test_shutdown_executor_quiesce.py \
+  tests/gateway/test_session_db_handle_sharing.py \
+  tests/gateway/test_runner_startup_failures.py \
+  tests/gateway/test_startup_restart_race.py \
+  tests/gateway/test_runner_fatal_adapter.py \
+  tests/gateway/test_restart_drain.py \
+  tests/gateway/test_restart_resume_pending.py \
+  tests/gateway/test_platform_reconnect.py \
+  tests/gateway/test_hosted_room_driver.py \
+  tests/gateway/test_hosted_room_gateway_lifecycle.py \
+  tests/gateway/test_busy_inbound_disposition.py \
+  tests/gateway/test_telegram_text_batching.py \
+  tests/gateway/test_failure_writer_ownership.py
+```
+
+`env -i` deliberately removes inherited `__HERMES_ACTIVATED`, `PYTHONPATH`, `PYTHONHOME`, `VIRTUAL_ENV`, credentials, and other activation state. `HOME` must be a fresh controlled directory so the runner cannot load `$HOME/.hermes/pytest_live_guard.py` or use live user state.
+
+This command is the supported mechanism; actual compatibility of the candidate venv remains unproven until the permitted control run.
+
+## 2. Existing targeted tests
+
+All references below exist in the supplied Source424-derived tree.
+
+### Shutdown, watchdog, forensics, and lifecycle ledger
+
+- `tests/gateway/test_gateway_shutdown.py::test_gateway_stop_settles_completion_batch_before_adapter_disconnect`
+- `tests/gateway/test_gateway_shutdown.py::test_gateway_stop_kills_tool_subprocesses_before_adapter_disconnect_on_timeout`
+- `tests/gateway/test_shutdown_executor_quiesce.py::test_running_executor_work_finishes_before_session_db_close`
+- `tests/gateway/test_shutdown_executor_quiesce.py::test_executor_refuses_new_work_before_session_db_close`
+- `tests/gateway/test_shutdown_executor_quiesce.py::test_stuck_worker_skips_the_session_db_close`
+- `tests/gateway/test_lifecycle_ledger.py::test_record_startup_persists_unclean_report_and_reclaims`
+- `tests/gateway/test_lifecycle_ledger.py::test_replace_handover_is_not_a_death_and_pid_reuse_is`
+- `tests/gateway/test_shutdown_watchdog.py::test_arm_shutdown_watchdog_fires_with_dump_and_exit`
+- `tests/gateway/test_shutdown_watchdog.py::test_loop_tick_witness_arms_on_posix`
+- `tests/gateway/test_shutdown_forensics.py::TestSnapshotShutdownContext::test_detects_takeover_marker_for_self`
+- `tests/gateway/test_shutdown_forensics.py::TestArgvFreePersistence::test_snapshot_and_log_line_identify_process_without_argv`
+
+### Startup, restart, failure, and `run.py` facade paths
+
+- `tests/gateway/test_runner_startup_failures.py::test_runner_exits_with_ex_config_on_nonretryable_startup_error`
+- `tests/gateway/test_runner_startup_failures.py::test_start_gateway_replace_writes_takeover_marker_before_sigterm`
+- `tests/gateway/test_startup_restart_race.py::test_startup_aborts_when_restart_begins_during_platform_connect`
+- `tests/gateway/test_startup_restart_race.py::test_failure_exit_still_stops_cron_housekeeping_and_mcp`
+- `tests/gateway/test_runner_fatal_adapter.py::test_runner_queues_retryable_runtime_fatal_for_reconnection`
+- `tests/gateway/test_restart_drain.py::test_request_restart_defers_stop_until_active_turn_finishes`
+- `tests/gateway/test_restart_resume_pending.py::test_startup_restore_waits_for_resume_before_draining_inbound`
+- `tests/gateway/test_failure_writer_ownership.py::test_gateway_failure_writer_preserves_accepted_turn_identity`
+
+### Telegram/Base accepted work and admission
+
+The relevant terminology is `_Claim.accepted`, `_gateway_accepted`, update admission, and held inbound events—not a file named `accepted_work`.
+
+- `tests/gateway/test_busy_inbound_disposition.py::test_running_session_reports_actual_fifo_disposition`
+- `tests/gateway/test_busy_inbound_disposition.py::test_telegram_queue_grace_keeps_photo_and_text_separate`
+- `tests/gateway/test_busy_session_ack.py::TestBusySessionAck::test_queue_ack_reflects_admission`
+- `tests/gateway/test_telegram_text_batching.py::TestHoldInboundAcrossReconnect::test_late_teardown_salvage_on_retired_adapter_reaches_replacement`
+- `tests/gateway/test_telegram_text_batching.py::TestHoldInboundAcrossReconnect::test_album_reconnect_cancels_owned_ack_without_replaying_claimed_member`
+- `tests/gateway/test_admitted_ingress.py::test_native_authorized_ingress_runs_actual_hook_with_plain_receipt` — **requires real PTB**
+- `tests/gateway/test_admitted_ingress.py::test_actual_native_auth_rejects_unauthorized_sender_before_hook` — **requires real PTB**
+
+`tests/gateway/conftest.py:114-182,338-340` installs Telegram mocks for ordinary adapter tests. In contrast, `test_admitted_ingress.py:1-20` deliberately removes those mocks and imports the installed SDK. Consequently, mocked adapter tests are not evidence of real Telegram dependency availability.
+
+### Room and reconnect behavior
+
+- `tests/gateway/test_platform_reconnect.py::TestPlatformReconnectWatcher::test_reconnect_retries_resume_pending_for_platform`
+- `tests/gateway/test_platform_reconnect.py::TestReconnectKeepsInboundDedup::test_held_telegram_inbound_reaches_published_replacement_once`
+- `tests/gateway/test_hosted_room_driver.py::test_restart_recovery_never_requeues_indeterminate_work`
+- `tests/gateway/test_hosted_room_driver.py::test_state_survives_sqlite_reopen_and_concurrent_duplicate_admission`
+- `tests/gateway/test_hosted_room_gateway_lifecycle.py::test_dead_room_worker_is_restarted_by_gateway_task_supervision`
+- `tests/gateway/test_hosted_room_gateway_lifecycle.py::test_gateway_restart_resumes_queued_room_for_multiplexed_profile`
+
+### Session/DB drain and preservation
+
+- `tests/gateway/test_session_db_handle_sharing.py::test_runner_borrows_the_stores_handle_instead_of_opening_a_second`
+- `tests/gateway/test_session_db_handle_sharing.py::test_runner_shutdown_sweep_leaves_the_borrowed_handle_open`
+- `tests/gateway/test_shutdown_inflight_transcript_flush.py::TestShutdownTranscriptSurvivesResumeE2E::test_interrupted_turn_persisted_and_readable_on_resume`
+- `tests/gateway/test_session_messages_shutdown_preserve.py::test_preserves_agent_history_when_flush_raises`
+- `tests/gateway/test_lifecycle_state_db_check.py::test_unclean_exit_records_the_corruption_verdict`
+
+These are native tests using temporary files and, where applicable, temporary SQLite databases; they do not require a VM or a live gateway service.
+
+## 3. Runtime and dependency findings
+
+### Accepted shared inputs
+
+The supplied Source424 tree’s hashes exactly match `NATIVE-INVENTORY.json` for:
+
+- `pyproject.toml`: `baef578d…101`
+- `uv.lock`: `7d63414…bb4`
+- all three PM lock inputs
+- shared Python binary: `8dfa9757…176`
+
+This matches the **dependency inputs**, not the identity of any future edited source copy.
+
+The inventory explicitly covers only:
+
+- 66 base application packages, no optional extras or dependency groups.
+- Four PM packages.
+- No test-environment admission or Gateway behavioral proof.
+
+The shared cache does contain extracted pytest 9.1.1 and pytest-asyncio 1.3.0 archives, but that does not make the bare shared Python a test interpreter: `HERMES_PYTHON` itself must import pytest, and the runner clears `PYTHONPATH`.
+
+### Existing test venv
+
+Confirmed statically:
+
+- `active.json`: `extras=["all"]`, `groups=["dev","test"]`.
+- pytest 9.1.1 and pytest-asyncio 1.3.0 installed.
+- Pinned dev/test tools including `anthropic==0.87.0`, `mcp==2.0.0`, `httpx2==2.7.0`, `ruff==0.15.10`, and `ty==0.0.82` are present.
+- Sampled core package versions match the accepted inventory, including psutil 7.2.2, pydantic 2.13.4, pydantic-core 2.46.4, cryptography 50.0.1, OpenAI 2.24.0, and FastAPI 0.133.1.
+- No editable Hermes/source `.pth` was found; only virtualenv and distutils `.pth` files.
+- Its interpreter resolves into Friday’s private tool store, but that private binary’s SHA-256 is exactly the accepted shared binary hash.
+
+Therefore:
+
+- **No Python-version or binary-content gap is known.**
+- **Core compatibility is unverified, not known absent**, because no imports or tests were executed and the full venv closure was not dynamically checked.
+- Project-supported reuse through `HERMES_PYTHON` requires no installation or PM sync.
+- Release admission is still required: the venv belongs to Friday’s runtime and is not automatically the accepted Source424 test environment.
+
+### Exact hard gap
+
+`pyproject.toml:339` declares `telegram = ["python-telegram-bot[webhooks]==22.8"]`; Telegram is deliberately excluded from `[all]`. The candidate venv contains neither Telegram distribution metadata nor a `telegram` module, and no Telegram archive was found in the accepted shared cache.
+
+Thus a **separate admitted test environment containing the Telegram extra is genuinely required** for:
+
+- real `telegram` / Telegram adapter import proof;
+- `tests/gateway/test_admitted_ingress.py`;
+- other tests that directly import PTB rather than using gateway mocks.
+
+The locked wheel is `python_telegram_bot-22.8-py3-none-any.whl`, SHA-256 `42373918097f1b837cc4e717d588c19ea79651497ec712bb5b0c76e5e63c50e1` (`uv.lock:5422-5436`). It must be admitted before CONTROL; do not install it during CONTROL.
+
+## 4. Real imports against the isolated source copy
+
+For a direct, no-service import probe, use the admitted test interpreter with `-I -B`, explicitly insert only `SRC`, disable lazy installs, and use controller-created homes. Do not use `-S`, because the venv’s site-packages are required.
+
+```bash
+cd "$SRC" || exit 1
+
+env -i \
+  PATH=/usr/bin:/bin \
+  HOME="$CONTROL/home" \
+  HERMES_HOME="$CONTROL/hermes-home" \
+  HERMES_RUNTIME_DIR="$CONTROL/runtime" \
+  TMPDIR="$CONTROL/tmp" \
+  HERMES_DISABLE_LAZY_INSTALLS=1 \
+  "$TEST_PY" -I -B -c '
+import importlib
+import pathlib
+import sys
+
+root = pathlib.Path.cwd().resolve()
+sys.path.insert(0, str(root))
+names = (
+    "gateway.run",
+    "gateway.run_shutdown",
+    "gateway.run_startup",
+    "gateway.lifecycle_ledger",
+    "gateway.shutdown_watchdog",
+    "gateway.shutdown_forensics",
+)
+for name in names:
+    module = importlib.import_module(name)
+    origin = pathlib.Path(module.__file__).resolve()
+    assert origin.is_relative_to(root), (name, origin, root)
+'
+```
+
+This checks real module loading and origin without starting the gateway, loading production credentials, installing features, or writing bytecode. Add real Telegram imports only after the Telegram-capable test environment is admitted.
+
+The canonical pytest path already provides the same source selection: `run_tests_parallel.py:1228` derives the repository from its own script location, and `:513-546` runs pytest with that repository as `cwd`.
+
+## 5. Minimum offline CONTROL prerequisites and write boundary
+
+Required before starting:
+
+1. Independent architecture PASS for the exact NEW source identity.
+2. New separately controlled source copy containing its own scripts and tests; never run against DEV or the supplied input parent.
+3. Explicitly admitted prebuilt test interpreter:
+   - core subset: candidate venv may be admitted, subject to its first real import/test result;
+   - complete matrix: must additionally contain the locked Telegram extra.
+4. Fresh controlled `HOME`, `HERMES_HOME`, `HERMES_RUNTIME_DIR`, and temp locations for direct probes.
+5. No activation, setup, dependency build, pip/uv, network, model, native service, or live user state during CONTROL.
+6. Existing Bash/Git and Linux x86-64 execution facilities.
+
+Important: the canonical test runner is **not zero-write**:
+
+- `scripts/run_tests.sh:172-178` precompiles tracked Python files in the selected copy.
+- `run_tests_parallel.py:89-108` creates `/var/tmp/hermes-pytest-<uid>` and per-file scratch directories beneath it.
+- Pytest and tests create ordinary temporary/cache artifacts.
+
+CONTROL must therefore admit a writable disposable source copy and that `/var/tmp` scratch scope. If policy forbids those writes, the unchanged canonical runner cannot be used. This write-scope requirement is separate from the Telegram dependency blocker.
+
+Without a VM, the locked Linux runtime can perform real imports, focused native lifecycle/restart/reconnect tests, isolated temporary SQLite tests, and Linux process/filesystem checks. Windows/macOS-marked cases skip on Linux and require their respective native hosts; no cross-platform claim should be inferred.

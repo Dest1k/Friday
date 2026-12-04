@@ -1,0 +1,435 @@
+Файлы не созданы: read-only роль и запрет любых изменений не позволяют создать cache root. Ниже — готовые handoff-содержимое `BUILD-PATH-READINESS.md` и `RESULT.json`. Все указанные SHA относятся к существующим байтам; будущие идентификаторы и хеши оставлены `null`.
+
+### `BUILD-PATH-READINESS.md`
+
+```markdown
+# BUILD-PATH-READINESS
+
+**Статус:** `HOLD_NO_ACTUAL_PAYLOAD_OR_PRODUCT_AUTHORITY`  
+**Режим:** только статическое чтение. Изменений, тестов, сборки, runtime/VM/network/live операций не было.
+
+## Вывод
+
+Существует один осуществимый release-specific путь без universal installer, нового framework и manifest v2:
+
+```text
+accepted Source424 payload/project
++ future exact independently reviewed native tree
++ accepted CPython/dependency closure
++ newly issued native/runtime/stamp/source/declaration members
+    -> одна future bounded offline producer-assembly операция
+    -> существующий closed v1 MANIFEST.json + ADMISSION.json
+    -> friday_release.verify_artifact()
+    -> отдельно принятый product release-add
+    -> отдельно принятый product release-install / FRESH_INSTALL
+```
+
+Сейчас путь не готов к CONTROL: полного production callable, выпускающего actual payload и build→payload receipt, нет. Публичные ADD/INSTALL удерживаются, а внутренние callable принимают только fixture authority.
+
+Для empty synthetic FRESH_INSTALL не требуются existing source, P0/P1, stopped backup, RMQ, MIGRATE или `metadata/compatibility.json`. Это не отменяет required target qualification и отдельные product grants.
+
+## 1. Идентичность и конкретный source mapping
+
+- Source424 project:
+  - commit `052d49ddcd0e796012dc6f0fa73ca1ac8f975b9f`;
+  - tree `d9d9b9105be5fad47830c891dcd67810ae30098c`;
+  - 930 project roles, включая 35 retained-private variants;
+  - exact raw map `payload/provenance/project-pins.json`, SHA-256 `095946a08f8a31ff4729b049f4723a527f5255e081df0eab6c10a375067db65e`.
+- Native parent:
+  - Hermes commit `781334eea4b9225a3e194faf0c241d9afe218634`;
+  - base tree `7d90fdf1fc75a1cd5277a6ccf514e0e2b642136e`;
+  - 18 002 accepted parent roles;
+  - source receipt SHA-256 `0e3c9d551c410b384a75b9a19a63b6d822966d7bade83c4d528f7aa91fbf83c4`.
+- Новый native candidate, его commit/tree/receipt, release ID и payload SHA отсутствуют и не прогнозируются.
+- В v1 `provenance.source_commit/source_tree` должны идентифицировать Source424 project, не Hermes parent. Native parent/candidate связываются отдельно через новый native receipt и build record.
+- `SOURCE424_PROTECTED_A_RETAINED_PRIVATE` — established source-subject label, не доказательство новой product-family variant.
+- Текущий checkout не следует использовать как неявную замену accepted `payload/project`; source identity берётся из accepted map/roster.
+
+### Выбранный artifact layout
+
+```text
+hermes-agent/                         <- future exact native tree
+hermes-agent/install-stamp.json      <- новый actual build-time stamp
+hermes-agent.source.json             <- новый actual source receipt
+plugins/
+plugins/friday_rework/               <- accepted Source424 plugin subtree
+metadata/
+metadata/native-receipt.json         <- новый exact candidate receipt
+metadata/project.json                <- byte-exact accepted 930-role map
+metadata/runtime-lock.json           <- новый actual product runtime-lock member
+metadata/data-format.json            <- actual target declaration
+MANIFEST.json                        <- существующий v1 envelope
+ADMISSION.json                       <- существующий v1 detached envelope
+```
+
+`managed_plugins = ["friday_rework"]`; имя подтверждено accepted `plugins/friday_rework/plugin.yaml`. Остальные project files остаются build/provenance inputs и не копируются без ролевого основания.
+
+`metadata/compatibility.json` отсутствует, а `compatibility_sha256=null`, для выбранного fresh-case. Хотя общий v1 verifier допускает отсутствие declaration, `execute(FRESH_INSTALL)` требует ненулевой `declaration_sha256`; следовательно, `metadata/data-format.json` обязателен для этого пути.
+
+Build/review/install-descriptor records хранятся detached: v1 не разрешает произвольные `metadata/*` или `provenance/*` members. Их нельзя прятать внутрь native tree или plugin ради обхода закрытой схемы.
+
+## 2. Какие callable существуют
+
+### Offline source composition
+
+`scripts/hermes_prepare.py:390-432`:
+
+```python
+compose(repository, donor, destination, *, seconds=120, overlay_pins=None)
+```
+
+- Требует canonical Friday repository, canonical clean Git donor и fresh destination с owned `0700` parent.
+- Donor HEAD/tree обязаны совпасть с `sources.lock.json`; проверяются index, modes и каждый source blob.
+- `overlay_pins=None` означает все overlays; иначе требуется точная пара manifest+patch SHA для каждого выбранного слоя.
+- Создаёт только source tree и возвращает `friday.hermes-source.v1` object со статусом `SOURCE_COMPOSED_NOT_RUNTIME_ACCEPTED`.
+- `compose()` сам не сохраняет sibling receipt; это делает CLI `main()` как `<destination>.source.json` (`hermes_prepare.py:435-459`).
+- Dependencies не устанавливаются, services не запускаются, final payload/runtime/release authority не создаются.
+
+Для выбранного пути повторный compose accepted parent не нужен. Future native tree является новым exact input. `compose()` применим только внутри отдельно принятого native producer, если этот candidate действительно создаётся из совместимого Git donor и явно reviewed overlay selection; он не принимает произвольный уже составленный native directory как donor.
+
+`friday_install.hermes_compose_argv()` (`scripts/friday_install.py:477-482`) лишь формирует argv существующего composer; это не payload assembler.
+
+### Payload assembly primitives
+
+`scripts/friday_release.py` содержит primitives, но не законченный producer:
+
+- `inventory(fd)` (`505-507`) возвращает closed relative map: directories, включая пустые, и files с `kind/mode/size/sha256`.
+- `copy_tree(src_fd,dst_fd)` (`542-548`) копирует closed tree в held empty owned destination, сохраняет modes и делает readback/fsync.
+- `encoded()`, `sha()`, `write_once()` (`113-123,353-392`) дают canonical envelope JSON, raw SHA и no-replace writes.
+
+Они позволяют собрать роли и получить per-path output roster, но не создают native/runtime/stamp/source records, release identity, builder receipt, MANIFEST или ADMISSION.
+
+Единственный найденный полный artifact constructor — pytest-only:
+
+- `_artifact()` (`tests/test_friday_release.py:118-130`) создаёт synthetic members;
+- `_restamp()` (`95-115`) вычисляет member SHA, формирует v1 manifest/admission и возвращает `(release_id, manifest_sha, admission_sha)`.
+
+Это FixtureEvidence/test factory, не production callable. Она не связывает Source424 inputs, не создаёт payload-tree digest/build receipt и не даёт product authority.
+
+### Runtime, stamp и source roles
+
+- `metadata/runtime-lock.json`: generator/semantic validator отсутствует. Accepted `NATIVE-INVENTORY.json` — input evidence для CPython `3.14.7+20260901`, SQLite `3.53.1`, 66 Gateway + 4 PM dependencies и пяти lockfile SHA, но не готовый runtime-lock member и не runtime admission.
+- `metadata/native-receipt.json`: новый exact member обязан быть выпущен для future candidate. Parent source receipt нельзя переименовать в новый native/product receipt.
+- `hermes-agent.source.json`: должен описывать actual future source composition. Parent receipt остаётся provenance input со статусом source-only.
+- `hermes-agent/install-stamp.json`: в accepted parent этого файла нет. `scripts/friday_native.py:137-142` `install_stamp(receipt)` может вернуть stamp dict через candidate-owned `scripts/write_install_stamp.py::build_stamp`, добавляя `fridaySource={baseTree,layers}` и external/dirty identity. Это build-time stamp, не runtime install receipt или COMMITTED proof. `build_stamp` включает `builtAt` и может использовать Git/environment для незаполненных полей; actual raw bytes и все применённые inputs должны быть закреплены build record.
+
+### Metadata
+
+`scripts/product_metadata.py`:
+
+- `validate_release_data_format()` (`458-568`) валидирует closed declaration schema и возвращает normalized dict;
+- `canonical_json_bytes()/canonical_safe_digest()` (`299-313`) относятся к Metadata semantic domain;
+- `evaluate_qualified_acceptance()` (`766-799`) — pure predicate над caller-supplied facts.
+
+Эти функции не читают/не выпускают payload, не аутентифицируют raw attestations и не назначают generation/release identity. `ACCEPT` из synthetic facts не является product grant.
+
+## 3. Существующий closed v1 contract
+
+`_manifest_rows()` (`scripts/friday_release.py:567-637`) требует:
+
+- root keys ровно `kind,product,release_id,allocation_sha256,provenance,managed_plugins,entries`;
+- `kind="friday.product.release-manifest.v1"`, `product="friday"`;
+- provenance keys ровно:
+  `source_commit,source_tree,variant,native_receipt_sha256,project_sha256,runtime_lock_sha256,stamp_sha256,source_receipt_sha256,declaration_sha256,compatibility_sha256`;
+- entries строго отсортированы по path и содержат точные `kind/mode/size/sha256`;
+- обязательны directories `hermes-agent`, `metadata`, `plugins` и каждый managed plugin;
+- arbitrary members запрещены;
+- каждый non-null pin равен raw SHA фактического member;
+- compatibility без declaration запрещена.
+
+ADMISSION (`640-669`) содержит ровно
+`kind,product,release_id,manifest_sha256,allocation,provenance_sha256`.
+
+Digest rules:
+
+- member pins — SHA-256 фактических raw bytes;
+- `allocation_sha256 = sha(encoded(allocation))`;
+- `provenance_sha256 = sha(encoded(manifest.provenance))`;
+- `manifest_sha256` и `admission_sha256` — raw SHA соответствующих envelope bytes;
+- MANIFEST/ADMISSION не входят в manifest `entries`.
+
+Accepted roster отдельно требует `release_payload_tree_sha256`, но accepted serializer/domain composition для него отсутствует. Нельзя молча подставить `sha(encoded(inventory(...)))`, Metadata `canonical_safe_digest()` или final manifest SHA. Состав и каноническое представление payload digest должны быть приняты до build. Manifest, admission, attestations и records, содержащие этот output digest, не входят в удостоверяемый ими digest.
+
+## 4. ADD/FRESH_INSTALL contracts и authority
+
+### ADD
+
+```python
+add_artifact(input_parent_fd, name, store_fd,
+             release_id, manifest_sha, admission_sha, auth, *, deadline=None)
+```
+
+`friday_release.py:687-741`:
+
+- предварительно проверяет полный closed artifact;
+- требует `type(auth) is _FixtureReleaseApproval` и точное совпадение triple;
+- копирует через `S/.stage-<release_id>`, затем no-replace rename в `S/<release_id>`;
+- возвращает verified manifest;
+- unresolved stage или drift дают отказ, а не replay.
+
+Это synthetic custody only. `_FixtureReleaseApproval` нельзя получить из private JSON как product authority.
+
+### FRESH_INSTALL
+
+Внутренний request имеет ровно:
+
+```text
+op, instance, mode, release_id,
+manifest_sha256, admission_sha256, preimage
+```
+
+`mode="FRESH_INSTALL"`; используется `Lease(home,store,journal)` и `execute(lease,request,evidence)` (`1653-2024`).
+
+- `evidence` обязан быть `_FixtureEvidence`;
+- fresh branch вызывает fixture approvals `begin` и `admit`;
+- не вызывает source/target/P0/custody providers;
+- требует доказанный empty home, отсутствие previous/permit и stable locks;
+- размещает только `hermes-agent`, `hermes-agent.source.json` и `plugins/<managed>`;
+- возвращает fixture `FILE_COMMITTED` с receipt/seal/inventory SHA.
+
+Отсутствие `target()` в fresh fixture branch не доказывает target qualification. FILE_COMMITTED не создаёт config/unit, не публикует START permit и не является runtime admission.
+
+Публичный `cli()` (`2084-2125`) для `release-add/release-install/release-update` безусловно возвращает `OFFLINE_ADMISSION_UNBOUND` до чтения input. Caller — `friday_install._release_dispatch()` (`scripts/friday_install.py:5199-5250`). Поэтому accepted private product JSON для реальных ADD/FRESH сейчас отсутствует; существуют только read-only verify/status shapes и внутренний fixture request.
+
+## 5. Минимальная отсутствующая producer delta
+
+После architecture PASS и отдельного implementation/build CONTROL достаточно одной узкой offline assembly функции в существующем release producer code, без нового CLI/service/framework:
+
+1. Принять exact prepared native/project/member bytes и issued release/allocation identities; hashes без raw members недостаточны.
+2. На fresh owned staging собрать ровно выбранный v1 layout через существующие `copy_tree/write_once`.
+3. Получить closed per-path/mode/size/raw-SHA roster через `inventory`.
+4. Применить заранее принятый `release_payload_tree_sha256` serializer.
+5. Выпустить authentic actual build→payload receipt, связывающий roster SHA `598613…e4a`, Source424 commit/tree/map/35 private variants, native parent и exact candidate, runtime/dependency pins, tools, stages и output roster/digest.
+6. Сформировать v1 MANIFEST/ADMISSION и вернуть actual `(release_id,manifest_sha256,admission_sha256)` вместе с payload digest/build receipt pins.
+7. Независимый non-author review и detached release/install/producer/reviewer records связывают тот же subject; assembler не назначает себе authority.
+
+Отдельный installer delta всё равно нужен для protected product release-add/FRESH_INSTALL authority. Он не является частью producer и не должен использовать fixture types.
+
+## 6. Реальные блокеры и механические prerequisites
+
+### Реальные блокеры
+
+- Нет exact new native candidate bytes/receipt и independent native PASS.
+- Нет required architecture PASS и отдельных implementation/build admissions.
+- Нет production assembler, accepted payload-tree digest serializer и authentic build→payload receipt.
+- Нет final release ID/allocation identity, target declaration/qualification и independent exact payload review.
+- Public ADD/FRESH удерживаются; protected product authority и exact phase grants отсутствуют.
+- Итоговые native-receipt/runtime-lock/stamp/source/declaration bytes не выпущены.
+
+### Механические prerequisites после допуска и выдачи inputs
+
+- Создать fresh owned artifact/staging roots.
+- Скопировать future native tree и accepted `friday_rework` subtree; сохранить 930-role map и все 35 private variants.
+- Вычислить фактические raw SHA/mode/size, отсортировать closed roster, сериализовать envelope и выполнить readback.
+- Прогнать read-only `verify_artifact` на полученных bytes.
+- Отдельно закрепить detached producer/reviewer/owner records.
+
+### Не блокеры выбранного fresh payload path
+
+Manifest v2, universal installer, existing-source upgrade, P0/P1, RMQ, migration declaration и compatibility member не нужны. Live install/START/STOP и runtime qualification остаются отдельными будущими admissions.
+
+## 7. Exact inspected sources
+
+| Existing bytes | SHA-256 |
+|---|---|
+| `analysis/2026-12-01-operational-reliability/product-candidate/build-inputs/SOURCE424-STATIC-BUILD-INPUT-ROSTER-R1.json` | `5986138070ba3f28b7b3ea60f78df3298f142a3dd8ae20081d14dd8505496e4a` |
+| `scripts/friday_release.py` | `3ad1e886fd543e706644a560f6adc77bf3dff4b8535049e2c0fd0f15035081bb` |
+| `scripts/hermes_prepare.py` | `8315b0cc41a171e700d0c0dfdd809721b98cf13b0d9d3e78107c54656343bc47` |
+| `scripts/product_metadata.py` | `74727228c5bb5906e51e706038f7ab7c5dcad6b82fde0c83a6eed739c542fde8` |
+| `scripts/friday_install.py` | `9c107e808973d1466070b3fb4f278dc2df1a3f9a8bec2d20b660e5eb13cf0b43` |
+| `scripts/friday_native.py` | `c1a405e05b1cd9ae8dc0fd78fd2e618843e6557d8f266778a2f6f8484533c9c5` |
+| `tests/test_friday_release.py` | `26e56e4ae860fe5606448235c959a2916a5c04f6faf65d5edd4bbb073167390e` |
+| accepted parent `payload/provenance/hermes-agent.source.json` | `0e3c9d551c410b384a75b9a19a63b6d822966d7bade83c4d528f7aa91fbf83c4` |
+| accepted `payload/provenance/project-pins.json` | `095946a08f8a31ff4729b049f4723a527f5255e081df0eab6c10a375067db65e` |
+| `/home/jericho/.cache/FRW-ASTRA-OR3-NATIVE-RECOVERY-1201.RzdzP7xs/native/NATIVE-INVENTORY.json` | `0d480ee9d2a3ff1de5ee3a6bffa45ec3f6eb9c51300c7be60aacad6226841ce4` |
+| accepted parent `hermes-agent/scripts/write_install_stamp.py` | `4f7100e5487f31f9a26671e4b9a7619a2762e115ba580504ee99735fa8b27025` |
+| accepted `payload/project/plugins/friday_rework/plugin.yaml` | `2c3a94346117e0b03dfb40bc85c28193550a32e346710226a5e49e1873de03d6` |
+| `analysis/2026-12-04-release-priority/SOL-FRESH-INSTALL-PREREQUISITES.md` | `1d9949f2f516d59a12180c4e3fbfed6a2fbed75bcbc6969a7f6ad8956b0c7fd3` |
+| `analysis/2026-12-04-release-priority/ASTRA-FRESH-INSTALL-ARCHITECTURE-REVIEW.md` | `cd732dcc69f69c8889f5d37f59bb166ae11e92576df4850c3d15093c7ea7d1b2` |
+| `AGENTS.md` | `707bb9a9a7adda5e1d572285c0f2f208fb78992120c24d0686adf4272f9cf559` |
+| `docs/WORKING-RULES.md` | `8a591238c26ea31a4dcc05a6dd6a64b820cc7b9d778778187b58eee3f1d5a9ad` |
+
+Accepted parent absolute root:
+`/home/jericho/.cache/FRW-ASTRA-OR7-RUNBOOK-C2-1202.i9AHOUpQ/package/inputs/093fcb0e20bc8b08f73b08126445135c91d0ad73ebafd244b08a5a2f6d1706e6/payload`.
+
+Roster/map/receipt/inventory hashes независимо перечитаны. Полный native/project byte audit не повторялся; accepted credit не расширялся.
+```
+
+### `RESULT.json`
+
+```json
+{
+  "status": "HOLD_NO_ACTUAL_PAYLOAD_OR_PRODUCT_AUTHORITY",
+  "report": "BUILD-PATH-READINESS.md",
+  "handoff_only": true,
+  "handoff_reason": "READ_ONLY_SUBAGENT_NO_FILE_CHANGES_ALLOWED",
+  "ready_control_possible": false,
+  "build_path_ready": false,
+  "architecture_pass_required_before_product_changes": true,
+  "selected_path": {
+    "kind": "ONE_RELEASE_SPECIFIC_SOURCE424_FRESH_INSTALL",
+    "source_composer": "scripts/hermes_prepare.py::compose only if the separately admitted native producer needs compatible Git-donor source composition; no repeated parent composition is required by the selected assembly path",
+    "payload_assembly": "Future single bounded offline assembly function reusing scripts/friday_release.py inventory/copy_tree/write_once/encoded/sha",
+    "artifact_format": "friday.product.release-manifest.v1",
+    "install_format": "Existing internal FRESH_INSTALL placement after a separately accepted narrow product authority delta",
+    "generic_manifest_v2_required": false,
+    "new_builder_service_or_framework_required": false
+  },
+  "accepted_inputs": {
+    "roster_sha256": "5986138070ba3f28b7b3ea60f78df3298f142a3dd8ae20081d14dd8505496e4a",
+    "project_commit": "052d49ddcd0e796012dc6f0fa73ca1ac8f975b9f",
+    "project_tree": "d9d9b9105be5fad47830c891dcd67810ae30098c",
+    "project_role_count": 930,
+    "retained_private_count": 35,
+    "project_map_sha256": "095946a08f8a31ff4729b049f4723a527f5255e081df0eab6c10a375067db65e",
+    "native_parent_commit": "781334eea4b9225a3e194faf0c241d9afe218634",
+    "native_parent_tree": "7d90fdf1fc75a1cd5277a6ccf514e0e2b642136e",
+    "native_parent_role_count": 18002,
+    "native_parent_source_receipt_sha256": "0e3c9d551c410b384a75b9a19a63b6d822966d7bade83c4d528f7aa91fbf83c4",
+    "python": "CPython 3.14.7+20260901",
+    "python_binary_sha256": "8dfa9757a52b9c3edf1dedaaa2a7a8c40ea4beb058f20e90bdd47b48f3b1b176",
+    "python_tree_sha256": "c344cc17073eb174e6abbc0f749941375477d1b85ab61db08d27559f303bc7e9",
+    "sqlite": "3.53.1",
+    "dependency_closure": {
+      "gateway": 66,
+      "pm": 4,
+      "inventory_sha256": "0d480ee9d2a3ff1de5ee3a6bffa45ec3f6eb9c51300c7be60aacad6226841ce4"
+    }
+  },
+  "selected_payload_roles": {
+    "hermes-agent": "FUTURE_EXACT_NATIVE_TREE",
+    "hermes-agent.source.json": "FUTURE_ACTUAL_SOURCE_RECEIPT",
+    "hermes-agent/install-stamp.json": "FUTURE_ACTUAL_BUILD_TIME_STAMP",
+    "plugins/friday_rework": "ACCEPTED_SOURCE424_PROJECT_SUBTREE",
+    "metadata/native-receipt.json": "FUTURE_EXACT_NATIVE_CANDIDATE_RECEIPT",
+    "metadata/project.json": "BYTE_EXACT_ACCEPTED_930_ROLE_MAP",
+    "metadata/runtime-lock.json": "FUTURE_ACTUAL_PRODUCT_RUNTIME_LOCK",
+    "metadata/data-format.json": "FUTURE_TARGET_DECLARATION_REQUIRED_BY_FRESH_INSTALL",
+    "metadata/compatibility.json": "ABSENT_FOR_SELECTED_FRESH_CASE",
+    "managed_plugins": [
+      "friday_rework"
+    ],
+    "build_review_and_install_descriptors": "DETACHED_BECAUSE_EXISTING_V1_SCHEMA_IS_CLOSED"
+  },
+  "existing_callable_assessment": {
+    "offline_source_composition": {
+      "callable": "scripts/hermes_prepare.py::compose",
+      "output": "SOURCE_TREE_PLUS_RETURNED_friday.hermes-source.v1_RECORD",
+      "receipt_persistence": "CLI main writes sibling .source.json; compose itself does not",
+      "final_payload": false,
+      "runtime_or_product_authority": false
+    },
+    "payload_primitives": {
+      "callables": [
+        "scripts/friday_release.py::inventory",
+        "scripts/friday_release.py::copy_tree",
+        "scripts/friday_release.py::write_once",
+        "scripts/friday_release.py::encoded",
+        "scripts/friday_release.py::sha"
+      ],
+      "complete_actual_payload": false
+    },
+    "fixture_artifact_constructor": {
+      "callables": [
+        "tests/test_friday_release.py::_artifact",
+        "tests/test_friday_release.py::_restamp"
+      ],
+      "complete_synthetic_v1_artifact": true,
+      "product_authority": false
+    },
+    "metadata": {
+      "callables": [
+        "scripts/product_metadata.py::validate_release_data_format",
+        "scripts/product_metadata.py::canonical_json_bytes",
+        "scripts/product_metadata.py::canonical_safe_digest",
+        "scripts/product_metadata.py::evaluate_qualified_acceptance"
+      ],
+      "raw_attestation_authentication": false,
+      "product_authority": false
+    },
+    "add": {
+      "callable": "scripts/friday_release.py::add_artifact",
+      "required_authority": "_FixtureReleaseApproval exact in-process triple",
+      "product_admitted": false
+    },
+    "fresh_install": {
+      "callable": "scripts/friday_release.py::execute",
+      "request_keys": [
+        "op",
+        "instance",
+        "mode",
+        "release_id",
+        "manifest_sha256",
+        "admission_sha256",
+        "preimage"
+      ],
+      "required_evidence": "_FixtureEvidence",
+      "product_admitted": false,
+      "public_cli_reason": "OFFLINE_ADMISSION_UNBOUND"
+    }
+  },
+  "smallest_missing_producer_delta": [
+    "One bounded existing-module offline assembler for the selected v1 layout",
+    "One independently accepted release_payload_tree_sha256 canonical serializer before build",
+    "Authentic actual build-to-payload receipt joining exact inputs, tools, stages and per-path/mode/size/raw-SHA output roster",
+    "Actual v1 MANIFEST/ADMISSION emission and returned raw release/manifest/admission pins",
+    "Independent non-author payload review and detached release/install/producer/reviewer records",
+    "Separate narrow product ADD/FRESH_INSTALL authority integration; fixture types remain non-product"
+  ],
+  "real_blockers": [
+    "FUTURE_NATIVE_BYTES_AND_INDEPENDENT_NATIVE_REVIEW_ABSENT",
+    "ARCHITECTURE_PASS_AND_SEPARATE_IMPLEMENTATION_BUILD_CONTROL_NOT_ISSUED_HERE",
+    "NO_COMPLETE_PRODUCTION_PAYLOAD_ASSEMBLER",
+    "NO_ACCEPTED_RELEASE_PAYLOAD_TREE_DIGEST_SERIALIZER",
+    "NO_ACTUAL_BUILD_TO_PAYLOAD_RECEIPT",
+    "NO_FINAL_RELEASE_ALLOCATION_OR_QUALIFIED_TARGET_SUBJECT",
+    "PUBLIC_ADD_AND_FRESH_INSTALL_AUTHORITY_UNBOUND",
+    "NO_EXACT_PHASE_GRANTS"
+  ],
+  "mechanical_prerequisites_after_admission": [
+    "Fresh owned artifact and staging roots",
+    "Exact native/plugin/project-map copies with all retained-private variants",
+    "New native/runtime/stamp/source/declaration raw members",
+    "Closed sorted per-path inventory and actual raw digests",
+    "V1 envelope serialization and readback",
+    "Read-only verify_artifact on exact produced bytes"
+  ],
+  "not_required_for_selected_fresh_case": [
+    "manifest v2",
+    "universal installer",
+    "existing source or stopped backup",
+    "P0/P1",
+    "RMQ or MIGRATE",
+    "metadata/compatibility.json"
+  ],
+  "future_exact_values": {
+    "native_candidate_path": null,
+    "native_candidate_commit": null,
+    "native_candidate_tree": null,
+    "native_candidate_receipt_sha256": null,
+    "release_id": null,
+    "release_payload_tree_sha256": null,
+    "manifest_sha256": null,
+    "admission_sha256": null,
+    "builder_receipt_sha256": null
+  },
+  "operations": {
+    "changes": 0,
+    "tests": 0,
+    "builds": 0,
+    "runtime_operations": 0,
+    "vm_operations": 0,
+    "network_operations": 0,
+    "install_or_live_effects": 0,
+    "grants_or_admissions_issued": 0
+  },
+  "artifacts": {
+    "cache_root": null,
+    "report_path": null,
+    "report_sha256": null,
+    "result_path": null,
+    "result_sha256": null,
+    "delivery": "FULL_CONTENT_RETURNED_IN_HANDOFF"
+  }
+}
+```
