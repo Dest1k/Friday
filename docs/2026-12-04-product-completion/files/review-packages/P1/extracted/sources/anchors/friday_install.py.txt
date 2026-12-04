@@ -1,0 +1,66 @@
+Full source: /home/jericho/jericho/Friday_rework/scripts/friday_install.py
+SHA-256: 9c107e808973d1466070b3fb4f278dc2df1a3f9a8bec2d20b660e5eb13cf0b43
+
+31: _RELEASE_PHASES = ('release-add', 'release-verify', 'release-install',
+32:                    'release-update', 'release-status')
+33: _RELEASE_SECONDS = 30  # Same original filesystem clock as friday_release.cli.
+34: _RELEASE_SOURCE_LIMIT = 256 * 1024
+35: _RELEASE_OUTPUT_LIMIT = 16 * 1024
+
+5199: def _release_dispatch(phase, input_path, started):
+5200:     import signal
+5201: 
+5202:     deadline = started + _RELEASE_SECONDS
+5203:     reason = 'release_dispatch_failed'
+5204:     try:
+5205:         # A standalone release owns the process timer. Interrupt stalled I/O
+5206:         # without touching the inherited stream descriptor's blocking mode.
+5207:         _release_require_unmasked_alarm(signal)
+5208:         if signal.getitimer(signal.ITIMER_REAL) != (0, 0):
+5209:             raise ValueError('release_timer_in_use')
+5210:         prior_handler = signal.signal(signal.SIGALRM, _release_alarm_expired)
+5211:         try:
+5212:             signal.setitimer(signal.ITIMER_REAL, _release_remaining(deadline))
+5213:             reason = 'release_source_refused'
+5214:             cli = _load_release_cli(deadline)
+5215:             _release_remaining(deadline)
+5216:             reason = 'release_dispatch_failed'
+5217:             code, result = cli(phase, input_path, started=started)
+5218:             _release_remaining(deadline)
+5219:             if type(code) is not int or code not in (0, 2):
+5220:                 raise ValueError('release_result_code')
+5221:             reason = 'release_serialization_failed'
+5222:             if (type(result) is not dict or not 1 <= len(result) <= 32
+5223:                     or any(type(key) is not str or len(key) > 64
+5224:                            or type(value) is not str or len(value) > 256
+5225:                            for key, value in result.items())):
+5226:                 raise ValueError('release_result_shape')
+5227:             payload = (json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + '\n').encode('ascii')
+5228:             if len(payload) > _RELEASE_OUTPUT_LIMIT:
+5229:                 raise ValueError('release_result_size')
+5230:             _release_remaining(deadline)
+5231:             reason = 'release_output_failed'
+5232:             stream = sys.stdout if code == 0 else sys.stderr
+5233:             # Validate the buffered stream before publishing a result. The
+5234:             # result itself is a raw descriptor write with nothing to flush.
+5235:             _release_require_unmasked_alarm(signal)
+5236:             stream.flush()
+5237:             fd = stream.fileno()
+5238:             pending = memoryview(payload)
+5239:             while pending:
+5240:                 _release_remaining(deadline)
+5241:                 _release_require_unmasked_alarm(signal)
+5242:                 # Direct writes leave no Python buffer to retry at shutdown.
+5243:                 count = os.write(fd, pending)
+5244:                 # Even the final write may return after expiry. Any bytes
+5245:                 # already emitted are irreversible and carry no success
+5246:                 # without a zero exit status.
+5247:                 _release_remaining(deadline)
+5248:                 if not 0 < count <= len(pending):
+5249:                     raise OSError('release_output_short_write')
+5250:                 pending = pending[count:]
+5251:         finally:
+5252:             try:
+5253:                 signal.setitimer(signal.ITIMER_REAL, 0)
+5254:             finally:
+5255:                 signal.signal(signal.SIGALRM, prior_handler)

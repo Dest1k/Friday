@@ -1,0 +1,68 @@
+Source424 gateway/shutdown_forensics.py
+Original SHA-256: aa8b7020afaadda26742c2715e4fe4b5ea00c2b8695a5f53832933d50fb60b38
+Lines: 76-91, 123-169
+
+76: def snapshot_shutdown_context(received_signal: Any = None) -> Dict[str, Any]:
+77:     """Fast (<10ms) snapshot of who/what is asking us to shut down: signal name/number, own + parent
+78:     /proc summaries, systemd parentage, takeover/planned-stop markers, TracerPid, 1-min load,
+79:     timestamps. Pure stdlib, never raises, never blocks."""
+80:     pid, ppid = os.getpid(), os.getppid()
+81:     ctx: Dict[str, Any] = {
+82:         "ts": time.time(), "ts_monotonic": time.monotonic(),
+83:         "signal": _signal_name(received_signal),
+84:         "signal_num": int(received_signal) if received_signal is not None else None,
+85:         "pid": pid, "ppid": ppid, "parent": _proc_summary(ppid), "self": _proc_summary(pid),
+86:     }
+87:     # INVOCATION_ID is set by systemd units; ppid==1 also suggests systemd forwarded the SIGTERM.
+88:     for ctx_key, env_key in (("systemd_invocation_id", "INVOCATION_ID"),
+89:                              ("systemd_journal_stream", "JOURNAL_STREAM")):
+90:         if os.environ.get(env_key):
+91:             ctx[ctx_key] = os.environ[env_key]
+
+123:         "echo '--- ps (top 60 by cpu, comm only) ---'; "
+124:         # ``sort`` instead of GNU ``--sort=-pcpu`` so BSD ps (macOS) produces a listing too; the header
+125:         # line is echoed first so ``sort`` does not bury it among the 0.0-cpu rows.
+126:         "ps -eo pid,ppid,user,pcpu,pmem,stat,comm 2>/dev/null | { IFS= read -r h; echo \"$h\"; sort -nrk4; } | head -60; "
+127:         f"echo '--- pstree of self ---'; pstree -pl {self_pid} 2>/dev/null | head -40 || true; "
+128:         "echo '--- loadavg ---'; cat /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null || true; "
+129:         "echo '--- recent dmesg (oom/killed) ---'; "
+130:         "dmesg -T 2>/dev/null | tail -20 || journalctl --user -n 20 --no-pager 2>/dev/null | tail -20 || true; "
+131:         "echo '=== end ==='"
+132:     )
+133: 
+134: 
+135: def spawn_async_diagnostic(log_path: Path, signal_name: str, *,
+136:                            timeout_seconds: float = 5.0) -> Optional[int]:
+137:     """Fire-and-forget ``ps``-style snapshot appended to ``log_path``: a detached subprocess (own
+138:     ``timeout`` so a wedged ``ps`` self-cleans) rather than a blocking process listing in the signal
+139:     handler, which can freeze the loop >2s on a busy host. Returns the subprocess PID, or ``None``
+140:     on failure / Windows (bash -c is available on every POSIX target; Windows has no ps anyway).
+141:     The listing is comm-only: full argv is not persisted.
+142:     """
+143:     try:
+144:         log_path.parent.mkdir(parents=True, exist_ok=True)
+145:     except OSError:
+146:         return None
+147:     if sys.platform == "win32":
+148:         return None
+149:     script = _async_diagnostic_script(signal_name, os.getpid())
+150:     try:  # O_APPEND so concurrent diagnostics from rapid signals don't trample each other
+151:         fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+152:     except OSError:
+153:         return None
+154:     with contextlib.suppress(OSError):  # tighten logs created 0644 by earlier releases
+155:         os.fchmod(fd, 0o600)
+156:     # GNU ``timeout`` (Homebrew: ``gtimeout``) is absent from stock macOS; without it the detached
+157:     # script still cannot block teardown, so run it unbounded rather than skip the diagnostic.
+158:     timeout_bin = shutil.which("timeout") or shutil.which("gtimeout")
+159:     bound = [timeout_bin, f"{timeout_seconds:.0f}"] if timeout_bin else []
+160:     try:  # start_new_session: outlive systemd killing our cgroup (KillMode=control-group) to flush
+161:         return subprocess.Popen(
+162:             [*bound, "bash", "-c", script], stdout=fd,
+163:             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+164:             close_fds=True).pid
+165:     except OSError:
+166:         return None
+167:     finally:
+168:         with contextlib.suppress(OSError):  # subprocess inherited the fd; drop our handle
+169:             os.close(fd)

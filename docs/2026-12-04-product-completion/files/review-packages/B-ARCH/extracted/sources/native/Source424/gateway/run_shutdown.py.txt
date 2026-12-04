@@ -1,0 +1,578 @@
+Source424 gateway/run_shutdown.py
+Original SHA-256: f5fa2a79767b5d812a24ca55a1e1ef9f23e1978d9eef6d925d25e46904c61410
+Lines: 41-87, 1816-1921, 1974-2016, 2017-2057, 2090-2239, 2299-2376, 2406-2425, 2444-2525
+
+41: def _d13_writers_confirmed(ctx) -> bool:
+42:     if getattr(ctx, "d13_unconfirmed", False):
+43:         return False
+44:     writers = getattr(ctx, "d13_writers", None)
+45:     if writers is None:
+46:         return not _d13_runtime_ownership_unconfirmed()
+47:     writers.update(_d13_shutdown_writers)
+48:     if writers:
+49:         _d13_shutdown_verdict_pending.set()
+50:     try:
+51:         return all(lease.d13_settlement_pending is False and lease.d13_shutdown_confirmed is True
+52:                    for lease in writers)
+53:     except Exception as exc:
+54:         logger.error("D13 writer status failed (%s)", type(exc).__name__)
+55:         return False
+56: 
+57: 
+58: def _exit_with_failure_verdict(runner) -> bool:
+59:     """True (after logging the reason) when the runner asked for a failure exit."""
+60:     if not runner.should_exit_with_failure:
+61:         return False
+62:     if runner.exit_reason:
+63:         logger.error("Gateway exiting with failure: %s", runner.exit_reason)
+64:     return True
+65: 
+66: 
+67: def _resolve_gateway_exit_verdict(runner, signal_initiated_shutdown: bool) -> bool:
+68:     """Resolve the process verdict after either startup abort or normal shutdown."""
+69:     if _exit_with_failure_verdict(runner):
+70:         return False
+71:     if runner.exit_code is not None:
+72:         raise SystemExit(runner.exit_code)
+73:     if signal_initiated_shutdown and not runner._restart_requested:
+74:         logger.info(
+75:             "Exiting with code 1 (signal-initiated shutdown without restart "
+76:             "request) so the service manager can revive the gateway."
+77:         )
+78:         return False
+79:     # Older restart paths may not set ``runner.exit_code``; retain the service-restart fallback.
+80:     if runner._restart_via_service:
+81:         logger.info(
+82:             "Exiting with code %d (service-restart requested) so the service "
+83:             "manager relaunches the gateway.",
+84:             GATEWAY_SERVICE_RESTART_EXIT_CODE,
+85:         )
+86:         raise SystemExit(GATEWAY_SERVICE_RESTART_EXIT_CODE)
+87:     return True
+
+1816:     def _stop_kill_tool_subprocesses(phase: str) -> list:
+1817:         """Kill tool subprocesses + terminal envs + browsers; returns cron job IDs marked interrupted.
+1818: 
+1819:         Called twice: after a drain timeout (reclaim children before systemd SIGKILLs) and as a final
+1820:         catch-all. Best-effort; one failing subsystem cannot block the rest.
+1821:         """
+1822: 
+1823:         def _step(label: str, fn: Callable[[], Any]) -> Any:
+1824:             return GatewayShutdownMixin._quiet_step(f"{label} ({phase}) error", fn)
+1825: 
+1826:         def _count_step(fmt: str, fn: Callable[[], int]) -> None:
+1827:             n = fn()
+1828:             if n:
+1829:                 logger.info(fmt, phase, n)
+1830: 
+1831:         def _kill_processes() -> None:
+1832:             from tools.process_registry import process_registry
+1833:             # Host shutdown: kill even persist_on_release jobs or they become
+1834:             # PPID=1 orphans (#41225/#46778); an explicit source reaches them.
+1835:             _count_step(
+1836:                 "Shutdown (%s): killed %d tool subprocess(es)",
+1837:                 lambda: process_registry.kill_all(source="gateway_shutdown"))
+1838: 
+1839:         def _mark_cron_interrupted() -> list:
+1840:             # kill_all() is global: a cron job mid-dispatch lost its tool subprocess and its agent thread may
+1841:             # still emit a plausible response from truncated output — mark it interrupted, never success.
+1842:             # Any cron job still dispatched at this instant just had its tool subprocess killed above
+1843:             # (kill_all() has no per-job-ID targeting — it's a global sweep). No-op when no cron job is in
+1844:             # flight. See #60432.
+1845:             from cron.scheduler import mark_running_jobs_interrupted
+1846:             _interrupted = mark_running_jobs_interrupted(
+1847:                 f"Gateway shutdown ({phase}) killed the job's tool subprocess before the run finished."
+1848:             )
+1849:             if _interrupted:
+1850:                 logger.warning(
+1851:                     "Shutdown (%s): marked %d in-flight cron job(s) interrupted: %s",
+1852:                     phase, len(_interrupted), ", ".join(_interrupted),
+1853:                 )
+1854:             return _interrupted
+1855: 
+1856:         def _interrupt_delegations() -> None:
+1857:             from tools.async_delegation import interrupt_all as _interrupt_async
+1858:             _count_step(
+1859:                 "Shutdown (%s): interrupted %d background delegation(s)",
+1860:                 lambda: _interrupt_async(reason=f"gateway shutdown ({phase})"),
+1861:             )
+1862: 
+1863:         _step("process_registry.kill_all", _kill_processes)
+1864:         _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
+1865:         _step("async interrupt_all", _interrupt_delegations)
+1866:         def _cleanup_environments() -> None:
+1867:             from tools.terminal_tool_lifecycle import cleanup_all_environments
+1868:             cleanup_all_environments()
+1869: 
+1870:         def _cleanup_browsers() -> None:
+1871:             from tools.browser_tool_lifecycle import cleanup_all_browsers
+1872:             cleanup_all_browsers()
+1873: 
+1874:         _step("cleanup_all_environments", _cleanup_environments)
+1875:         _step("cleanup_all_browsers", _cleanup_browsers)
+1876:         return _marked_cron_jobs
+1877: 
+1878:     @staticmethod
+1879:     async def _stop_kill_tool_subprocesses_off_loop(phase: str) -> list:
+1880:         """Run _stop_kill_tool_subprocesses in a worker thread; returns cron job IDs marked interrupted.
+1881: 
+1882:         ``kill_all`` fans out into per-target ``kill_process`` calls that do blocking work
+1883:         (registry checkpoint disk I/O, ``subprocess.run`` for systemd scopes, sandbox exec),
+1884:         so running the sweep inline would monopolize the gateway event loop (#116327).
+1885:         Offloaded with ``asyncio.to_thread`` — the loop's default executor, deliberately NOT
+1886:         the gateway-owned ``self._executor``, which ``_stop_quiesce_and_close_session_dbs``
+1887:         drains right after this phase. Phase order is preserved: callers await this before
+1888:         cron notices / adapter teardown. If the surrounding stop task is cancelled while the
+1889:         worker runs, the thread is left to finish on its own; the thread-based shutdown
+1890:         watchdog remains the hard backstop.
+1891:         """
+1892:         return await asyncio.to_thread(
+1893:             GatewayShutdownMixin._stop_kill_tool_subprocesses, phase
+1894:         )
+1895: 
+1896:     async def _stop_begin_teardown(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+1897:         """Flag teardown, stop room worker/watchdog, notify sessions."""
+1898:         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
+1899:         ctx.started_at = time.monotonic()
+1900:         self._running = False
+1901:         self._clear_plugin_message_injector()
+1902:         self._draining = True
+1903:         GatewayShutdownMixin._close_stop_protected_odt_https(self, ctx)
+1904:         self._mark_api_runs_shutdown_requested()
+1905:         # getattr-guards: shutdown-path test doubles may lack the room worker / systemd watchdog.
+1906:         stop_room_worker = getattr(self, "_stop_hosted_room_worker", None)
+1907:         if callable(stop_room_worker):
+1908:             try:
+1909:                 if not await stop_room_worker(timeout=5.0):
+1910:                     logger.warning(
+1911:                         "Group Chat worker is still settling durable work; the next gateway start will recover it"
+1912:                     )
+1913:             except Exception:
+1914:                 logger.warning(
+1915:                     "Group Chat worker could not stop cleanly; the next gateway start will recover durable work",
+1916:                     exc_info=True,
+1917:                 )
+1918:         stop_watchdog = getattr(self, "_stop_systemd_watchdog", None)
+1919:         if callable(stop_watchdog):
+1920:             await stop_watchdog()
+1921:         await self._cancel_secondary_profile_reconnect_tasks()
+
+1974: 
+1975:     async def _stop_interrupt_remaining_work(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+1976:         """Drain timed out: mark resume_pending, interrupt, settle, kill tool subprocesses, notify cron."""
+1977:         from gateway.run import GatewayRunner
+1978:         logger.warning(
+1979:             "Gateway drain timed out after %.1fs with %d active agent(s), "
+1980:             "%d in-flight cron job(s), %d api_server run(s), and %d deferred agent worker(s); "
+1981:             "interrupting remaining work.", ctx.drain_elapsed, self._running_agent_count(),
+1982:             self._active_cron_job_count(), self._active_api_run_count(), ctx.deferred_count(),
+1983:         )
+1984:         # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
+1985:         # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
+1986:         await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending")
+1987:         reason = GatewayRunner._shutdown_interrupt_reason(self)
+1988:         self._interrupt_running_agents(reason)
+1989:         interrupt_grace_timeout = GatewayRunner._post_interrupt_grace_timeout(self)
+1990:         loop = asyncio.get_running_loop()
+1991:         interrupt_deadline = loop.time() + interrupt_grace_timeout
+1992:         logger.info("Shutdown phase: allowing %.1fs for interrupted agents to unwind", interrupt_grace_timeout)
+1993: 
+1994:         def _work_live() -> bool:
+1995:             return bool(self._running_agents or self._active_api_run_count() or ctx.deferred_count())
+1996: 
+1997:         # Wait on API-server work too, or an API turn's tool subprocesses are killed before it unwinds.
+1998:         while _work_live() and loop.time() < interrupt_deadline:
+1999:             self._update_runtime_status("draining")
+2000:             await asyncio.sleep(0.1)
+2001:         # Work can materialize AFTER the one-shot interrupt (/v1/runs registers on _create_agent return;
+2002:         # pending sentinels promote later). Re-signal for a cooperative interrupt, not a bare kill.
+2003:         if _work_live():
+2004:             self._interrupt_running_agents(reason)
+2005:             logger.debug("Re-signaled interrupt for work still live at settle-window exit")
+2006:         # Kill tool subprocesses NOW: deferring past adapter/DB teardown risks the systemd cgroup SIGKILL.
+2007:         # Off-loop: the sweep does blocking kills that must not monopolize the event loop (#116327).
+2008:         _interrupted_cron_jobs = await GatewayRunner._stop_kill_tool_subprocesses_off_loop("post-interrupt")
+2009:         logger.info("Shutdown phase: post-interrupt tool kill done at +%.2fs", ctx.elapsed())
+2010:         # Last window with the transport up (the cron worker's own notice arrives after teardown).
+2011:         with _log_suppressed(logging.DEBUG, "Cron interrupt notification failed: %s"):
+2012:             # The cron worker whose run we just killed will try to deliver its own "interrupted" notice, but
+2013:             # it gets there after the adapter teardown below and the message is lost (#82232).
+2014:             await self._notify_interrupted_cron_jobs(_interrupted_cron_jobs)
+2015:         logger.info("Shutdown phase: cron interrupt notices done at +%.2fs", ctx.elapsed())
+2016: 
+
+2017:     @staticmethod
+2018:     def _stop_protected_odt_pending(ctx: "GatewayShutdownMixin._StopContext") -> set:
+2019:         return {key for operation, key in getattr(ctx, 'protected_odt_operations', {}).items()
+2020:                 if operation.stop_status() != 'QUIESCENT'}
+2021: 
+2022:     def _capture_stop_protected_odt(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+2023:         for session_key, agent in tuple(self._running_agents.items()):
+2024:             operation = self._protected_odt_turn(session_key, agent)
+2025:             if operation is not None:
+2026:                 ctx.protected_odt_operations[operation] = session_key
+2027:         if ctx.protected_odt_operations:
+2028:             _protected_odt_shutdown_verdict_pending.set()
+2029: 
+2030:     def _close_stop_protected_odt_https(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+2031:         if getattr(self, "_protected_odt_https", None) is not None:
+2032:             from gateway.ordinary_f06_https import close_owned_https
+2033: 
+2034:             ctx.protected_odt_https = True
+2035:             _protected_odt_shutdown_verdict_pending.set()
+2036:             try:
+2037:                 close_owned_https(self)
+2038:             except Exception:
+2039:                 logger.warning("Protected ODT HTTPS close could not be confirmed")
+2040: 
+2041:     async def _stop_finalize_agents_and_adapters(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+2042:         """Finalize agents and idle cache entries, then tear down adapters."""
+2043:         GatewayShutdownMixin._capture_stop_protected_odt(self, ctx)
+2044:         operations = tuple(ctx.protected_odt_operations)
+2045:         for operation in operations:
+2046:             operation.close()
+2047:         if operations:
+2048:             # Observe the exact existing cleanup tasks, without cancelling their owner.
+2049:             await asyncio.gather(*(op.settle_stop() for op in operations), return_exceptions=True)
+2050:         retained_odt = GatewayShutdownMixin._stop_protected_odt_pending(ctx)
+2051:         if ctx.protected_odt_https:
+2052:             from gateway.ordinary_f06_https import settle_owned_https
+2053: 
+2054:             remaining = max(0.0, _effective_watchdog_leash(self) - ctx.elapsed() - 1.0)
+2055:             await settle_owned_https(self, min(5.0, remaining))
+2056:         await self._finalize_shutdown_agents({key: agent for key, agent in ctx.active_agents.items()
+2057:                                                if key not in retained_odt})
+
+2090:     async def _stop_release_runtime_state(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+2091:         """Cancel background tasks, flush pending messages, clear per-session state, final tool kill."""
+2092:         from gateway.run import GatewayRunner
+2093:         for _task in list(self._background_tasks):
+2094:             # _restart_task awaits _stop_task: cancelling it would tunnel into _stop_impl and skip _shutdown_event.set().
+2095:             if _task is self._stop_task or _task is self._restart_task:
+2096:                 continue
+2097:             _task.cancel()
+2098:         # The restart orchestration task is awaiting _stop_task right now; cancelling it would propagate
+2099:         # CancelledError into this _stop_impl and skip _shutdown_event.set() / _exit_code = 75 (#12875). It
+2100:         # self-terminates anyway.
+2101:         self._background_tasks.clear()
+2102:         ctx.api_live = self._active_api_run_count()
+2103:         GatewayShutdownMixin._capture_stop_protected_odt(self, ctx)
+2104:         for operation in ctx.protected_odt_operations:
+2105:             operation.close()
+2106:         self.adapters.clear()
+2107:         retained_odt = GatewayShutdownMixin._stop_protected_odt_pending(ctx)
+2108:         for _session_key in list(self._running_agents):
+2109:             if _session_key not in retained_odt:
+2110:                 self._release_running_agent_state(_session_key)
+2111:         # Flush pending messages before clearing: under FTS5 corruption they are the only surviving copy.
+2112:         with suppress(Exception):
+2113:             from gateway.shutdown_flush import flush_pending_to_file
+2114:             flush_pending_to_file(dict(self._pending_messages), reason="shutdown")
+2115:         # The overflow FIFO tail lives in SessionState.conversation.queued_events — flush it too.
+2116:         with suppress(Exception):
+2117:             from gateway.shutdown_flush import flush_overflow_to_file
+2118:             flush_overflow_to_file(
+2119:                 {_k: list(_v) for _k, _v in dict(getattr(self, "_queued_events", None) or {}).items() if _v},
+2120:                 reason="shutdown",
+2121:             )
+2122:         # Live SessionState views: clear() resets one field per session (never a wholesale dict swap).
+2123:         for running_view in (self._running_agents, self._running_agents_ts):
+2124:             if retained_odt:
+2125:                 for key in tuple(running_view):
+2126:                     if key not in retained_odt:
+2127:                         running_view.pop(key, None)
+2128:             else:
+2129:                 running_view.clear()
+2130:         self._pending_messages.clear()
+2131:         self._pending_approvals.clear()
+2132:         for _attr in ("_active_session_leases", "_busy_ack_ts"):  # absent on bare shutdown-path doubles
+2133:             if hasattr(self, _attr):
+2134:                 view = getattr(self, _attr)
+2135:                 if retained_odt and _attr == '_active_session_leases':
+2136:                     for key in tuple(view):
+2137:                         if key not in retained_odt:
+2138:                             view.pop(key, None)
+2139:                 else:
+2140:                     view.clear()
+2141:         self._shutdown_event.set()
+2142:         # Global catch-all subprocess kill (safe to repeat) for the graceful path and late respawns.
+2143:         # Off-loop: same blocking sweep as the post-interrupt kill (#116327).
+2144:         await GatewayRunner._stop_kill_tool_subprocesses_off_loop("final-cleanup")
+2145:         logger.info("Shutdown phase: final-cleanup tool kill done at +%.2fs", ctx.elapsed())
+2146:         # Reap the auxiliary-client cache: clients bound to dead worker-thread loops leak httpx transports.
+2147:         def _reap_aux_clients() -> None:
+2148:             # Reap the process-global auxiliary-client cache once at the very end of teardown. Per-turn
+2149:             # cleanup runs in _cleanup_agent_resources for each active agent, but clients bound to
+2150:             # worker-thread loops that died with their ThreadPoolExecutor (notably cron ticks) only get
+2151:             # swept here. Without this, long-running gateways accumulate async httpx transports until they
+2152:             # hit EMFILE on macOS's default RLIMIT_NOFILE=256. See #14210.
+2153:             from agent.auxiliary_client import shutdown_cached_clients
+2154:             shutdown_cached_clients()
+2155: 
+2156:         GatewayShutdownMixin._quiet_step("shutdown_cached_clients error", _reap_aux_clients)
+2157: 
+2158:     def _stop_quiesce_and_close_session_dbs(self, timeout: float, ctx: "GatewayShutdownMixin._StopContext") -> None:
+2159:         """Quiesce the executor, then close SessionDB handles only if no worker is still live."""
+2160:         from gateway.run import GatewayRunner, _EXECUTOR_QUIESCE_TIMEOUT
+2161:         # Quiesce the thread pool BEFORE closing session DBs: a late executor write after
+2162:         # SessionDB.close() checkpointed the WAL reopens the handle and splits the WAL generation
+2163:         # (close-time corruption). Clamped to the remaining watchdog leash minus 1s for the close.
+2164:         # This used to run *after* the close block below, which left two holes: (a) `_executor_closing` was
+2165:         # still False during the close, so any coroutine reaching `_run_in_executor_with_context` minted a
+2166:         # brand-new pool and ran more blocking DB work against handles that had just been closed; (b)
+2167:         # cancelling `self._background_tasks` above does not stop a `run_in_executor` future that already
+2168:         # started — the task dies, the worker thread keeps writing. Either way a write lands after
+2169:         # `SessionDB.close()`, which has already checkpointed the WAL and let SQLite unlink the sidecar. The
+2170:         # late write silently reopens the handle (#94736) and mints a fresh WAL generation behind that
+2171:         # checkpoint, so teardown checkpoints the same file a second time from a connection the shutdown log
+2172:         # never accounts for — the close-time page-write damage in #101093 and the split WAL generation in
+2173:         # #101064. The wait is bounded and clamped to what is left of the shutdown watchdog leash (minus a
+2174:         # second for the close itself), so a stuck worker can never cost us the post-close cleanup window
+2175:         # (#82161).
+2176:         _exec_quiesce_budget = max(
+2177:             0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0),
+2178:         )
+2179:         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
+2180:         ctx.executor_quiesced = _exec_live == 0
+2181:         if _exec_live:
+2182:             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
+2183:             # SQLite recover from its WAL on next open (at worst a transient "database is locked").
+2184:             logger.warning(
+2185:                 "Shutdown phase: %d executor worker(s) still running after a %.2fs quiesce — skipping the "
+2186:                 "SessionDB close/checkpoint to avoid racing a live write (#101093); handles are left "
+2187:                 "open for SQLite to recover on next open", _exec_live, _exec_quiesce_budget,
+2188:             )
+2189:             return
+2190:         logger.info("Shutdown phase: executor quiesced at +%.2fs", ctx.elapsed())
+2191:         # Cron jobs (scheduler pool), API-server runs and deferred hygiene workers (both on the loop's
+2192:         # default executor) never touch self._executor, so the join above cannot see them. A writer that
+2193:         # outlived the drain is mid-write for the same #101093 reasons; the drain already spent its
+2194:         # budget, so no second wait — leave the handles open (#102198). The API count is the snapshot
+2195:         # taken before the adapters were released; a run whose handler task was cancelled at disconnect
+2196:         # has already left it, so that term under-counts — the live worker-scoped count below covers
+2197:         # the cancelled-handler case (#116535).
+2198:         _cron_live = self._active_cron_job_count()
+2199:         _api_live = ctx.api_live
+2200:         _api_worker_live = self._active_api_worker_count()
+2201:         _deferred_live = ctx.deferred_count()
+2202:         if _cron_live or _api_live or _api_worker_live or _deferred_live:
+2203:             logger.warning(
+2204:                 "Shutdown phase: %d cron job(s) / %d API-server run(s) / %d API-server worker(s) / "
+2205:                 "%d deferred worker(s) still running after the executor quiesce — skipping the SessionDB "
+2206:                 "close/checkpoint, leaving state.db open for the live writer (#102198, #116535)",
+2207:                 _cron_live, _api_live, _api_worker_live, _deferred_live,
+2208:             )
+2209:             return
+2210:         if GatewayShutdownMixin._stop_protected_odt_pending(ctx):
+2211:             logger.warning('Shutdown phase: protected ODT custody remains unconfirmed; SessionDB stays open')
+2212:             return
+2213:         _step = GatewayShutdownMixin._quiet_step
+2214:         # Close SQLite session DBs so --replace's new gateway does not hit 'database is locked'.
+2215:         # ``_session_db`` is an AsyncSessionDB facade — unwrap; ``session_store`` holds ``_db``.
+2216:         _self_db = getattr(self, "_session_db", None)
+2217:         _self_db = getattr(_self_db, "_db", _self_db)
+2218:         store = getattr(self, "session_store", None)
+2219:         for _db in (_self_db, getattr(store, "_db", None)):
+2220:             if _db is not None and hasattr(_db, "close"):
+2221:                 _step("SessionDB close error", _db.close)
+2222:         # Multiplexed session_store caches one SessionDB per profile; sweep the secondary WAL locks too.
+2223:         _sweep = getattr(store, "close_all_db_handles", None)
+2224:         if _sweep is not None:
+2225:             _step("SessionDB handle sweep error", _sweep)
+2226:         # Same sweep for the runner's own per-profile session_search handles.
+2227:         _step("Runner SessionDB handle sweep error", lambda: GatewayRunner.close_all_session_db_handles(self))
+2228: 
+2229:         def _close_shared() -> None:
+2230:             # Shared SessionDB instances still held by the process-wide registry (tools, cron, mirror).
+2231:             # This is the safety net that guarantees no WAL write lock survives past gateway shutdown
+2232:             # (#90837).
+2233:             from hermes_state_registry import close_all
+2234:             closed = close_all()
+2235:             if closed:
+2236:                 logger.debug("Closed %d shared SessionDB instance(s) at shutdown", closed)
+2237: 
+2238:         _step("Shared SessionDB close error", _close_shared)
+2239:         logger.info("Shutdown phase: SessionDB close done at +%.2fs", ctx.elapsed())
+
+2299:     async def _stop_persist_exit_state(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
+2300:         """PID/lock release, clean-shutdown marker, restart markers, terminal runtime status."""
+2301:         from gateway.run import _hermes_home, _planned_restart_notification_path, _shutdown_gateway_health_export
+2302:         from utils import atomic_json_write
+2303:         from gateway.status import flush_runtime_status_async, remove_pid_file, release_gateway_runtime_lock
+2304:         try:
+2305:             startup_settled = await self._stop_settle_startup_cleanup(ctx)
+2306:         except BaseException:
+2307:             # An interrupted join is not confirmation of cleanup. Preserve the original error
+2308:             # (including cancellation), ownership and the already-armed hard backstop.
+2309:             self._startup_shutdown_unconfirmed = True
+2310:             self._exit_with_failure = True
+2311:             self._exit_reason = self._exit_reason or "Startup cleanup join interrupted; ownership retained"
+2312:             self._draining = True
+2313:             self._shutdown_event.set()
+2314:             raise
+2315:         loop = asyncio.get_running_loop()
+2316:         flush_timeout = 2.0
+2317:         budget = getattr(self, "_launchd_exit_timeout_s", None)
+2318:         if getattr(self, "_stop_requested_by_signal", False) and isinstance(budget, (int, float)) and budget > 0:
+2319:             flush_timeout = max(0.0, min(flush_timeout, budget - ctx.elapsed()))
+2320:         deadline = loop.time() + flush_timeout
+2321: 
+2322:         guarded = bool(ctx.d13_writers or _d13_shutdown_writers or ctx.protected_odt_operations
+2323:                        or ctx.protected_odt_https or not ctx.executor_quiesced)
+2324: 
+2325:         async def flush_status(*, terminal: bool) -> None:
+2326:             remaining = max(0.0, deadline - loop.time())
+2327:             try:
+2328:                 # The writer's inner timeout starts after executor admission.
+2329:                 # Cover that wait with the same existing shutdown deadline.
+2330:                 if guarded and remaining <= 0:
+2331:                     return
+2332:                 async with asyncio.timeout_at(deadline if guarded else None):
+2333:                     flushed = await flush_runtime_status_async(timeout=remaining)
+2334:                 if not flushed and terminal:
+2335:                     logger.warning("Timed out flushing terminal gateway runtime status")
+2336:             except TimeoutError:
+2337:                 if terminal:
+2338:                     logger.warning("Timed out flushing terminal gateway runtime status")
+2339:             except Exception:
+2340:                 logger.debug("Failed to flush gateway shutdown status", exc_info=True)
+2341: 
+2342:         if guarded:
+2343:             # Pending status work can let an earlier lifecycle task report its
+2344:             # disposition. Keep ownership and publish no terminal state yet.
+2345:             await flush_status(terminal=False)
+2346: 
+2347:         startup_settled = startup_settled and not GatewayShutdownMixin._stop_startup_cleanup_unconfirmed(self)
+2348:         d13_settled = _d13_writers_confirmed(ctx)
+2349:         odt_settled = not GatewayShutdownMixin._stop_protected_odt_pending(ctx)
+2350:         if ctx.protected_odt_https:
+2351:             from gateway.ordinary_f06_https import https_close_confirmed
+2352: 
+2353:             odt_settled = https_close_confirmed(self) and odt_settled
+2354:         if not (startup_settled and d13_settled and odt_settled and ctx.executor_quiesced):
+2355:             if not startup_settled:
+2356:                 self._startup_shutdown_unconfirmed = True
+2357:             if not d13_settled:
+2358:                 ctx.d13_unconfirmed = True
+2359:                 reason = "D13 writer shutdown remains unconfirmed; PID/lock ownership retained"
+2360:             elif not odt_settled:
+2361:                 reason = 'Protected ODT shutdown remains unconfirmed; PID/lock ownership retained'
+2362:             elif not ctx.executor_quiesced:
+2363:                 reason = "Gateway executor shutdown remains unconfirmed; PID/lock ownership retained"
+2364:             else:
+2365:                 reason = "Startup cleanup remains unconfirmed; PID/lock ownership retained"
+2366:             self._exit_with_failure = True
+2367:             self._exit_reason = reason
+2368:             self._draining = True
+2369:             self._shutdown_event.set()
+2370:             logger.error(reason)
+2371:             startup_failure_only = d13_settled and odt_settled and ctx.executor_quiesced
+2372:             self._update_runtime_status("startup_failed" if startup_failure_only else "degraded", reason)
+2373:             ctx.exit_confirmed = False
+2374:             await flush_status(terminal=True)
+2375:             _shutdown_gateway_health_export(self)
+2376:             return
+
+2406:         # Commit the verified ownership decision without yielding the loop.
+2407:         # Clean-shutdown marker skips crash-turn recovery next boot; a timed-out drain left
+2408:         # half-finished sessions, so no marker — the next startup recovers their turn markers.
+2409:         if not ctx.timed_out:
+2410:             with suppress(Exception):
+2411:                 (_hermes_home / ".clean_shutdown").touch()
+2412:         else:
+2413:             logger.info(
+2414:                 "Skipping .clean_shutdown marker — drain timed out with "
+2415:                 "interrupted agents; next startup will recover their interrupted turns."
+2416:             )
+2417:         remove_pid_file()
+2418:         release_gateway_runtime_lock()
+2419:         ctx.exit_confirmed = True
+2420:         if self._restart_requested and self._restart_detached:
+2421:             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
+2422:                 await self._launch_detached_restart_command()
+2423:         await flush_status(terminal=True)
+2424:         _shutdown_gateway_health_export(self)
+2425:         logger.info("Gateway stopped (total teardown %.2fs)", ctx.elapsed())
+
+2444:     async def _stop_impl(self) -> None:
+2445:         """Run every ``_stop_*`` phase under the thread-based shutdown watchdog."""
+2446:         from gateway.run import GatewayRunner
+2447:         # Thread-based watchdog (asyncio timeouts cannot recover a frozen loop): dumps stacks and
+2448:         # os._exit past drain+grace so the service manager revives us. Skipped under pytest.
+2449:         # Arm a plain OS thread at the start of stop(); if teardown never finishes within drain+grace it
+2450:         # dumps faulthandler stacks and os._exit so KeepAlive/systemd can revive. Skip under pytest so
+2451:         # stop()-driving unit tests don't get a delayed hard-exit in the worker. See #66892.
+2452:         _watchdog_done = threading.Event()
+2453:         self._shutdown_watchdog_done = _watchdog_done
+2454:         _executor_shutdown_verdict_pending.set()
+2455:         # Shutdown-path doubles may lack the deferred-worker counter.
+2456:         ctx = GatewayShutdownMixin._StopContext(
+2457:             deferred_count=getattr(self, "_active_deferred_agent_worker_count", lambda: 0)
+2458:         )
+2459:         ctx.d13_writers.update(_d13_shutdown_writers)
+2460:         if ctx.d13_writers:
+2461:             _d13_shutdown_verdict_pending.set()
+2462:         GatewayShutdownMixin._capture_stop_protected_odt(self, ctx)
+2463:         GatewayShutdownMixin._close_stop_protected_odt_https(self, ctx)
+2464:         if not os.environ.get("PYTEST_CURRENT_TEST"):
+2465:             arm_shutdown_watchdog(
+2466:                 _effective_watchdog_leash(self), done_event=_watchdog_done,
+2467:                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
+2468:             )
+2469:         try:
+2470:             await GatewayRunner._stop_begin_teardown(self, ctx)
+2471:             timeout = effective_stop_drain_timeout(self)
+2472:             if timeout < self._restart_drain_timeout:
+2473:                 logger.warning(
+2474:                     "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
+2475:                     "timeout of %.0fs — launchd SIGKILLs past it",
+2476:                     timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
+2477:                 )
+2478:             await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+2479:             if ctx.timed_out:
+2480:                 await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
+2481:             await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
+2482:             await GatewayRunner._stop_release_runtime_state(self, ctx)
+2483:             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
+2484:             await GatewayRunner._stop_persist_exit_state(self, ctx)
+2485:         finally:
+2486:             if ctx.exit_confirmed is None:
+2487:                 # An interrupted owner never reached the commit decision.
+2488:                 # Preserve the existing fallback for owners of resources
+2489:                 # whose teardown failed before terminal persistence.
+2490:                 startup_uncertain = GatewayShutdownMixin._stop_startup_cleanup_unconfirmed(self)
+2491:                 d13_uncertain = not _d13_writers_confirmed(ctx)
+2492:                 GatewayShutdownMixin._capture_stop_protected_odt(self, ctx)
+2493:                 for operation in ctx.protected_odt_operations:
+2494:                     operation.close()
+2495:                 odt_uncertain = bool(GatewayShutdownMixin._stop_protected_odt_pending(ctx))
+2496:                 GatewayShutdownMixin._close_stop_protected_odt_https(self, ctx)
+2497:                 if ctx.protected_odt_https:
+2498:                     from gateway.ordinary_f06_https import https_close_confirmed
+2499: 
+2500:                     odt_uncertain = not https_close_confirmed(self) or odt_uncertain
+2501:                 if startup_uncertain:
+2502:                     self._startup_shutdown_unconfirmed = True
+2503:                 if d13_uncertain:
+2504:                     reason = "D13 writer shutdown remains unconfirmed; ownership retained"
+2505:                 elif odt_uncertain:
+2506:                     reason = "Protected ODT shutdown remains unconfirmed; ownership retained"
+2507:                 elif not ctx.executor_quiesced:
+2508:                     reason = "Gateway executor shutdown remains unconfirmed; ownership retained"
+2509:                 elif startup_uncertain:
+2510:                     reason = "Startup cleanup remains unconfirmed; ownership retained"
+2511:                 else:
+2512:                     reason = "Gateway shutdown terminal verdict unconfirmed; ownership retained"
+2513:                 self._exit_with_failure = True
+2514:                 self._exit_reason = self._exit_reason or reason
+2515:                 self._draining = True
+2516:                 self._shutdown_event.set()
+2517:                 ctx.exit_confirmed = False
+2518:             if ctx.exit_confirmed:
+2519:                 _executor_shutdown_verdict_pending.clear()
+2520:                 if ctx.protected_odt_operations or ctx.protected_odt_https:
+2521:                     _protected_odt_shutdown_verdict_pending.clear()
+2522:                 if ctx.d13_writers:
+2523:                     _d13_shutdown_writers.difference_update(ctx.d13_writers)
+2524:                     _d13_shutdown_verdict_pending.clear()
+2525:                 # Keep the original deadline and exit policy. The same

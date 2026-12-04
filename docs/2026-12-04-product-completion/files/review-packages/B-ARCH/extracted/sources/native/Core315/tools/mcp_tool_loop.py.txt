@@ -1,0 +1,52 @@
+Core315 tools/mcp_tool_loop.py
+Original SHA-256: ac176bdb5084871fa3040510045f68f87ba5348328251c28389f60f3bac7d272
+Lines: 261-308
+
+261: def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
+262:     """Stop the background event loop and join its thread."""
+263:     from tools import mcp_tool as _origin
+264:     with _core._lock:
+265:         if only_if_idle and (_core._servers or _core._server_connecting):
+266:             logger.debug("Leaving MCP event loop running; active servers are registered or connecting")
+267:             return False
+268:         loop, thread = _origin._mcp_loop, _origin._mcp_thread
+269:         _origin._mcp_loop = _origin._mcp_thread = None
+270:     if loop is None:
+271:         return True
+272:     # Drain before stopping: tasks still suspended when the loop closes get resumed by the GC
+273:     # against a closed loop. shutdown_mcp_servers only reaps _servers; everything else ends here.
+274:     future = None
+275:     # Drain before stopping: closing the loop with tasks still suspended leaves their coroutines for the GC,
+276:     # whose finalizer then resumes them to run cleanup against a loop that is already closed -> "Event loop
+277:     # is closed" (#60197).
+278:     if loop.is_running():
+279:         from agent.async_utils import safe_schedule_threadsafe
+280: 
+281:         future = safe_schedule_threadsafe(
+282:             _lifecycle._drain_and_stop_mcp_loop(), loop, logger=logger,
+283:             log_message="MCP loop drain: failed to schedule", log_level=logging.WARNING)
+284:         if future is not None:
+285:             try:
+286:                 future.result(timeout=_core._MCP_LOOP_DRAIN_TIMEOUT + 1)
+287:             except TimeoutError:
+288:                 logger.warning("Timed out waiting for MCP loop drain after %.1fs", _core._MCP_LOOP_DRAIN_TIMEOUT + 1)
+289:             except BaseException as exc:
+290:                 logger.warning("Error draining MCP loop tasks: %s", exc)
+291:     elif not loop.is_closed():
+292:         try:
+293:             loop.run_until_complete(_lifecycle._drain_mcp_loop_tasks(timeout=_core._MCP_LOOP_DRAIN_TIMEOUT))
+294:         except BaseException as exc:
+295:             logger.warning("Error draining stopped MCP loop tasks: %s", exc)
+296:     if future is None and loop.is_running():  # drain-and-stop wasn't scheduled: stop it ourselves
+297:         loop.call_soon_threadsafe(loop.stop)
+298:     if thread is not None:
+299:         thread.join(timeout=5)
+300:         if thread.is_alive():
+301:             logger.warning("MCP event loop thread did not stop within 5.0s")
+302:     try:
+303:         loop.close()
+304:     except Exception as exc:
+305:         logger.warning("Unable to close MCP event loop cleanly: %s", exc)
+306:     # The loop is gone, so no session can be in flight: reap active too.
+307:     _lifecycle._kill_orphaned_mcp_children(include_active=True)
+308:     return True

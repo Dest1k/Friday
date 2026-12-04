@@ -1,0 +1,115 @@
+Full source: /home/jericho/jericho/Friday_rework/scripts/friday_release.py
+SHA-256: 3ad1e886fd543e706644a560f6adc77bf3dff4b8535049e2c0fd0f15035081bb
+
+966: class Lease(_Roots):
+967:     """One actual, non-reacquirable flock context for a synthetic operation."""
+968: 
+969:     def __init__(self, home, store, journal, *, started=None):
+970:         super().__init__(home, store, journal)
+971:         self._created = time.monotonic() if started is None else started
+972:         self.deadline = self._created + _FS_SECONDS
+973:         self._owner = os.getpid()
+974:         self._used = False
+975:         self._claimed = False
+976:         self._stopped = False
+977:         self._admission = self._writer = None
+978:         self._lock_ids = {}
+979:         self._lock_refs = {}
+980: 
+981:     def __enter__(self):
+982:         _must(not self._used, 'LEASE_REACQUIRE_REFUSED')
+983:         self._used = True
+984:         super().__enter__()
+985:         try:
+986:             self._lock('admission.lock', '_admission')
+987:             self.check()
+
+1037:     def take_writer(self):
+1038:         self.check()
+1039:         _must(self._stopped, 'WRITER_BEFORE_STOP')
+1040:         _must(self._writer is None, 'LEASE_REACQUIRE_REFUSED')
+1041:         self._lock('writer.lock', '_writer')
+1042:         self.check(writer=True)
+1043: 
+1044:     def check(self, *, writer=False):
+1045:         _must(self._owner == os.getpid() and '_admission' in self._lock_refs and
+1046:               (not writer or '_writer' in self._lock_refs), 'HELD_CONTEXT_REQUIRED')
+1047:         _must(0 <= time.monotonic() - self._created < _FS_SECONDS, 'BUDGET_EXPIRED')
+1048:         self.check_paths()
+1049:         for name, slot in (('admission.lock', '_admission'), ('writer.lock', '_writer')):
+1050:             ref = self._lock_refs.get(slot)
+1051:             fd = getattr(self, slot)
+1052:             if ref is None:
+1053:                 _must(fd is None, 'LOCK_CUSTODY_UNPROVED')
+1054:                 continue
+1055:             original, anchor = ref
+1056:             _must(fd == original and self._same_ofd(original, anchor), 'LOCK_CUSTODY_UNPROVED')
+1057:             st = _tx_named(self.jfd, name)
+1058:             identity = self._lock_ids[name]
+1059:             _must(st is not None and _object(st) == identity, 'LOCK_IDENTITY_DRIFT')
+1060:             _prove_exclusive_flock(anchor, owner=self._owner, identity=identity, deadline=self.deadline)
+1061:             _must(self._same_ofd(original, anchor), 'LOCK_CUSTODY_UNPROVED')
+1062: 
+1063:     def __exit__(self, *exc):
+1064:         try:
+1065:             for slot in ('_writer', '_admission'):
+
+1204: class _Log:
+1205:     def __init__(self, fd, op, deadline):
+1206:         self.fd, self.op, self.count, self.tip = fd, op, 0, None
+1207:         self.deadline, self.total = deadline, 0
+1208: 
+1209:     def put(self, event, details):
+1210:         _deadline(self.deadline)
+1211:         _must(self.count < _MAX_EVENTS, 'JOURNAL_LIMIT')
+1212:         # J1 is passed as its approved immutable canonical JSON object.
+1213:         if type(details) is bytes:
+1214:             canonical = details
+1215:             details = strict(canonical)
+1216:             _must(type(details) is dict and encoded(details) == canonical, 'JOURNAL_INTENT_BYTES')
+1217:         name = f'{self.count + 1:04d}.json'
+1218:         raw = encoded({'schema': _SCHEMA, 'op': self.op, 'seq': self.count + 1,
+1219:                        'before': self.tip, 'event': event, 'details': details})
+1220:         _must(len(raw) <= _J_LIMIT and self.total + len(raw) <= _J_AGG_LIMIT, 'JOURNAL_LIMIT')
+1221:         write_once(self.fd, name, raw, deadline=self.deadline)
+1222:         _must(read_at(self.fd, name, limit=_J_LIMIT, deadline=self.deadline) == raw, 'JOURNAL_READBACK')
+1223:         self.total += len(raw)
+1224:         self.count += 1
+1225:         self.tip = sha(raw)
+1226:         return self.tip
+1227: 
+1228:     @staticmethod
+1229:     def read(fd, op, *, deadline, scan_budget=None, record=None):
+1230:         _deadline(deadline)
+1231:         files = _closed_list(fd, _MAX_EVENTS + 2)
+1232:         events, tip, total = [], None, 0
+1233:         for name in (name for name in files if name not in ('receipt.json', 'seal.json')):
+1234:             _deadline(deadline)
+1235:             seq = len(events) + 1
+1236:             _must(name == f'{seq:04d}.json' and seq <= _MAX_EVENTS, 'JOURNAL_SHAPE')
+1237:             raw = _journal_raw(fd, name, deadline, min(_J_LIMIT, _J_AGG_LIMIT - total), scan_budget, record)
+1238:             total += len(raw)
+1239:             row = strict(raw)
+1240:             _deadline(deadline)
+1241:             _must(_tx_closed(row, {'schema', 'op', 'seq', 'before', 'event', 'details'}) and
+1242:                   row['schema'] == _SCHEMA and row['op'] == op and type(row['seq']) is int and row['seq'] == seq and
+1243:                   row['before'] == tip and type(row['event']) is str and type(row['details']) is dict,
+1244:                   'JOURNAL_CHAIN')
+1245:             tip = sha(raw)
+1246:             events.append((row, tip))
+1247:         return events
+
+2084: def cli(phase, input_path, *, started):
+2085:     """One dispatcher; no credentials, admission issuance, or product execution."""
+2086:     try:
+2087:         _must(phase in _PHASES and 0 <= time.monotonic() - started < _FS_SECONDS, 'REQUEST_INVALID')
+2088:         if phase in ('release-add', 'release-install', 'release-update'):
+2089:             return 2, {'state': 'HOLD', 'phase': phase, 'reason': 'OFFLINE_ADMISSION_UNBOUND'}
+2090:         path = _path(input_path)
+2091:         parent = dirfd(path.parent)
+2092:         try:
+2093:             with contextlib.closing(_FD(open_file_at(parent, path.name))) as input_fd:
+2094:                 st = os.fstat(input_fd.fd)
+2095:                 _private_ordinary(st, directory=False)
+2096:                 _must(0 < st.st_size <= 64 * 1024, 'INPUT_LIMIT')
+2097:                 data = os.read(input_fd.fd, st.st_size + 1)

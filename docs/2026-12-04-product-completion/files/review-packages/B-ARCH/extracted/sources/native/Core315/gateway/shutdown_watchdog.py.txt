@@ -1,0 +1,35 @@
+Core315 gateway/shutdown_watchdog.py
+Original SHA-256: f6b135c030987282e323005c362613c0a32c8c09575de8e52bdd04cbcbb5116d
+Lines: 324-354
+
+324:     def _watchdog() -> None:
+325:         deadline = time.monotonic() + delay  # chunked wait so a late disarm is observed within ~1s
+326:         while time.monotonic() < deadline:
+327:             if done.wait(timeout=min(deadline - time.monotonic(), 1.0)):
+328:                 return
+329:         if done.is_set():
+330:             return
+331:         try:
+332:             snapshot = snapshot_fn() if snapshot_fn is not None else None
+333:         except Exception as exc:
+334:             snapshot = {"snapshot_error": repr(exc)}
+335:         target = dump_path if dump_path is not None else get_shutdown_watchdog_dump_path()
+336:         _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot)
+337:         with contextlib.suppress(Exception):
+338:             logger.critical("Shutdown watchdog fired after %.0fs — forcing process exit "
+339:                             "(asyncio drain path appears wedged; see %s)", delay, target)
+340:         for stream in (sys.stdout, sys.stderr):
+341:             with contextlib.suppress(Exception):
+342:                 stream.flush()
+343:         # Mirror _exit_after_graceful_shutdown: release PID file + runtime lock BEFORE the log drain
+344:         # (never strand locks), then drain the log queue so logger.critical lands before os._exit.
+345:         if not _d13_runtime_ownership_unconfirmed():
+346:             with contextlib.suppress(Exception):
+347:                 from gateway.status import remove_pid_file, release_gateway_runtime_lock
+348:                 remove_pid_file()
+349:                 release_gateway_runtime_lock()
+350:         with contextlib.suppress(Exception):
+351:             from hermes_logging import drain_log_queue
+352:             drain_log_queue(timeout=1.0)
+353:         _mark_exited_quietly(exit_code, "shutdown_watchdog")
+354:         _hard_exit(exit_code)

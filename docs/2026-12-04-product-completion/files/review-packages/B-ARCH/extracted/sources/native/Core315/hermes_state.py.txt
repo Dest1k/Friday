@@ -1,0 +1,68 @@
+Core315 hermes_state.py
+Original SHA-256: 51f5ec46459bc7e2e6e5f9217ab920bd871bd8f41df6f7eafe6ec666576ac983
+Lines: 1509-1572
+
+1509:     def close(self):
+1510:         """Drain queued token deltas, then a PASSIVE checkpoint on writable handles
+1511:         (NOT TRUNCATE: a full WAL reset races the gateway's live writer, tearing
+1512:         B-tree pages). A registry-shared instance RELEASES one refcount instead.
+1513: 
+1514:         Drains queued token deltas first (the background writer needs the connection). Read-only connections
+1515:         never request a checkpoint. See #45383.
+1516:         When this instance is shared (opened via ``hermes_state_registry.acquire``), ``close()`` RELEASES one
+1517:         refcount instead of tearing down the connection: the registry owns the lifecycle and only closes on
+1518:         the final release (#90837). This prevents one caller's close from tearing down the writer connection
+1519:         that other callers in the same process are still using — while still letting legacy ``close()`` call
+1520:         sites return their reference instead of leaking it.
+1521:         """
+1522:         if self._shared_registry_owned:
+1523:             from hermes_state_registry import release
+1524:             release(self)
+1525:             return
+1526:         self._stop_token_writer()
+1527:         hook, self._token_atexit_hook = self._token_atexit_hook, None
+1528:         if hook is not None:
+1529:             atexit.unregister(hook)
+1530:         # Closed flag first: an in-flight reader then closes its own connection.
+1531:         with self._read_conns_lock:
+1532:             self._read_conns_closed = True
+1533:         while self._evict_one_idle_read_conn():
+1534:             pass
+1535:         with self._lock:
+1536:             if self._conn:
+1537:                 generation_lost = not self.read_only and (
+1538:                     self._db_wal_generation_lost
+1539:                     or (bool(self._db_sidecar_identity) and self._wal_generation_was_lost())
+1540:                 )
+1541:                 # Loss is settled here, not at exit: the unlinked WAL inode dies with this process's
+1542:                 # last descriptor (the capture raises and the handle stays open when it fails).
+1543:                 retire_without_close = generation_lost and self._settle_lost_generation_locked()
+1544:                 quarantine_reason = None if generation_lost else self._quarantine_reason()
+1545:                 if quarantine_reason is not None:
+1546:                     logger.warning(
+1547:                         "Skipping the close-time WAL checkpoint for %s: this "
+1548:                         "handle observed %s. Take a snapshot of state.db, -wal and -shm "
+1549:                         "before restarting, then run `hermes sessions recover --source %s --inspect-only`.",
+1550:                         self.db_path, quarantine_reason, self.db_path,
+1551:                     )
+1552:                 elif not self.read_only and not generation_lost:  # PASSIVE, not TRUNCATE (see docstring)
+1553:                     try:
+1554:                         # Every cron run_agent opens+closes a transient SessionDB, so a TRUNCATE here fires
+1555:                         # a full WAL reset many times/hour, racing the gateway's long-lived writer on large
+1556:                         # WAL databases and tearing hot B-tree pages -- the #45383 corruption this class's
+1557:                         # own periodic checkpoint was already made PASSIVE to avoid. TRUNCATE belongs only
+1558:                         # on a sole-opener/quiescent connection.
+1559:                         self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+1560:                     except Exception as exc:
+1561:                         logger.debug("WAL checkpoint (PASSIVE) at close failed: %s", exc)
+1562:                 _lockguard.release(self._wal_lock_guard)  # before the close: see release()
+1563:                 if retire_without_close:
+1564:                     self._pin_connection(self._conn)
+1565:                     self._conn = None
+1566:                 else:
+1567:                     conn, self._conn = self._conn, None
+1568:                     self._close_connection_quietly(conn)
+1569:                     # Only a clean close ends the generation; retain the recorded
+1570:                     # identity when retiring an unsafe handle.
+1571:                     self._db_sidecar_identity = {}
+1572:         self._read_budget.unregister(self)  # idempotent: a never-registered (failed-init) handle is a no-op

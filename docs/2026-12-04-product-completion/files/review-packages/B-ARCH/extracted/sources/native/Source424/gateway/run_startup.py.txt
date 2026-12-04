@@ -1,0 +1,66 @@
+Source424 gateway/run_startup.py
+Original SHA-256: a67013e4ce9c88d76b04e1e1481de0210711e723232f8f78a9ec81cd26087fa1
+Lines: 1102-1141, 1456-1476
+
+1102:     def _start_hosted_room_worker_sync(self):
+1103:         """Start the local Group Chat worker without importing the dashboard."""
+1104:         from hermes_cli.friday_user_scope import policy
+1105:         from hermes_constants import get_hermes_home
+1106:         if policy(get_hermes_home()) is not None:
+1107:             from gateway.hosted_room_native import get_native_room_service
+1108:             service = get_native_room_service(self)
+1109:             self._hosted_room_worker_route = "native"
+1110:         else:
+1111:             # Unmanaged local and peer rooms keep their existing session
+1112:             # backend and topology. This branch supplies no product grant.
+1113:             import tui_gateway.server  # noqa: F401
+1114:             from tui_gateway import methods_groups
+1115:             service = methods_groups.get_hosted_room_service()
+1116:             if service is None:
+1117:                 service = methods_groups.start_hosted_room_service()
+1118:             if service is None:
+1119:                 raise RuntimeError("Group Chat worker has no bound session backend")
+1120:             self._hosted_room_worker_route = "legacy"
+1121:         status = service.runtime.status()
+1122:         if not status.get("running") or status.get("stopping"):
+1123:             raise RuntimeError("Group Chat worker did not start")
+1124:         return service
+1125: 
+1126:     async def _ensure_hosted_room_worker(self):
+1127:         return await asyncio.to_thread(self._start_hosted_room_worker_sync)
+1128: 
+1129:     async def _hosted_room_worker_watcher(self, interval: float = 1.0) -> None:
+1130:         """Keep the room worker alive for the messaging gateway lifetime."""
+1131:         while self._running:
+1132:             await self._ensure_hosted_room_worker()
+1133:             await asyncio.sleep(interval)
+1134: 
+1135:     async def _stop_hosted_room_worker(self, timeout: float = 5.0) -> bool:
+1136:         """Pause room execution durably without interrupting accepted turns."""
+1137:         if getattr(self, "_hosted_room_worker_route", None) == "native":
+1138:             from gateway.hosted_room_native import stop_native_room_service
+1139:             return await asyncio.to_thread(stop_native_room_service, self, timeout=timeout)
+1140:         from tui_gateway import methods_groups
+1141:         return await asyncio.to_thread(methods_groups.stop_hosted_room_service, timeout=timeout)
+
+1456:         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
+1457:         # SKIP after a clean exit — the previous process already drained.
+1458:         _clean_marker = _hermes_home / ".clean_shutdown"
+1459:         if _clean_marker.exists():
+1460:             logger.info("Previous gateway exited cleanly — skipping session suspension")
+1461:             try:
+1462:                 discarded = await self._consume_clean_shutdown_marker(_clean_marker)
+1463:             except Exception as exc:
+1464:                 logger.error(
+1465:                     "Clean-start marker cleanup failed; refusing startup so the "
+1466:                     "clean-exit receipt cannot mask a later unclean exit: %s", exc,
+1467:                 )
+1468:                 raise RuntimeError("clean-start recovery cleanup failed") from exc
+1469:             if discarded:
+1470:                 logger.info("Discarded %d orphan active-turn marker(s) after clean shutdown", discarded)
+1471:         else:
+1472:             resumed, ledgered = await self._recover_unclean_sessions()
+1473:             if resumed + ledgered:
+1474:                 logger.info(
+1475:                     "Recovered %d interrupted turn(s) from previous run (%d to resume, %d reply(ies) "
+1476:                     "owed delivery)", resumed + ledgered, resumed, ledgered,

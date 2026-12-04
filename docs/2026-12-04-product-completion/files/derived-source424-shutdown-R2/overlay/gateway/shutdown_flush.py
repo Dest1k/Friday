@@ -1,0 +1,456 @@
+"""Flush pending messages and agent transcripts to disk before shutdown to prevent data loss.
+
+When FTS5 corruption blocks ``INSERT INTO messages``, ``_pending_messages`` and the live
+``agent._session_messages`` are the only surviving copies; shutdown ``.clear()`` would drop them.
+All hooks write atomic JSON payloads under ``<hermes_home>/pending_messages/``:
+``flush_pending_to_file`` / ``flush_overflow_to_file`` (queue head / FIFO tail, before clear),
+``recover_pending_to_db`` (after ``runner.start()``; replays via ``SessionDB.append_message``,
+deletes each file on success), ``flush_agent_history_to_file`` (DB flush raised),
+``spool_dropped_transcript_message`` / ``drain_transcript_spool``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import json
+import logging
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+logger = logging.getLogger(__name__)
+
+# Reason tag for transcript messages dropped by the in-memory pending cap during live
+# operation. Payloads carry the full transcript message dict for verbatim replay.
+# See #78182.
+TRANSCRIPT_CAP_DROP_REASON = "transcript_cap_drop"
+_SHUTDOWN_QUEUE_SCHEMA = "shutdown-queue-v1"
+# Monotonic tiebreaker so same-second spool files replay in drop order.
+_TRANSCRIPT_SPOOL_SEQ = itertools.count()
+
+
+def _get_flush_dir(*, strict: bool = False):
+    """Return the pending-messages flush directory under the active HERMES_HOME."""
+    from hermes_constants import get_hermes_home
+    flush_dir = get_hermes_home() / "pending_messages"
+    from hermes_constants import assert_named_profile_home_live
+    assert_named_profile_home_live(flush_dir)
+    if strict and os.name != "posix":
+        raise OSError("Pending queue spool directory durability is unavailable")
+    flush_dir.mkdir(parents=not strict, exist_ok=True, mode=0o700)
+    if strict and flush_dir.is_symlink():
+        raise OSError("Pending queue spool directory is a symbolic link")
+    if os.name == "posix":
+        os.chmod(flush_dir, 0o700)
+    return flush_dir
+
+
+def _write_payload(flush_dir: Path, payload: Dict[str, Any], *, strict: bool = False,
+                   write_deadline=None) -> Path:
+    """Atomically write one private, uniquely named recovery payload; return its path."""
+    from utils import atomic_json_write, fsync_directory
+    prefix = "shutdown-queue" if payload.get("schema") == _SHUTDOWN_QUEUE_SCHEMA else "pending"
+    final_path = flush_dir / f"{prefix}-{uuid.uuid4().hex}.json"
+    if strict:
+        # A newly created spool directory also needs its own entry committed.
+        fsync_directory(flush_dir.parent, strict=True)
+        atomic_json_write(final_path, payload, mode=0o600, fsync_dir=True, atomic_only=True,
+                          write_deadline=write_deadline)
+        if json.loads(final_path.read_text(encoding="utf-8")) != payload:
+            raise OSError("Pending queue spool readback mismatch")
+        if write_deadline is not None and time.monotonic() >= write_deadline:
+            raise TimeoutError("Pending queue spool readback missed the deadline")
+        return final_path
+    atomic_json_write(final_path, payload, mode=0o600, default=str)
+    if os.name == "posix":
+        # Persist the directory entry too; keep the published file (the only recovery copy) even if
+        # fsync fails.
+        try:
+            directory_fd = os.open(flush_dir, os.O_RDONLY)
+        except OSError as exc:
+            logger.debug("Failed to fsync pending-message directory: %s", exc)
+        else:
+            try:
+                os.fsync(directory_fd)
+            except OSError as exc:
+                logger.debug("Failed to fsync pending-message directory: %s", exc)
+            finally:
+                os.close(directory_fd)
+    return final_path
+
+
+def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, *, strict: bool = False,
+                 **extra: Any) -> bool:
+    """Serialise and write one pending value; return True when a payload was written."""
+    try:
+        serialised = _serialise_value(value)
+        if serialised is None:
+            return False
+        _write_payload(flush_dir, {"session_key": session_key, **extra, "data": serialised}, strict=strict)
+        return True
+    except Exception as exc:
+        logger.debug("Failed to flush %s message for %s: %s", kind, session_key, exc)
+        return False
+
+
+def flush_pending_to_file(pending: Dict[str, Any], *, reason: str = "shutdown", strict: bool = False) -> int:
+    """Serialise non-empty ``_pending_messages`` slots (``MessageEvent`` or str); return count."""
+    if not pending:
+        return 0
+    flush_dir, ts, flushed, expected = _get_flush_dir(strict=strict), int(time.time()), 0, 0
+    for session_key, value in list(pending.items()):
+        if value is not None:
+            expected += 1
+            flushed += _flush_value(flush_dir, "pending", session_key, value, reason=reason, ts=ts, strict=strict)
+    if flushed:
+        logger.info("Flushed %d pending message(s) to %s (reason=%s)", flushed, flush_dir, reason)
+    if strict and flushed != expected:
+        raise RuntimeError("Pending message spool publication incomplete")
+    return flushed
+
+
+def flush_overflow_to_file(overflow_by_session: Dict[str, Any], *, reason: str = "shutdown",
+                           strict: bool = False) -> int:
+    """Serialise the FIFO overflow tails (``queued_events``) to disk; return events flushed.
+
+    The adapter slot holds the queue head and ``SessionState.conversation.queued_events`` the
+    tail; both must survive restart. Each event is its own payload in the slot-flush shape so
+    ``recover_pending_to_db`` replays them unchanged; ``seq`` preserves arrival order per session.
+    """
+    if not overflow_by_session:
+        return 0
+    flush_dir, ts, flushed, expected = _get_flush_dir(strict=strict), int(time.time()), 0, 0
+    for session_key, events in list(overflow_by_session.items()):
+        if not events:
+            continue
+        for seq, value in enumerate(list(events)):
+            if value is not None:
+                expected += 1
+                if session_key:
+                    flushed += _flush_value(flush_dir, "overflow", session_key, value, reason=reason,
+                                            ts=ts, seq=seq, strict=strict)
+    if flushed:
+        logger.info("Flushed %d queued overflow message(s) to %s (reason=%s)", flushed, flush_dir,
+                    reason)
+    if strict and flushed != expected:
+        raise RuntimeError("Overflow message spool publication incomplete")
+    return flushed
+
+
+def _shutdown_queue_messages(payload: dict) -> list:
+    """Validate the recovery format and materialize each session's FIFO."""
+    created_ns = payload.get("created_ns")
+    batches = payload.get("batches")
+    if (payload.get("schema") != _SHUTDOWN_QUEUE_SCHEMA or type(created_ns) is not int
+            or not isinstance(batches, dict) or not batches):
+        raise ValueError("Invalid pending queue batch")
+    messages = []
+    seen = set()
+    for key, batch in batches.items():
+        session_id, entries = batch["session_id"], batch["entries"]
+        if not (key and isinstance(session_id, str) and session_id
+                and isinstance(entries, list) and entries):
+            raise ValueError("Invalid pending queue receiver")
+        rows = []
+        for entry in entries:
+            text, uid = entry["text"], entry["message_uid"]
+            if not (isinstance(text, str) and text and isinstance(uid, str) and uid and uid not in seen):
+                raise ValueError("Invalid pending queue entry")
+            text.encode("utf-8")
+            seen.add(uid)
+            rows.append({"content": text, "message_uid": uid, "timestamp": created_ns / 1e9})
+        messages.append((key, session_id, rows))
+    return messages
+
+
+def flush_shutdown_queues_to_file(pending, overflow, *, reason="shutdown", session_lookup,
+                                  write_deadline=None) -> Optional[Path]:
+    """Commit a joined set of queue heads and tails to the actual restart reader's format."""
+    batches = {}
+    for key in dict.fromkeys((*pending, *overflow)):
+        values = [pending.get(key), *overflow.get(key, ())]
+        entries = []
+        session_id = None
+        for value in values:
+            if value is None:
+                continue
+            if session_id is None:
+                session_id = session_lookup(key)
+            data = _serialise_value(value)
+            if (not key or not session_id or data is None or not isinstance(data.get("text"), str)
+                    or not data["text"] or data.get("session_id") not in (None, session_id)
+                    or getattr(value, "media_urls", None) or data.get("media")):
+                raise ValueError("Pending queue entry has no confirmed text recovery route")
+            entries.append({"text": data["text"], "message_uid": uuid.uuid4().hex})
+        if entries:
+            batches[key] = {"session_id": session_id, "entries": entries}
+    if not batches:
+        return None
+    if write_deadline is not None and time.monotonic() >= write_deadline:
+        raise TimeoutError("Pending queue spool deadline elapsed before publication")
+    payload = {"schema": _SHUTDOWN_QUEUE_SCHEMA, "reason": reason, "created_ns": time.time_ns(),
+               "batches": batches}
+    _shutdown_queue_messages(payload)
+    return _write_payload(_get_flush_dir(strict=True), payload, strict=True, write_deadline=write_deadline)
+
+
+def spool_dropped_transcript_message(session_id: str, message: Dict[str, Any]) -> Optional[Path]:
+    """Spool a cap-evicted transcript message; ``None`` on failure (callers degrade to drop+log).
+
+    Uses the same on-disk pending spool as :func:`flush_pending_to_file` (one atomic JSON payload per
+    message under ``<hermes_home>/pending_messages/``), so a runtime cap rotation no longer silently
+    discards user data while the process stays up (#78182).
+    """
+    try:
+        return _write_payload(_get_flush_dir(), {
+            "session_key": session_id, "reason": TRANSCRIPT_CAP_DROP_REASON, "ts": int(time.time()),
+            "seq": next(_TRANSCRIPT_SPOOL_SEQ),
+            "data": {"session_id": session_id, "message": message},
+        })
+    except Exception as exc:
+        logger.debug("Failed to spool cap-dropped transcript message for %s: %s", session_id, exc)
+        return None
+
+
+def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = False) -> tuple[int, int]:
+    """Replay cap-dropped transcript messages spooled for *session_id*; return ``(replayed,
+    remaining)``. ``replay(message_dict)`` runs per message in drop order; a spool file is deleted
+    only after its replay succeeds. The first failure stops the drain (the DB is likely still
+    unhealthy) and keeps the rest for retry. With ``db_known_failing`` (the caller's last write
+    already failed and is being logged/escalated) a replay failure is expected and logs at DEBUG,
+    so a stalled session does not add one WARNING per append on top of its ERROR (#114266).
+    """
+    try:
+        candidates = list(_get_flush_dir().glob("pending-*.json"))
+    except Exception as exc:
+        logger.debug("Cannot scan transcript spool: %s", exc)
+        return 0, 0
+    entries = []
+    for path in candidates:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        # A parseable non-object file (scalar/list) cannot be attributed to any session: skip it
+        # like unparseable JSON instead of letting ``.get`` abort the whole drain.
+        if (not isinstance(payload, dict)
+                or payload.get("reason") != TRANSCRIPT_CAP_DROP_REASON
+                or payload.get("session_key") != session_id):
+            continue
+        message = (payload.get("data") or {}).get("message")
+        if not isinstance(message, dict):
+            logger.warning("Removing structurally invalid transcript spool file %s", path)
+            path.unlink(missing_ok=True)
+            continue
+        entries.append((payload.get("ts", 0), payload.get("seq", 0), path.name, path, message))
+    ordered, replayed, remaining = sorted(entries, key=lambda e: e[:3]), 0, 0
+    for idx, (_ts, _seq, _name, path, message) in enumerate(ordered):
+        try:
+            replay(message)
+        except Exception as exc:
+            (logger.debug if db_known_failing else logger.warning)(
+                "Replay of spooled transcript message %s for %s failed; "
+                "keeping spool file for retry: %s", path, session_id, exc)
+            remaining = len(ordered) - idx
+            break
+        path.unlink(missing_ok=True)
+        replayed += 1
+    if replayed:
+        logger.info("Replayed %d spooled transcript message(s) for %s after DB recovery", replayed,
+                    session_id)
+    return replayed, remaining
+
+
+def _json_safe(value: Any) -> bool:
+    try:
+        json.dumps(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _serialise_value(value: Any) -> Optional[dict]:
+    """Convert a pending message value to a JSON-serialisable dict."""
+    from gateway.external_word_intent import is_external_word_request
+    if is_external_word_request(value) or getattr(value, "_preserve_native_origin", False) is True:
+        return None  # Native ingress proof is process-local and this spool only restores text.
+    if hasattr(value, "text"):  # MessageEvent-like object
+        result: Dict[str, Any] = {"text": getattr(value, "text", "")}
+        for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
+                     "raw_event"):
+            val = getattr(value, attr, None)
+            if val is not None:
+                result[attr] = val if _json_safe(val) else str(val)
+        return result
+    if isinstance(value, str):  # runner-level _pending_messages
+        return {"text": value}
+    if isinstance(value, dict) and _json_safe(value):
+        return value
+    return {"text": str(value)}
+
+
+def recover_pending_to_db(session_db=None, *, session_resolver=None) -> int:
+    """Replay flush-dir ``*.json`` files via ``SessionDB.append_message``, deleting each on success.
+
+    ``session_db=None`` opens (and afterwards releases) the shared default ``state.db``.
+    ``session_resolver`` (optional ``(session_key, not_after=ts) -> (session_id, db) | None``, e.g.
+    ``SessionStore.resolve_session_id_for_key``) is required for real flush files: adapter
+    ``MessageEvent`` objects carry no ``session_id``, so without it every recovery lands in the skip
+    branch. A returned ``db`` routes the append to the profile store owning the key (multiplexed
+    gateways); ``None`` falls back to ``session_db``. Returns the number of messages recovered.
+    """
+    records = []
+    uncertain_batch = False
+    for path in _get_flush_dir().glob("*.json"):
+        strict_batch = path.name.startswith("shutdown-queue-")
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            if strict_batch:
+                batches = _shutdown_queue_messages(payload)
+                order = (payload["created_ns"], "", 0, path.name)
+            else:
+                if payload.get("reason") == "shutdown-with-unpersisted-agent-history":
+                    continue
+                batches = None
+                ts, seq = payload.get("ts"), payload.get("seq")
+                order = ((ts if type(ts) is int else 0) * 10**9, str(payload.get("session_key", "")),
+                         seq if type(seq) is int else -1, path.name)
+            records.append((order, path, payload, batches))
+        except Exception as exc:
+            uncertain_batch |= strict_batch
+            logger.warning("Cannot read pending spool %s (%s)", path, type(exc).__name__)
+    if not records:
+        return 0
+    own_db = session_db is None
+    if own_db:
+        from hermes_state_registry import acquire
+        session_db = acquire()
+    recovered = 0
+    blocked = set()
+    try:
+        for _, path, payload, batches in sorted(records):
+            if batches is not None:
+                if uncertain_batch:
+                    continue
+                committed = True
+                for key, session_id, rows in batches:
+                    if key in blocked:
+                        committed = False
+                        continue
+                    try:
+                        resolved = (session_resolver(key, not_after=rows[0]["timestamp"])
+                                    if session_resolver is not None else None)
+                        if (not resolved or resolved[0] != session_id or resolved[1] is None
+                                or resolved[1].recover_shutdown_queue(session_id, rows) is not True):
+                            raise ValueError("Pending spool receiver is unconfirmed")
+                        recovered += len(rows)
+                    except Exception as exc:
+                        committed = False
+                        blocked.add(key)
+                        logger.warning("Pending queue spool %s retained (%s)", path, type(exc).__name__)
+                if committed:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("Committed pending queue spool %s retained (%s)", path, type(exc).__name__)
+                continue
+            key = payload.get("session_key", "")
+            if isinstance(key, str) and key in blocked:
+                continue
+            try:
+                if _recover_one_payload(session_db, path, payload,
+                                        session_resolver=session_resolver):
+                    recovered += 1
+                    path.unlink(missing_ok=True)
+                elif isinstance(key, str) and key:
+                    blocked.add(key)
+            except Exception as exc:
+                if isinstance(key, str) and key:
+                    blocked.add(key)
+                logger.warning("Failed to recover pending message from %s: %s", path, exc)
+    finally:
+        if own_db:  # shutdown cancellation/interrupt must not strand an owned DB
+            with contextlib.suppress(Exception):
+                from hermes_state_registry import release_or_close
+                release_or_close(session_db)
+    if recovered:
+        logger.info("Recovered %d pending message(s) from shutdown flush", recovered)
+    return recovered
+
+
+def _recover_one_payload(session_db, path: Path, payload: Dict[str, Any], *,
+                         session_resolver=None) -> bool:
+    """Append one flush payload to ``session_db``; False (file kept) when structurally invalid."""
+    # Cap-dropped transcript payloads carry the full message dict keyed by session_id — replay directly
+    # (#78182). This handles spool files that were never drained before a restart.
+    if payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
+        # Cap-dropped payloads carry the full message dict keyed by session_id — replay directly.
+        data = payload.get("data", {}) or {}
+        spooled_sid, message = data.get("session_id", ""), data.get("message")
+        if not spooled_sid or not isinstance(message, dict):
+            logger.warning("Cannot recover structurally invalid transcript spool "
+                           "file %s; preserved for manual inspection", path)
+            return False
+        session_db.append_message(session_id=spooled_sid, role=message.get("role", "unknown"),
+                                  content=message.get("content") or "",
+                                  timestamp=message.get("timestamp") or payload.get("ts"))
+        return True
+    session_key, data = payload.get("session_key", ""), payload.get("data", {})
+    text = data.get("text", "")
+    if not text or not session_key:
+        logger.warning("Cannot recover structurally invalid pending message from %s; "
+                       "the flush file has been preserved", path)
+        return False
+    # session_key is a gateway routing key (e.g. "agent:main:telegram:..."); appending a row
+    # needs the real session_id, which real payloads lack — the resolver supplies it together with
+    # the store owning the key. ``session_db`` (the owned default) serves only payloads that already
+    # carry a session_id; a resolver-resolved payload goes to the resolver's db alone, never the
+    # ambient root store (a None db from the resolver is not a fallback signal — it is "preserve").
+    session_id, target_db = data.get("session_id", ""), session_db
+    if not session_id and session_resolver is not None:
+        try:
+            resolved = session_resolver(session_key, not_after=payload.get("ts"))
+        except Exception as exc:
+            logger.debug("Session key->id resolution failed for %s: %s", session_key, exc)
+            resolved = None
+        if resolved and resolved[1] is not None:
+            session_id, target_db = resolved
+    if not session_id:
+        logger.warning("Cannot recover pending message for %s: no session_id in flush file and "
+                       "session_key-to-id resolution failed. "
+                       "The message text is preserved in %s", session_key, path)
+        return False
+    target_db.append_message(session_id=session_id, role="user", content=text,
+                             timestamp=payload.get("ts", int(time.time())))
+    return True
+
+
+def flush_agent_history_to_file(session_id: Optional[str], history: list) -> None:
+    """Best-effort dump of an agent's in-memory transcript before teardown. Used when
+    ``_flush_messages_to_session_db`` raises (e.g. FTS/SQLite corruption): the transcript is written
+    outside the broken DB so an operator can salvage it after repairing state.db. Failures are
+    swallowed — shutdown must never block on a best-effort backup."""
+    if not history:
+        return
+    try:
+        flush_dir = _get_flush_dir()
+        snapshot = []
+        for _m in history:
+            try:
+                plain = isinstance(_m, (dict, list, str, int, float, bool, type(None)))
+                snapshot.append(_m if plain else str(_m))
+            except Exception:
+                continue
+        _write_payload(flush_dir, {
+            "reason": "shutdown-with-unpersisted-agent-history", "issue": "#72680",
+            "session_id": session_id, "count": len(snapshot), "messages": snapshot,
+        })
+        logger.warning("Preserved %d in-memory message(s) for session %s "
+                       "(possible FTS corruption — recover after repairing state.db)",
+                       len(snapshot), session_id)
+    except Exception as _e:
+        logger.warning("Agent-history shutdown preservation failed for session %s: %s", session_id,
+                       _e)

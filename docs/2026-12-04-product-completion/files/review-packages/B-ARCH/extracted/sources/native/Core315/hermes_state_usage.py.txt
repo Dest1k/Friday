@@ -1,0 +1,56 @@
+Core315 hermes_state_usage.py
+Original SHA-256: 0fd87edd7f576488e2fabd82b7e0d6ed46f26589d5bece2b3a29741c856786eb
+Lines: 197-210, 233-269
+
+197:     def _apply_token_batch(self, batch: List[Tuple[str, Dict[str, Any]]]) -> None:
+198:         """Apply queued deltas in order, coalescing where safe. Never raises."""
+199:         try:
+200:             coalesced = self._coalesce_token_deltas(batch)
+201:         except Exception as exc:
+202:             # Coalescing must never kill the writer; the merge is only an optimization.
+203:             logger.warning("async token accounting: coalesce failed, applying raw batch: %s", exc)
+204:             coalesced = batch
+205:         for session_id, kwargs in coalesced:
+206:             try:
+207:                 self.update_token_counts(session_id, **kwargs)
+208:             except Exception as exc:
+209:                 # Accounting loss is logged, never raised into a turn.
+210:                 logger.warning("async token accounting: apply failed (session=%s): %s", session_id, exc)
+
+233:     def _stop_token_writer(self, join_timeout: float = 10.0) -> None:
+234:         """Stop the writer thread and drain remaining deltas. Never raises."""
+235:         with self._token_queue_cond:
+236:             self._token_writer_stop = True
+237:             self._token_queue_cond.notify_all()
+238:             thread = self._token_writer_thread
+239:         if thread is not None and thread.is_alive():
+240:             thread.join(timeout=join_timeout)
+241:             if thread.is_alive():
+242:                 # Writer stuck mid-apply: leave deltas unapplied rather than race it.
+243:                 logger.warning(
+244:                     "async token accounting: writer did not stop within %.0fs; "
+245:                     "%d queued delta(s) not persisted", join_timeout, len(self._token_queue))
+246:                 return
+247:         # Writer gone: apply leftovers synchronously under the same busy protocol. Wait out
+248:         # a flush caller-drain that already claimed busy — close() nulls the connection
+249:         # right after this returns and must not yank it mid-batch.
+250:         with self._token_queue_cond:
+251:             deadline = time.monotonic() + join_timeout
+252:             while self._token_writer_busy:
+253:                 remaining = deadline - time.monotonic()
+254:                 if remaining <= 0:
+255:                     logger.warning(
+256:                         "async token accounting: concurrent drain did not "
+257:                         "finish within %.0fs; %d queued delta(s) not persisted",
+258:                         join_timeout, len(self._token_queue))
+259:                     return
+260:                 self._token_queue_cond.wait(remaining)
+261:             # busy BEFORE clearing the queue (same ordering as the writer loop).
+262:             batch = list(self._token_queue)
+263:             if batch:
+264:                 self._token_writer_busy = True
+265:                 self._token_queue.clear()
+266:         if batch:
+267:             self._apply_claimed_batch(batch)
+268: 
+269:     def _drain_token_queue_at_exit(self) -> None:

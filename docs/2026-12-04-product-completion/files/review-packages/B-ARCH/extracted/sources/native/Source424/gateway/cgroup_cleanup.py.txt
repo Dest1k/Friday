@@ -1,0 +1,52 @@
+Source424 gateway/cgroup_cleanup.py
+Original SHA-256: c063ead4233bc5757b0dffe44f561dfaa4b00ad08095c2c1b527062a012ad01d
+Lines: 77-124
+
+77: def reap_cgroup(cgroup_path: str | None = None) -> int | None:
+78:     """SIGKILL every PID in the cgroup other than the caller. Returns the count killed.
+79: 
+80:     Returns None (no signals) when a live gateway process is still in the
+81:     cgroup — the reaper must never signal the live gateway, however invoked.
+82:     """
+83:     cgroup_path = _own_cgroup_path() if cgroup_path is None else cgroup_path
+84:     if not cgroup_path:
+85:         return 0
+86:     me = os.getpid()
+87:     others = [pid for pid in _read_cgroup_pids(cgroup_path) if pid != me]
+88:     if not others:
+89:         return 0
+90:     if _live_gateway_among(others):
+91:         print(
+92:             "cgroup_cleanup: refusing — a live gateway process is still in the "
+93:             "cgroup; reaping would SIGKILL it. Stop the service first (then "
+94:             "ExecStopPost reaps its orphans), or call reap_cgroup(path) once "
+95:             "the gateway process has exited.",
+96:             file=sys.stderr,
+97:         )
+98:         return None
+99:     killed = 0
+100:     # Kill from a fresh read: the guard above can take seconds (status import,
+101:     # per-PID cmdline/ps fallback), so `others` may hold exited/reused PIDs and
+102:     # miss orphans spawned meanwhile.
+103:     for pid in _read_cgroup_pids(cgroup_path):
+104:         if pid == me:
+105:             continue
+106:         try:
+107:             os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only (reads /proc, /sys/fs/cgroup; runs from a systemd unit)
+108:             killed += 1
+109:         except (ProcessLookupError, PermissionError):
+110:             continue
+111:     return killed
+112: 
+113: 
+114: def main() -> int:
+115:     if not _parent_is_systemd():
+116:         print(
+117:             "cgroup_cleanup: refusing — not spawned by systemd. Running this "
+118:             "inside a live process's cgroup would SIGKILL that process. "
+119:             "Run it via the systemd unit's ExecStopPost, or call "
+120:             "reap_cgroup(cgroup_path) with an explicit stopped-service path.",
+121:             file=sys.stderr,
+122:         )
+123:         return 1
+124:     return 1 if reap_cgroup() is None else 0

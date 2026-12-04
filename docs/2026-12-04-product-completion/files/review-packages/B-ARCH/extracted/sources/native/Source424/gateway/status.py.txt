@@ -1,0 +1,74 @@
+Source424 gateway/status.py
+Original SHA-256: 1c0e4fd0cece89fcfc83931393751b3242fc35f4dc617196af6d0e2a2835595d
+Lines: 1797-1842, 2067-2089
+
+1797: def _read_live_pid_marker(path: Path, ttl_s: int) -> Optional[tuple[dict[str, Any], int, Any]]:
+1798:     """``(record, target_pid, target_start_time)`` for a usable marker, else None. Malformed/expired
+1799:     markers can never match anyone, so they are unlinked here (must not wedge a new instance)."""
+1800:     record = _read_json_file(path)
+1801:     if not record:
+1802:         return None
+1803:     target_pid = _pid_from_record(record, "target_pid")
+1804:     if target_pid is None or _marker_is_stale(record.get("written_at") or "", ttl_s):
+1805:         _unlink_quietly(path)
+1806:         return None
+1807:     return record, target_pid, record.get("target_start_time")
+1808: 
+1809: 
+1810: def _pid_marker_names_self(target_pid: int, target_start_time: Any) -> bool:
+1811:     """PID match with an optional start-time PID-reuse guard (watcher probe + consume). Both start
+1812:     times known -> must match; either unknown -> PID equality decides (bounded by the marker TTL):
+1813:     ``_get_process_start_time`` is None without /proc (macOS, native Windows -- where the
+1814:     planned-stop watcher matters most) and requiring a match there would misclassify a legitimate
+1815:     ``hermes gateway stop`` as an unexpected exit revived by the service manager."""
+1816:     if target_pid != os.getpid():
+1817:         return False
+1818:     our_start_time = _get_process_start_time(target_pid)
+1819:     return None in (target_start_time, our_start_time) or target_start_time == our_start_time
+1820: 
+1821: 
+1822: def _consume_pid_marker_for_self(path: Path, *, ttl_s: int) -> bool:
+1823:     parsed = _read_live_pid_marker(path, ttl_s)
+1824:     if parsed is None:
+1825:         return False
+1826:     record, target_pid, target_start_time = parsed
+1827:     # Cross-profile guard: new markers name the verified TARGET home, which permits a deliberate
+1828:     # cross-HERMES_HOME --replace while ignoring a marker accidentally written into another
+1829:     # profile's directory. Legacy markers have no target field: keep the same-replacer-home rule.
+1830:     # See #29092.
+1831:     our_home = _get_process_hermes_home()
+1832:     target_home = record.get("target_hermes_home")
+1833:     if target_home is not None:
+1834:         if not isinstance(target_home, str) or not _same_hermes_home(target_home, our_home):
+1835:             return False
+1836:     else:
+1837:         replacer_home = record.get("replacer_hermes_home")
+1838:         if replacer_home is not None and not _same_hermes_home(replacer_home, our_home):
+1839:             return False
+1840:     matches = _pid_marker_names_self(target_pid, target_start_time)
+1841:     _unlink_quietly(path)
+1842:     return matches
+
+2067: def write_planned_stop_marker(target_pid: int) -> bool:
+2068:     """Record that ``target_pid`` is being stopped intentionally: unexpected SIGTERM exits non-zero
+2069:     so service managers revive the gateway; the CLI writes this first so a deliberate stop exits
+2070:     cleanly."""
+2071:     return _write_marker(_get_planned_stop_marker_path(), {
+2072:         "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
+2073:         "stopper_pid": os.getpid(), "written_at": _utc_now_iso(),
+2074:     })
+2075: 
+2076: 
+2077: def consume_planned_stop_marker_for_self() -> bool:
+2078:     """Return True when the current process is being intentionally stopped."""
+2079:     return _consume_pid_marker_for_self(
+2080:         _get_planned_stop_marker_path(), ttl_s=_PLANNED_STOP_MARKER_TTL_S
+2081:     )
+2082: 
+2083: 
+2084: def planned_stop_marker_targets_self() -> bool:
+2085:     """Non-destructive watcher probe: True when a live planned-stop marker names us. Never unlinks a
+2086:     matching marker (the shutdown handler does the authoritative consume); malformed/expired ones
+2087:     are still cleaned up; markers naming another PID are left alone."""
+2088:     parsed = _read_live_pid_marker(_get_planned_stop_marker_path(), _PLANNED_STOP_MARKER_TTL_S)
+2089:     return parsed is not None and _pid_marker_names_self(parsed[1], parsed[2])

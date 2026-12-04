@@ -1,0 +1,50 @@
+Core315 gateway/run_adapters.py
+Original SHA-256: d05bd1cea13835e86ea1ff98fc87b41b6245e27729c5efaaa79c8956179e8433
+Lines: 87-99, 116-147
+
+87:     async def _await_adapter_cleanup_with_timeout(self, awaitable: Awaitable[Any], timeout: float) -> bool:
+88:         """Await adapter cleanup with a detach-on-deadline bound; True when it completed."""
+89:         if timeout <= 0:
+90:             await awaitable
+91:             return True
+92:         task = asyncio.ensure_future(awaitable)
+93:         custody = getattr(self, "_startup_cleanup_tasks", None)
+94:         if custody is not None:
+95:             self._track_task_in(custody, task)
+96:         if not await self._wait_or_detach(task, timeout):
+97:             return False
+98:         await task
+99:         return True
+
+116:     async def _bounded_adapter_teardown(self, adapter, platform, *, profile: Optional[str] = None) -> None:
+117:         """Tear down one adapter on the shutdown path with bounded awaits (never raises). Unbounded,
+118:         a half-dead transport stalls past systemd's ``TimeoutStopSec``; the SIGKILL skips ``atexit``
+119:         PID-file cleanup and the next start dies with "PID file race lost".
+120: 
+121:         Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
+122:         network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
+123:         """
+124:         timeout = self._adapter_disconnect_timeout_secs()
+125:         suffix = f" (profile: {profile})" if profile else ""
+126:         started_at = time.monotonic()
+127:         try:
+128:             if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
+129:                 logger.warning(
+130:                     "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",
+131:                     platform.value, timeout, suffix,
+132:                 )
+133:         except Exception as e:
+134:             logger.debug("✗ %s background-task cancel error%s: %s", platform.value, suffix, e)
+135:         with _log_suppressed(
+136:             logging.ERROR, "✗ %s disconnect error after %.2fs%s: %s",
+137:             platform.value, time.monotonic() - started_at, suffix,
+138:         ):
+139:             if await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout):
+140:                 logger.info(
+141:                     "✓ %s disconnected (%.2fs)%s", platform.value, time.monotonic() - started_at, suffix,
+142:                 )
+143:             else:
+144:                 logger.warning(
+145:                     "✗ %s disconnect timed out after %.1fs - forcing continue%s",
+146:                     platform.value, timeout, suffix,
+147:                 )

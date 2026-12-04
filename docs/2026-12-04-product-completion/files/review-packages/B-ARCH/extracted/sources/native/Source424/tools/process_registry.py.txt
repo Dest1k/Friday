@@ -1,0 +1,80 @@
+Source424 tools/process_registry.py
+Original SHA-256: 92db152ec9ce1f2c4b978b2d6acff822b0195634f1a6eca16d1c17df0c804fdc
+Lines: 2190-2237, 2532-2558
+
+2190:             survivors = [] if signal_race_exited else self._post_kill_survivors(session)
+2191:             if survivors:
+2192:                 alive = ", ".join(map(str, survivors))
+2193:                 logger.warning(
+2194:                     "Kill incomplete for %s: %d process(es) still alive (%s) — session kept running",
+2195:                     session.id, len(survivors), alive)
+2196:                 return {
+2197:                     "status": "error",
+2198:                     "error": (
+2199:                         f"Kill incomplete: {len(survivors)} process(es) still alive "
+2200:                         f"({alive}); session running"),
+2201:                     "session_id": session.id, "survivors": survivors,
+2202:                     "process_running": True}
+2203:             # Descendants outside the root's tree are visible only to the scope; a scope that did
+2204:             # not stop leaves nothing proving they are gone, even when the root exited meanwhile.
+2205:             # The session keeps its unit, so a later kill retries the stop.
+2206:             if not scope_stopped:
+2207:                 with session._lock:
+2208:                     root_exited = session.exited
+2209:                 logger.warning("Kill incomplete for %s: systemd scope %s did not stop",
+2210:                                session.id, session.systemd_unit)
+2211:                 return {
+2212:                     "status": "error",
+2213:                     "error": f"Kill incomplete: systemd scope {session.systemd_unit} did not stop",
+2214:                     "session_id": session.id, "scope_stop_failed": session.systemd_unit,
+2215:                     "process_running": not root_exited}
+2216:             # Capture output, mark consumed, THEN expose ``exited`` to watcher tasks —
+2217:             # closes the delayed-notification race without losing the transcript.
+2218:             with session._lock:
+2219:                 output = _completion_output(session)
+2220:                 if consume_output:
+2221:                     self._completion_consumed.add(session_id)
+2222:                 session.exited = True
+2223:                 session.exit_code = -15  # SIGTERM
+2224:                 session.completion_reason = "killed"
+2225:                 session.termination_source = source
+2226:             # The reader thread can finalise the session while the signal path
+2227:             # blocks in the SIGKILL grace window: its ``save_completed_result``
+2228:             # then persists this kill as a plain ``exited``. Re-write the receipt
+2229:             # so the durable record matches what the caller was told.
+2230:             if not self._move_to_finished(session):
+2231:                 save_completed_result(session)
+2232:             self._write_checkpoint()
+2233:             return {
+2234:                 "status": "killed", "session_id": session.id, "completion_reason": session.completion_reason,
+2235:                 "termination_source": session.termination_source, **output}
+2236:         except Exception as e:
+2237:             return {"status": "error", "error": str(e)}
+
+2532:     def kill_all(
+2533:         self, task_id: Optional[str] = None, *, exclude_ids: frozenset = frozenset(),
+2534:         source: str = "kill_all", consume_output: bool = False) -> int:
+2535:         """Kill all running processes, optionally only those ``task_id`` spawned (its ``owner_task_id``).
+2536:         Returns how many it stopped. A session whose systemd scope did not stop is not counted
+2537:         (its descendants may live on), and a later sweep retries it even after it finished.
+2538: 
+2539:         Sessions with ``persist_on_release=True`` are skipped when ``source`` is an
+2540:         agent-lifecycle sweep (the default ``kill_all`` release path, a gateway turn
+2541:         timeout, or ``agent_close``): an explicitly persisted background job must survive
+2542:         session end / compression / error recovery (#41225). An explicit operator stop
+2543:         (``process.kill`` via process_manage, CLI /stop) passes its own source and still
+2544:         reaches them, so the user can always stop a persisted process on purpose."""
+2545:         lifecycle = source in self._LIFECYCLE_KILL_SOURCES
+2546:         with self._lock:
+2547:             targets = [
+2548:                 s for s in (*self._running.values(), *self._finished.values())
+2549:                 if (task_id is None or s.owner_task_id == task_id)
+2550:                 and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending)
+2551:                 and not (lifecycle and s.persist_on_release)
+2552:             ]
+2553:         results = [self.kill_process(s.id, source=source, consume_output=consume_output) for s in targets]
+2554:         return sum(
+2555:             (r.get("status") in {"killed", "already_exited"}
+2556:              or (r.get("status") == "QUIESCENT" and bool(r.get("newly_settled"))))
+2557:             and "scope_stop_failed" not in r
+2558:             for r in results)

@@ -1,0 +1,155 @@
+Full source: /home/jericho/jericho/Friday_rework/scripts/friday_lifecycle.py
+SHA-256: da6e8298e2a2daabe1d4352ca459be5026ab5b0e174a5acbe1f18fd2d951fc41
+
+84: def _active(expected, before, manager, health, now):
+85:     if not _process_proved(before):
+86:         return LifecycleObservation("TRANSITION_UNKNOWN")
+87:     if not _within(health, before["sampled_at"], manager["sampled_at"]):
+88:         return LifecycleObservation("ACTIVE_NOT_READY")
+89:     if not _same_fields(manager, health, (*_SCOPE, *_PROCESS)):
+90:         return LifecycleObservation("TRANSITION_UNKNOWN")
+91:     if not _same_fields(expected, health, _PRODUCT):
+92:         return LifecycleObservation("HOLD")
+93:     heartbeat = health.get("heartbeat_at")
+94:     if not (
+95:         manager["sub_state"] == "running"
+96:         and health.get("ready") is True
+97:         and _seconds(heartbeat)
+98:         and heartbeat <= health["sampled_at"] and now - heartbeat <= _HEARTBEAT_MAX_AGE
+99:         and _same_fields(expected, health, ("profiles",))
+100:     ):
+101:         return LifecycleObservation("ACTIVE_NOT_READY")
+102:     adapters = health.get("adapters")
+103:     expected_adapters = expected.get("adapters")
+104:     if not isinstance(adapters, dict) or not isinstance(expected_adapters, dict):
+105:         return LifecycleObservation("ACTIVE_NOT_READY")
+106:     for name, owner in expected_adapters.items():
+107:         observed = adapters.get(name)
+108:         if not (isinstance(observed, dict) and observed.get("connected") is True
+109:                 and _text(owner) and observed.get("writer") == owner):
+110:             return LifecycleObservation("ACTIVE_NOT_READY")
+111:     busy = health.get("busy")
+112:     if busy is None or type(busy) is not bool:
+113:         return LifecycleObservation("READY")
+114:     activity = "BUSY" if busy else "IDLE"
+115:     return LifecycleObservation("READY", activity)
+
+161: def observe_lifecycle(expected, before, after, *, now, max_sample_age,
+162:                       health=None, stopped=None, fence=None):
+163:     """Classify a bounded observation of one unit, independently of any request.
+164: 
+165:     Two manager readbacks bracket product/shutdown/custody observations. Optional
+166:     process identifiers are explicit None when unavailable. The caller supplies
+167:     the pinned expected scope, product identity, required adapter writer IDs,
+168:     and (for stop) the original source instance captured before shutdown.
+169:     """
+170:     if not (isinstance(expected, dict) and all(_text(expected.get(k)) for k in _SCOPE)
+171:             and _product_pinned(expected)
+172:             and _seconds(now) and _seconds(max_sample_age) and max_sample_age > 0):
+173:         return LifecycleObservation("HOLD")
+174:     if not (_within(before, now - max_sample_age, now)
+175:             and _within(after, before["sampled_at"], now)
+176:             and _same_fields(before, after, _MANAGER)):
+177:         return LifecycleObservation("TRANSITION_UNKNOWN")
+178:     if not _same_fields(expected, after, _SCOPE):
+179:         return LifecycleObservation("HOLD")
+180:     if (after["load_state"] != "loaded" or after["jobs_pending"] is not False
+181:             or type(after["control_pid"]) is not int or after["control_pid"] != 0):
+182:         return LifecycleObservation("TRANSITION_UNKNOWN")
+183:     earliest, latest = before["sampled_at"], after["sampled_at"]
+184:     if after["active_state"] == "active":
+185:         return _active(expected, before, after, health, now)
+186:     if after["active_state"] in ("inactive", "failed"):
+187:         return _stopped(expected, after, stopped, fence, earliest, latest)
+188:     return LifecycleObservation("TRANSITION_UNKNOWN")
+
+262: 
+263: 
+264: def _permit_file_stamp(info):
+265:     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+266:             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+267: 
+268: 
+269: def _read_permit_entry(directory, name):
+270:     try:
+271:         named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+272:     except FileNotFoundError:
+273:         return None
+274:     if (not stat.S_ISREG(named.st_mode) or named.st_uid != os.geteuid()
+275:             or stat.S_IMODE(named.st_mode) != _PERMIT_FILE_MODE or named.st_nlink != 1
+276:             or not 0 < named.st_size <= _PERMIT_MAX_BYTES):
+277:         raise PermissionError('start permit has invalid file custody or size')
+278: 
+279:     stamp = _permit_file_stamp(named)
+280:     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+281:     with os.fdopen(fd, 'rb') as file:
+282:         if _permit_file_stamp(os.fstat(fd)) != stamp:
+283:             raise PermissionError('start permit changed before reading')
+284:         contents = file.read(_PERMIT_MAX_BYTES + 1)
+285:         after = os.fstat(fd)
+286:         named_after = os.stat(name, dir_fd=directory, follow_symlinks=False)
+287:         if (len(contents) != named.st_size or _permit_file_stamp(after) != stamp
+288:                 or _permit_file_stamp(named_after) != stamp):
+289:             raise PermissionError('start permit changed while reading')
+290:     return contents, after
+
+306: def read_start_permit(root, *, name='start-permit') -> bytes | None:
+307:     """Read exact bytes or confirm absence in an explicitly owned root."""
+308:     _check_permit_name(name)
+309:     with _permit_directory(root) as directory:
+310:         entry = _read_permit_entry(directory, name)
+311:         _check_named_permit_root(root, directory)
+312:         return None if entry is None else entry[0]
+313: 
+314: 
+315: def publish_start_permit(root, contents, *, name='start-permit') -> None:
+316:     """Publish under caller-held exclusion and confirm durable named custody."""
+317:     _check_permit_name(name)
+318:     _check_permit_contents(contents)
+319:     with _permit_directory(root) as directory:
+320:         staged_name = '.start-permit-' + secrets.token_hex(16)
+321:         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+322:         fd = os.open(staged_name, flags, _PERMIT_FILE_MODE, dir_fd=directory)
+323:         published = False
+324:         created = None
+325:         try:
+326:             with os.fdopen(fd, 'wb') as file:
+327:                 created = os.fstat(fd)
+328:                 os.fchmod(fd, _PERMIT_FILE_MODE)
+329:                 file.write(contents)
+330:                 file.flush()
+331:                 os.fsync(fd)
+332:                 staged = os.fstat(fd)
+333:                 named_stage = os.stat(staged_name, dir_fd=directory, follow_symlinks=False)
+334:                 if _permit_file_stamp(staged) != _permit_file_stamp(named_stage):
+335:                     raise PermissionError('staged start permit changed')
+336:                 _check_named_permit_root(root, directory)
+337:                 _rename_permit_noreplace(directory, staged_name, name)
+338:                 published = True
+339:                 os.fsync(directory)
+340:                 entry = _read_permit_entry(directory, name)
+341:                 if (entry is None or entry[0] != contents
+342:                         or not os.path.samestat(staged, entry[1])):
+343:                     raise RuntimeError('published start permit readback mismatch')
+344:                 _check_named_permit_root(root, directory)
+
+356: def remove_start_permit(root, expected, *, name='start-permit') -> None:
+357:     """Remove the expected permit under caller-held exclusion and read back absence."""
+358:     _check_permit_name(name)
+359:     _check_permit_contents(expected)
+360:     with _permit_directory(root) as directory:
+361:         entry = _read_permit_entry(directory, name)
+362:         if entry is None:
+363:             raise FileNotFoundError(errno.ENOENT, 'expected start permit is absent', name)
+364:         contents, info = entry
+365:         if contents != expected:
+366:             raise ValueError('start permit contents do not match expected bytes')
+367:         _check_named_permit_root(root, directory)
+368:         named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+369:         if _permit_file_stamp(named) != _permit_file_stamp(info):
+370:             raise PermissionError('start permit changed before removal')
+371:         os.unlink(name, dir_fd=directory)
+372:         os.fsync(directory)
+373:         if _read_permit_entry(directory, name) is not None:
+374:             raise RuntimeError('removed start permit remains present')
+375:         _check_named_permit_root(root, directory)

@@ -1,0 +1,60 @@
+Core315 hermes_state_registry.py
+Original SHA-256: 9b906dbb53f34aa8bfee71c929d34534fa7f6bd34ad912056858fce3244417ba
+Lines: 108-125, 323-359
+
+108: def _teardown(db: "SessionDB") -> None:
+109:     """Close a shared instance, clearing its registry-owned flag first."""
+110:     with contextlib.suppress(Exception):
+111:         db._shared_registry_owned = False
+112:     _close_quietly(db, "Error closing shared SessionDB")
+113: 
+114: 
+115: def _close_quietly(db: "SessionDB", debug_message: str) -> None:
+116:     """close() that never propagates. A lost WAL generation whose capture failed is data at risk,
+117:     not teardown noise: the handle stays open and the operator has to act, so that one surfaces."""
+118:     try:
+119:         db.close()
+120:     except Exception as exc:
+121:         from hermes_state_dbfile import RetiredGenerationCaptureError
+122:         if isinstance(exc, RetiredGenerationCaptureError):
+123:             logger.error("SessionDB for %s did not settle at close: %s", _db_path_of(db), exc)
+124:         else:
+125:             logger.debug(debug_message, exc_info=True)
+
+323: def _teardown_swept_generations(
+324:     generations: List[_Generation],
+325:     teardown_barriers: Dict[Path, _TeardownBarrier],
+326:     active_teardowns: List[_TeardownBarrier],
+327: ) -> int:
+328:     """Close *generations* outside the registry lock; wait for already-admitted teardowns."""
+329:     by_path: Dict[Path, List[_Generation]] = {}
+330:     for generation in generations:
+331:         by_path.setdefault(generation.path, []).append(generation)
+332:     for path, path_generations in by_path.items():
+333:         with _lock:
+334:             lifecycle_lock = _path_lifecycle_lock_locked(path)
+335:         try:
+336:             with lifecycle_lock:
+337:                 for generation in path_generations:
+338:                     _teardown(generation.db)
+339:         finally:
+340:             _finish_teardown(path, teardown_barriers[path])
+341:     for barrier in active_teardowns:
+342:         barrier.event.wait()
+343:     return len(generations)
+344: 
+345: 
+346: def close_all() -> int:
+347:     """Close every shared SessionDB regardless of refcount; returns the count. For gateway
+348:     shutdown, after all agents and cron jobs finished. Idempotent."""
+349:     teardown_barriers: Dict[Path, _TeardownBarrier] = {}
+350:     with _lock:
+351:         active_teardowns = list(_tearing_down.values())
+352:         generations = list(_generations.values()) + list(_retired.values())
+353:         for path in {generation.path for generation in generations}:
+354:             teardown_barriers[path] = _admit_teardown_locked(path)
+355:         _generations.clear()
+356:         _retired.clear()
+357:         for generation in generations:
+358:             generation.retired = True
+359:     return _teardown_swept_generations(generations, teardown_barriers, active_teardowns)
