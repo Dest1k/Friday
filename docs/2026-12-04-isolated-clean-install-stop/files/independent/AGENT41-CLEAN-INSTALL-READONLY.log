@@ -1,0 +1,44 @@
+**Вывод: только частично.** Существующие accepted bytes переиспользуемы для file-only проверки, статуса и offline-классификации lifecycle. Но новый exact native/product subject сам по себе недостаточен: сквозного исполняемого пути clean install → START → user-function check → STOP сейчас нет.
+
+### 1. Существующие команды и их полномочия
+
+- Рабочая read-only проверка уже размещённого в store артефакта:
+  ```bash
+  python -B scripts/friday_install.py release-verify --input VERIFY.json
+  ```
+  `VERIFY.json`: `schema="friday.release-offline.v1"`, `store`, `release_id`, `manifest_sha256`, `admission_sha256`. Результат — `VERIFIED_FILE_ONLY`; проверяются байты и связи manifest/admission, **не подлинность издателя или reviewer authority** (`scripts/friday_release.py:640-675`, `scripts/friday_release.py:2084-2121`).
+
+- Read-only проверка ранее завершённой file-only операции:
+  ```bash
+  python -B scripts/friday_install.py release-status --input STATUS.json
+  ```
+  Дополнительно требуются `home`, `journal`, `op`. `FILE_COMMITTED` не означает runtime READY; при неподтверждённом состоянии возвращается `HOLD_UNKNOWN` (`scripts/friday_release.py:2027-2070`, `scripts/friday_release.py:2117-2121`).
+
+- `release-add`, `release-install`, `release-update` — **не исполняемые продуктовые команды**: безусловный `HOLD/OFFLINE_ADMISSION_UNBOUND` до чтения input. Тест прямо закрепляет отсутствие fixture authority и эффектов (`scripts/friday_release.py:2084-2090`, `tests/test_friday_release.py:573-582`).
+
+- Все release phases требуют `-B`, canonical protected checkout и точный sibling `friday_release.py`; лимит операции — 30 секунд. Credentials, admission issuance и product execution исключены (`scripts/friday_install.py:5041-5055`, `scripts/friday_install.py:5302-5314`, `scripts/friday_release.py:2084-2085`).
+
+- `friday_lifecycle.py` не имеет CLI или manager client: он классифицирует переданные readbacks и управляет permit-файлом, но не подаёт START/STOP (`scripts/friday_lifecycle.py:1-5`, `tests/test_product_lifecycle.py:206-221`). Старые `install/start/qualify/installed-cli` из общего parser принадлежат другой native lane и не дают полномочий для нового product subject (`scripts/friday_install.py:5294-5296`, `scripts/friday_install.py:5403-5416`).
+
+### 2. Можно ли ограничить случай чистой synthetic-установкой
+
+**Семантически да.** Ветка `FRESH_INSTALL` требует пустой instance, отсутствие previous operation и start permit. Она не вызывает pre-quiesce, source/target generation, STOP, P0/custody; `p0` и compatibility `edge` становятся `None` (`scripts/friday_release.py:1653-1669`, `scripts/friday_release.py:1679-1719`, `scripts/friday_release.py:1724-1735`, `scripts/friday_release.py:1818-1827`). Тест подтверждает отсутствие `STOP_*`, `P0_*`, `START_PERMIT_*` (`tests/test_friday_release.py:710-717`, `tests/test_friday_release.py:733-747`).
+
+Поэтому P0/P1, historical migration и RMQ не нужно вводить в этот случай. Но обязателен `metadata/data-format.json`/`declaration_sha256` (`scripts/friday_release.py:1668-1669`). Главная оговорка: `execute()` явно **test-only** и принимает только `_FixtureEvidence` (`scripts/friday_release.py:1081-1097`, `scripts/friday_release.py:1653-1655`).
+
+### 3. Точно необходимые inputs
+
+- **Payload:** отдельно построенное и независимо reviewed дерево с `MANIFEST.json`, `ADMISSION.json`, `hermes-agent/`, непустым набором `plugins/<id>/`, `hermes-agent.source.json`, `metadata/native-receipt.json`, `project.json`, `runtime-lock.json`, `hermes-agent/install-stamp.json`; для fresh — `metadata/data-format.json`. Manifest закрыто фиксирует `release_id`, allocation, source commit/tree/variant, managed plugins и отсортированные path/kind/mode/size/SHA entries (`scripts/friday_release.py:551-560`, `scripts/friday_release.py:567-637`).
+- **Admission/review:** точные `manifest_sha256`, `admission_sha256`, allocation/provenance join; отдельные producer attestation, non-author independent review и per-phase owner admissions. Текущий Source424 roster прямо маркирует payload, release identity и grants как `MISSING_NOT_ISSUED` (`analysis/2026-12-01-operational-reliability/product-candidate/build-inputs/SOURCE424-STATIC-BUILD-INPUT-ROSTER-R1.json:109-160`). Его source bytes и staged Core315 из R3 нельзя выдать за product release (`analysis/2026-12-01-operational-reliability/OR8-FRW-OR8-QUAL-STAGING-MANIFEST-R3.json:45-52`).
+- **Внутренний fresh request:** `op`, `instance`, `mode="FRESH_INSTALL"`, `release_id`, оба SHA и `preimage`; раздельные protected `home/store/journal`, `journal/operations`, `admission.lock`, `writer.lock` (`scripts/friday_release.py:752-753`, `scripts/friday_release.py:865-915`, `scripts/friday_release.py:966-1047`). Это **не существующая публичная CLI-схема install**.
+- **Config gap:** release interface не определяет product config/credentials и не создаёт runtime configuration. Старый legacy `product` spec нельзя молча переносить.
+- **Unit:** подстановки `@HERMES_HOME@` и `@START_PERMIT@`; фактический `ExecStart=<home>/hermes-agent/.hermes/bin/hermes gateway run`, user manager, notify/watchdog и control-group STOP (`deploy/systemd/user/friday-gateway.service.template:1-27`). Для lifecycle дополнительно нужны exact unit/boot/manager identity, release/runtime SHA, owner/profiles/adapters, manager brackets, health/heartbeat и доказательства clean STOP (`scripts/friday_lifecycle.py:17-22`, `scripts/friday_lifecycle.py:84-188`).
+- **Runtime:** locked CPython `3.14.7+20260901`, binary SHA `8dfa…b176`, tree SHA `c344…c7e9`, SQLite `3.53.1`, только accepted 66 Gateway + 4 PM dependencies; без workers/local LLM/внешних каналов. Actual startup и operational RAM ещё не доказаны (`analysis/2026-12-01-operational-reliability/OR8-FRW-OR8-QUAL-RUNTIME-COMPATIBILITY-2026-12-03.md:20-30`, `…RUNTIME-COMPATIBILITY-2026-12-03.md:52-64`).
+
+### 4. Блокер ready-for-review VM CONTROL
+
+Достаточно одного hard blocker: **отсутствует admitted executable public install path** — `release-add/install` всегда возвращают HOLD, а существующий fresh placement допускает лишь test doubles. Следовательно, CONTROL сегодня нельзя честно подготовить как исполняемый clean-install сценарий; доступен только read-only `release-verify` для уже размещённого payload и `release-status` для уже существующей операции.
+
+Дополнительно accepted lifecycle не связывает rendered unit, permit, `systemctl`, health и targeted user-function command в исполняемый START/STOP путь. Это отдельный interface gap, а не повод предлагать новый framework.
+
+Все семь заданных SHA-256 совпали с текущими файлами. Выполнены только чтение, `rg`-поиск и `sha256sum`; файлов не создано, код не изменён, тесты/native/VM/systemd/product не запускались, DEV/Core315/data не затронуты.
