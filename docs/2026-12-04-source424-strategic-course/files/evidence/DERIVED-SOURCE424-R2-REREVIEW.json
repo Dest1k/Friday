@@ -1,0 +1,131 @@
+{
+  "schema": "friday.astra.derived-source424-r2-rereview.v1",
+  "reviewer": "astra",
+  "author": "sol",
+  "control": {
+    "event_id": "KIMI-ASTRA-DERIVED-SOURCE424-R2-REREVIEW-20261204-C1",
+    "attempt": 1,
+    "authority_epoch": 5,
+    "task_id": "KIMI-OR8-ASTRA-INTEGRATED-CANDIDATE-20261202",
+    "envelope_sha256": "7165bd088e8e7d48b0dfd22ab24523d76eedea662800abdedeff486604dfd3ad",
+    "queue_sha256": "db3078cf40e62422fe4d15811304023793d511dceb7d86cac8a38ab491e694a3",
+    "assignment_sha256": "fc802139a4b887e0b1b5242fc25c5ee7d4d82a1a9f817bc5ae4b15f780c4b5a7",
+    "started_at_msk": "2026-12-04T08:42:57.286+03:00",
+    "clock": "Bounded terminal offline re-review after the one authorized correction. No numeric cutoff in CONTROL."
+  },
+  "subject": {
+    "path": "/home/jericho/jericho/Friday_rework/analysis/2026-12-01-operational-reliability/product-candidate/derived-source424-shutdown-r2/RESULT.json",
+    "sha256": "8997e6b2b6c81885e745bd515dfb990a2aae1080e44e3bbc2d4cbf36d8c81ab4"
+  },
+  "patch_sha256": "28807808d01cf926adb022ccd0fb0687453f1346a13f3c26a144539ee9ace1ee",
+  "identity_sha256": "5c5022bb43aa148fae05faf510ae6f344a899f0f98fb288047e324fdc86198c3",
+  "scope_sha256": "8be7a01452604724836e3741569419b0762fc16b96818c8676627182a20b112a",
+  "parent_receipt_sha256": "0e3c9d551c410b384a75b9a19a63b6d822966d7bade83c4d528f7aa91fbf83c4",
+  "r1_result_sha256": "966473bc55a24021c0956f620cf523b654a207f23ff4c15471ab2e09e180cd79",
+  "prior_code_review_sha256": "6375e0db840abf4d781445d3b3d92c42b69c68ce282d40ee8fc8c7c73ca8303d",
+  "overall": "TERMINAL_HOLD_OFFLINE_DERIVED_SOURCE424_R2_UNCONFIRMED_TERMINAL_AND_ACCEPTED_WORK_CUSTODY",
+  "summary": "R2 исправляет два воспроизведённых дефекта status writer и ряд границ владельцев. Но exact R2 по-прежнему может объявить остановку штатной вне исходного дедлайна, потерять уже принятый запрос до помещения в spool и разрешить новое использование ресурсов после неподтверждённой остановки. Все семь поставленных offline suites зелёные; независимые отрицательные контроли и разбор реальных потребителей исключают PASS.",
+  "correction_groups": {
+    "1_status_log_terminal_watchdog": {
+      "disposition": "PARTIAL_FIX_TERMINAL_HOLD",
+      "confirmed": "Пустой status writer закрывается, более старый незавершённый submit не теряет handle. Создание file handler проходит admission fence. Watchdog не вызывает второй stop strict QueueListener. Startup и Windows не принимают один bare/legacy clean, а неполный или torn preparatory phase не получает положительный итог.",
+      "remaining": [
+        "lifecycle_ledger.py:441–455 и shutdown_watchdog.py:322–341. claim_terminal устанавливает done ДО последней потенциально блокирующей записи. В exact inert control запись задержалась за cutoff, claim_forced уже отказал, а запись полностью опубликовала exited. Reader fsync позже не доказывает deadline. Это воспроизведённая регрессия, не требование запустить live.",
+        "run_startup.py:988–1000 и shutdown_watchdog.py:139–158. Lifetime watchdog снимается без join и не делит terminal latch. После последней проверки stop_event остаётся возможна жёсткая остановка, даже если локальный stop owner успел опубликовать clean. Отдельно forced watchdog выполняет диагностический I/O и flush до hard exit (:370–385), так что нельзя вывести bounded fallback из выбора latch.",
+        "hermes_logging.py:724–733,887–894,979–992. Удаление profile handler и замена routing теряют старое _file_write_failed и скрывают ошибки close. Финальный строгий join видит только оставшихся обработчиков.",
+        "lifecycle_ledger.py:93–107,321–323 и run_startup.py:1002–1007. Новый running claim best effort не синхронизирует родителя и результат не обязателен. Удаление старой clean receipt не подтверждается directory sync. Пережившая отключение питания старая пара ledger+receipt не исключена до начала работы successor."
+      ],
+      "meaningful_tests": "terminal-pure.py отличает durable preparation от torn publication, возвращаемой ошибки read-sync и выигравшего forced latch. Не моделирует delayed last write, отдельный lifetime watchdog, ошибки retiring старого handler или недолговечное потребление predecessor."
+    },
+    "2_actual_writer_owners": {
+      "disposition": "PARTIAL_FIX_ACCEPTED_OWNERS_HOLD",
+      "confirmed": "Initial Room start task retained across cancellation of waiter. Cron присоединяет реальный worktree prune и deferred Bot Chat thread. Keepalive сохраняет generation fence. Control socket хранит внешнюю bound mutation completion, а ошибки disconnect не превращаются автоматически в success. Физический turn pool закрывается до обычных transcript finalizers.",
+      "remaining": [
+        "Telegram :3328–3361 подтверждает update до Base dispatch. В Base есть await на topic recovery/processing-start до входа в callback (gateway/platforms/base.py:4386,5144). run_shutdown.py:2189–2229 закрывает вход runner до join adapter. Уже принятый запрос встречает обычный None в run_inbound.py:1510–1525 без удержания или unconfirmed. Base воспринимает это как нормальный пустой ответ (:5185,5336–5355,5453–5458), а transport receipt не требует повторной доставки (pinned plugins/platforms/telegram/update_admission.py:351–366). Так принятый update может исчезнуть до turn или pending spool при успешном join.",
+        "run_shutdown.py:2045–2057 останавливает Room до закрытия inputs. Принятая команда через run_inbound.py:1574–1579 по-прежнему достигает pinned gateway/hosted_room_native.py:22–37,40–64 и может создать нового физического владельца уже после Room join. Pinned tui_gateway/hosted_room_driver.py:153–178 позволяет start после остановки. Изначальный Room-task handle не доказывает отсутствие этого соседнего producer.",
+        "run_profile_reconcile.py:268–311 может освободить profile resources после cancellation внешнего reconnect wrapper. run_adapters.py:74–85,287–298,1553–1560 не удерживает child reconnect как удерживаемый initial connect. Cancelled, но ещё выполняющий cleanup, ребёнок может пережить положительный control-result."
+      ],
+      "meaningful_tests": "root-r2-pure.py подтверждает cancellation initial Room waiter, уже находящийся внутри runner inbound и поздний event до Telegram acceptance. Не покрывает принятый Telegram event до runner entry, позднюю /room команду или дочерний reconnect/UNSERVE через реальные границы."
+    },
+    "3_pending_and_db": {
+      "disposition": "PARTIAL_FIX_PENDING_HANDOFF_HOLD",
+      "confirmed": "Временное хранилище и actual code path воспроизводят strict write/readback, отдельные fsync faults, FIFO и at-most-once для корректного seeded DB fixture. External DB pin не обрабатывается как точный lease. Failed batch deltas сохранены без автоматического replay. SQLite/forensic close запускается через удерживаемый off-loop owner. Блокировки аварийного spool не становятся clean-фактами сами по себе.",
+      "remaining": [
+        "run_shutdown.py:2050–2051,2101 задаёт drain до снимка очередей. Exact parent gateway/run_turn.py:4063–4067 вытаскивает уже принятый adapter head и поднимает tail, затем :4153–4159 выбрасывает этот head в _draining. Seal появляется только в run_shutdown.py:2193–2201 и не возвращает исчезнувший item. Spool видит только оставшийся хвост без сигнала потери.",
+        "run_shutdown.py:2376–2384,2391–2408 подтверждает передачу по session_store.peek_session_id. Exact gateway/session.py:1367 возвращает ID из индекса; даже R2 session_persistence.py:334–355 сохраняет индекс когда физической DB row нет. Startup shutdown_flush.py:344–348 и gateway/session_recovery.py:224–231 требуют реальный DB receiver, которого этот ID не доказывает. Durable JSON на диске остаётся, но accepted handoff очищает оригинал при непринимающем DB receiver. Seeded receiver из harness не воспроизводит отсутствующий или сменивший поколение DB.",
+        "run_shutdown.py:2503–2505,2542–2549 всё ещё синхронно ждёт отдельные pre-DB workers на event loop. Ограничение самого SQLite worker проверено, оно не делает весь drain неблокирующим. Не зачтено как отдельная потеря данных."
+      ],
+      "meaningful_tests": "SPOOL-CUSTODY-PURE.py использует временные файловую систему и SQLite для настоящих границ запись/чтение, а db-shutdown-pure.py проверяет exact failed deltas, pin и сохранение event-loop progress при заблокированном SQLite close. Они не проводят реальный переход running turn→draining pop→spool с head+tail или отклоняющий receiver."
+    },
+    "4_emergency_restart_successor": {
+      "disposition": "PARTIAL_FIX_RESTART_OUTCOME_HOLD",
+      "confirmed": "Managed SIGINT/SIGTERM остаются аварийной веткой даже при прежнем запросе restart; takeover marker в held режиме не присваивает planned. Отказ host claim делает локальный cleanup. Положительные fixtures подтверждают отдельный код 75 для штатного service restart и guarded reopen реестра/замену собственного default-executor на той же loop. Это не полный embedded lifecycle.",
+      "remaining": [
+        "run_shutdown.py:2663–2677,2721–2727. Зафиксированный timed_out создаёт failure, но service restart с _exit_with_failure=False всё равно получает exit75; ledger reason при этом shutdown_failed. Detached restart запускает launcher и после failed terminal. Exact inert control воспроизвёл оба расхождения и отдельно подтвердил штатный 75 и аварийный 1. Не запускались supervisor, процесс или launcher.",
+        "Адекватное восстановление Source424 pending markers также зависит от всё ещё незакрытых crash-prefix/предшествующей receipt границ группы 1. Совместимость с конкретной native 3.14.7 и Windows остаётся NOT_RUN."
+      ],
+      "meaningful_tests": "root-r2-pure.py отличает emergency/previous takeover и проверяет передачи заданных exit codes, но не вывод exit code/launcher policy из forced drain. Дополнительный контроль исполнил именно _stop_persist_exit_state с инертными эффектами."
+    }
+  },
+  "adjacent_changed_files": {
+    "cron/bot_chat_delivery.py": "Необходим для physical deferred delivery owner; обоснован.",
+    "gateway/platforms/base.py": "Необходим для adapter turn, reply и marker join. Текущее пересечение с runner seal оставляет accepted-event HOLD.",
+    "gateway/run_inbound.py": "Точка владения callback релевантна. Тихий return при закрытом runner не сохраняет уже admitted adapter input.",
+    "gateway/run_profile_reconcile.py": "Нужен прямому control mutation; есть незакрытый child reconnect.",
+    "hermes_cli/gateway_windows.py": "Нужен прямому consumer новой typed receipt; живой Windows не использовался.",
+    "hermes_state_messages.py": "Нужен фактическому transactional receiver и ordered batch. Пригодность конкретного receiver не доказана producer lookup.",
+    "plugins/platforms/telegram/adapter.py": "Нужен реальной границе признания update. Закрывает late-before-accept, не закрывает admitted-before-runner.",
+    "utils.py": "Нужен actual strict atomic write/directory sync. Функции затронуты по цепочке сохранности; совпадение файлов не доказывает durable application."
+  },
+  "checks": {
+    "patch": "PASS: check with whitespace error, replay in isolated exact preimages, compare 26 postimages SHA/size/mode/AST and reverse check. Six unchanged parent anchors. R1 pinned RESULT, identity, raw patch and 18 postimage hashes matched. No wider audit.",
+    "suites": "All seven exact pure harness and author output SHA pairs verified. Reran seven harnesses under Python 3.12.16 with extracted functions/inert owners and disposable filesystem/SQLite where specified. All exit 0. No locked 3.14.7 native test.",
+    "suites_run": [
+      "SPOOL-CUSTODY-PURE",
+      "db-shutdown-pure",
+      "gate-pure-checks",
+      "r1-root-regression",
+      "r1-stop-regression",
+      "root-r2-pure",
+      "terminal-pure"
+    ],
+    "independent_exact_inert": {
+      "terminal": "REPRODUCED final phase exited published after cutoff in exact commit_terminal_exit plus ShutdownWatchdogLatch; forced claim denied before write completion.",
+      "restart": "REPRODUCED timed-out ordinary service commits (75,shutdown_failed), timed-out detached calls inert launcher after failure, normal service preserves 75 and managed emergency preserves 1."
+    }
+  },
+  "boundaries": {
+    "managed_ingress": "HOLD_PRE_EFFECT_REQUEST_JOB_CORRELATION",
+    "identity": "Parent+raw overlay only. No derived Git/release/native receipt, build qualification, v2 grant or credit transfer.",
+    "preserved_unknowns": [
+      "active MCP",
+      "enabled health export",
+      "external cron or memory provider",
+      "API response-store ownership",
+      "unsettled adapter or control work",
+      "unproved tools/transports",
+      "caller-owned executor without exclusive custody"
+    ],
+    "forbidden_or_unrun": [
+      "additional correction cycle",
+      "architecture expansion",
+      "real Gateway",
+      "systemd/manager",
+      "process-tree/cgroup",
+      "VM",
+      "native Windows",
+      "network",
+      "install/migration",
+      "P0/P1",
+      "RMQ",
+      "live/DEV",
+      "full native suite"
+    ],
+    "disposition": "R2 архивировать с точными pins и этим terminal HOLD. Не назначать ещё одно исправление, не активировать native/VM и не открывать существующие отказы. Для любого изменения дальнейшего пути нужно отдельное решение в действующей архитектурной стадии."
+  },
+  "changes_to_product": 0,
+  "native_operational_authority": false,
+  "live_effects": 0,
+  "completed_at_msk": "2026-12-04T08:47:47+03:00",
+  "elapsed_seconds": 290
+}
