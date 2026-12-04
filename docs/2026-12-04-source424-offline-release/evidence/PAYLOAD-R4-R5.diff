@@ -1,0 +1,39 @@
+--- r4/scripts/friday_release.py
++++ r5/scripts/friday_release.py
+@@ -33,7 +33,7 @@
+ _SHA = re.compile(r"[0-9a-f]{64}")
+ _GIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
+-_TREE_NAME = re.compile(r"[A-Za-z0-9_.@+=,-]{1,255}")
++_TREE_NAME = re.compile(r"[A-Za-z0-9_.@+=,{}\[\] -]{1,255}")
+ _RESERVED_IDS = frozenset({
+     "admission", "aux", "con", "current", "latest", "manifest", "nul", "previous",
+     "prn", "retire", "stage", "tmp",
+--- r4/tests/test_friday_release.py
++++ r5/tests/test_friday_release.py
+@@ -2199,3 +2199,25 @@
+         release.assemble_payload(descriptor, output, staging)
+     assert injected == [True]
+     assert (output / 'late-root-entry').is_file()
++
++
++
++def test_payload_assembly_accepts_existing_source424_safe_name_characters(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    native_path = Path(descriptor['native']['tree']['path'])
++    names = (
++        '[email protected]',
++        'email = 615759+mkoistinen@users.noreply.github.com',
++        '{ID}+{username}@users.noreply.github.com',
++    )
++    emails = _mkdir(_mkdir(native_path / 'contributors') / 'emails')
++    for index, name in enumerate(names):
++        _write(emails / name, f'existing-source424-name-{index}\n'.encode())
++    descriptor['native']['tree'] = _payload_tree_pin(native_path)
++    result = release.assemble_payload(descriptor, output, staging)
++    payload = output / result['release_id'] / 'hermes-agent' / 'contributors' / 'emails'
++    for index, name in enumerate(names):
++        assert (payload / name).read_bytes() == f'existing-source424-name-{index}\n'.encode()
++    for name in ('', '.', '..', 'with/slash', 'with\\backslash', 'with\x00nul'):
++        with pytest.raises(release.ReleaseError, match='invalid_member'):
++            release._tree_member(name)

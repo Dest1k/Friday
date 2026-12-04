@@ -1,0 +1,2325 @@
+--- a/scripts/friday_install.py
++++ b/scripts/friday_install.py
+@@ -29,7 +29,8 @@
+ FAILURE = 'FRIDAY-INSTALL.failure.json'
+ INSTALLED_CLI_QUERY = ('С помощью инструмента read_file прочитай строки 30–34 файла '+str(ROOT/'README.md')+'. Назови три главных компонента архитектуры Пятницы одним предложением по-русски. Ничего не изменяй.')
+ _RELEASE_PHASES = ('release-add', 'release-verify', 'release-install',
+-                   'release-update', 'release-status')
++                   'release-update', 'release-status', 'release-layout',
++                   'release-start', 'release-observe', 'release-stop')
+ _RELEASE_SECONDS = 30  # Same original filesystem clock as friday_release.cli.
+ _RELEASE_SOURCE_LIMIT = 256 * 1024
+ _RELEASE_OUTPUT_LIMIT = 16 * 1024
+--- a/scripts/friday_release.py
++++ b/scripts/friday_release.py
+@@ -1,7 +1,7 @@
+ """Offline release-store and file-only installer primitives.
+ 
+-A matching hash proves bytes, not a publisher's authority. The only add
+-admission implemented here is the explicit in-process fixture test double.
++A matching hash proves bytes, not a publisher's authority. The scoped root
++lane takes authority only from its fixed, protected administrative input.
+ """
+ 
+ import contextlib
+@@ -14,6 +14,8 @@
+ import os
+ import re
+ import stat
++import subprocess
++import sys
+ import time
+ import uuid
+ from collections import namedtuple
+@@ -32,7 +34,7 @@
+ _SHA = re.compile(r"[0-9a-f]{64}")
+ _GIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
+-_TREE_NAME = re.compile(r"[A-Za-z0-9_.@+=,-]{1,255}")
++_TREE_NAME = re.compile(r"[A-Za-z0-9_.@+=,{}\[\] -]{1,255}")
+ _RESERVED_IDS = frozenset({
+     "admission", "aux", "con", "current", "latest", "manifest", "nul", "previous",
+     "prn", "retire", "stage", "tmp",
+@@ -684,12 +686,414 @@
+         os.close(fd)
+ 
+ 
++_PAYLOAD_INPUT_SCHEMA = "friday.product.payload-assembly-input.v1"
++_PAYLOAD_RECEIPT_SCHEMA = "friday.product.build-payload-receipt.v1"
++_PAYLOAD_TREE_DOMAIN = "friday.product.release-payload-tree.v1"
++_PAYLOAD_INPUT_TREE_DOMAIN = "friday.product.payload-input-tree.v1"
++_PAYLOAD_OUTPUT_TREE_DOMAIN = "friday.product.payload-output-tree.v1"
++
++
++def _payload_path(value):
++    _require(type(value) is str and 0 < len(value) <= 4096 and "\x00" not in value,
++             "payload_path")
++    path = Path(value)
++    _require(path.is_absolute() and path != Path("/") and str(path) == value
++             and ".." not in path.parts, "payload_path")
++    return path
++
++
++def _payload_entries(rows):
++    entries = []
++    for path in sorted(rows):
++        row = rows[path]
++        entry = {"path": path, "kind": row["kind"], "mode": row["mode"]}
++        if row["kind"] == "file":
++            entry.update(size=row["size"], sha256=row["sha256"])
++        entries.append(entry)
++    return entries
++
++
++def _payload_inventory_sha256(rows, domain):
++    return sha(encoded({"domain": domain, "entries": _payload_entries(rows)}))
++
++
++def _payload_read_file(value, deadline):
++    _closed(value, ("path", "sha256", "mode", "size"), "payload_file_pin")
++    path = _payload_path(value["path"])
++    mode, size = value["mode"], value["size"]
++    _require(type(mode) is int and mode & 0o400 and not mode & ~0o755
++             and type(size) is int and 0 < size <= MAX_JSON
++             and sha_valid(value["sha256"]), "payload_file_pin")
++    parent = dirfd(path.parent)
++    try:
++        before = _named(parent, path.name)
++        raw = read_at(parent, path.name, deadline=deadline)
++        after = _named(parent, path.name)
++        _require(_version(before) == _version(after), "object_changed")
++        _require(stat.S_IMODE(before.st_mode) == mode and len(raw) == size
++                 and sha(raw) == value["sha256"], "payload_input_mismatch")
++        return raw
++    finally:
++        os.close(parent)
++
++
++def _payload_open_tree(value, deadline):
++    _closed(value, ("path", "mode", "inventory_sha256"), "payload_tree_pin")
++    path = _payload_path(value["path"])
++    mode = value["mode"]
++    _require(type(mode) is int and mode & 0o500 == 0o500 and not mode & ~0o755
++             and sha_valid(value["inventory_sha256"]), "payload_tree_pin")
++    parent = dirfd(path.parent)
++    try:
++        fd = open_dir_at(parent, path.name)
++    except BaseException:
++        os.close(parent)
++        raise
++    try:
++        before = _named(parent, path.name)
++        rows = inventory(fd, deadline=deadline)
++        _same_named(parent, path.name, fd, before)
++        _require(stat.S_IMODE(before.st_mode) == mode
++                 and _payload_inventory_sha256(rows, _PAYLOAD_INPUT_TREE_DOMAIN)
++                 == value["inventory_sha256"], "payload_input_mismatch")
++        return parent, fd, path, before, rows
++    except BaseException:
++        os.close(fd)
++        os.close(parent)
++        raise
++
++
++def _payload_assembler_path_observation(deadline):
++    path = _payload_path(__file__)
++    parent = dirfd(path.parent)
++    try:
++        return str(path), sha(read_at(parent, path.name, deadline=deadline))
++    finally:
++        os.close(parent)
++
++
++def assemble_payload(descriptor, output_root, staging_root, *, deadline=None):
++    """Assemble one unreviewed v1 payload from exact, caller-supplied inputs."""
++    if deadline is None:
++        deadline = time.monotonic() + 120.0
++    _deadline(deadline)
++    spec = strict(encoded(descriptor))
++    _closed(spec, ("schema", "release", "source", "native", "plugin", "members"),
++            "payload_descriptor")
++    _require(spec["schema"] == _PAYLOAD_INPUT_SCHEMA, "payload_descriptor")
++    release = spec["release"]
++    _closed(release, ("release_id", "allocation"), "payload_identity")
++    release_id = release["release_id"]
++    _require(release_id_valid(release_id), "payload_identity")
++    allocation = release["allocation"]
++    _closed(allocation, ("kind", "product", "release_id", "allocator"), "payload_identity")
++    _require(allocation["kind"] == ALLOCATION_KIND and allocation["product"] == PRODUCT
++             and allocation["release_id"] == release_id
++             and release_id_valid(allocation["allocator"]), "payload_identity")
++    source = spec["source"]
++    _closed(source, ("commit", "tree", "variant"), "payload_identity")
++    _require(type(source["commit"]) is str and type(source["tree"]) is str
++             and len(source["commit"]) == len(source["tree"])
++             and _GIT.fullmatch(source["commit"]) and _GIT.fullmatch(source["tree"])
++             and release_id_valid(source["variant"]), "payload_identity")
++    native = spec["native"]
++    _closed(native, ("tree", "parent_receipt", "candidate_receipt"), "payload_descriptor")
++    members = spec["members"]
++    _closed(members, ("project", "runtime_lock", "stamp", "source_receipt", "data_format"),
++            "payload_descriptor")
++
++    output_path = _payload_path(os.fspath(output_root))
++    staging_path = _payload_path(os.fspath(staging_root))
++    with contextlib.ExitStack() as stack:
++        output_fd = dirfd(output_path)
++        stack.callback(os.close, output_fd)
++        staging_fd = dirfd(staging_path)
++        stack.callback(os.close, staging_fd)
++        _require(not _children(output_fd, 2), "output_not_empty")
++        _require(not _children(staging_fd, 1), "stage_not_empty")
++        disjoint_dirs(output_fd, staging_fd)
++        _same_mount(output_fd, staging_fd)
++
++        native_parent, native_fd, native_path, native_before, native_rows = _payload_open_tree(
++            native["tree"], deadline)
++        stack.callback(os.close, native_parent)
++        stack.callback(os.close, native_fd)
++        plugin_parent, plugin_fd, plugin_path, plugin_before, plugin_rows = _payload_open_tree(
++            spec["plugin"], deadline)
++        stack.callback(os.close, plugin_parent)
++        stack.callback(os.close, plugin_fd)
++        for first, second in ((native_fd, output_fd), (native_fd, staging_fd),
++                              (plugin_fd, output_fd), (plugin_fd, staging_fd),
++                              (native_fd, plugin_fd)):
++            disjoint_dirs(first, second)
++        _require(native_rows.get("install-stamp.json", {}).get("kind") == "file",
++                 "payload_missing_stamp")
++
++        pins = {
++            "native_parent_receipt": native["parent_receipt"],
++            "native_receipt": native["candidate_receipt"],
++            "project": members["project"],
++            "runtime_lock": members["runtime_lock"],
++            "stamp": members["stamp"],
++            "source_receipt": members["source_receipt"],
++            "data_format": members["data_format"],
++        }
++        raws = {role: _payload_read_file(pin, deadline) for role, pin in pins.items()}
++        stamp_row = {"kind": "file", "mode": pins["stamp"]["mode"],
++                     "size": pins["stamp"]["size"], "sha256": pins["stamp"]["sha256"]}
++        _require(native_rows["install-stamp.json"] == stamp_row
++                 and read_at(native_fd, "install-stamp.json", deadline=deadline) == raws["stamp"],
++                 "payload_input_mismatch")
++        assembler_path, assembler_sha = _payload_assembler_path_observation(deadline)
++
++        native_mode = stat.S_IMODE(native_before.st_mode)
++        plugin_mode = stat.S_IMODE(plugin_before.st_mode)
++        expected = {
++            "hermes-agent": {"kind": "dir", "mode": native_mode},
++            "plugins": {"kind": "dir", "mode": 0o700},
++            "plugins/friday_rework": {"kind": "dir", "mode": plugin_mode},
++            "metadata": {"kind": "dir", "mode": 0o700},
++        }
++        for path, row in native_rows.items():
++            expected["hermes-agent/" + path] = row
++        for path, row in plugin_rows.items():
++            expected["plugins/friday_rework/" + path] = row
++        output_files = {
++            "native_receipt": "metadata/native-receipt.json",
++            "project": "metadata/project.json",
++            "runtime_lock": "metadata/runtime-lock.json",
++            "data_format": "metadata/data-format.json",
++            "source_receipt": "hermes-agent.source.json",
++        }
++        for role, path in output_files.items():
++            pin = pins[role]
++            expected[path] = {"kind": "file", "mode": pin["mode"],
++                              "size": pin["size"], "sha256": pin["sha256"]}
++
++        stage_name = ".payload-" + release_id
++        _deadline(deadline)
++        os.mkdir(stage_name, 0o700, dir_fd=staging_fd)
++        os.fsync(staging_fd)
++        stage_fd = open_dir_at(staging_fd, stage_name)
++        stack.callback(os.close, stage_fd)
++
++        _deadline(deadline)
++        os.mkdir("hermes-agent", 0o700, dir_fd=stage_fd)
++        native_dst = open_dir_at(stage_fd, "hermes-agent")
++        stack.callback(os.close, native_dst)
++        _require(copy_tree(native_fd, native_dst, deadline=deadline) == native_rows,
++                 "payload_input_changed")
++        _deadline(deadline)
++        os.fchmod(native_dst, native_mode)
++        os.fsync(native_dst)
++        _same_named(native_parent, native_path.name, native_fd, native_before)
++
++        _deadline(deadline)
++        os.mkdir("plugins", 0o700, dir_fd=stage_fd)
++        plugins_fd = open_dir_at(stage_fd, "plugins")
++        stack.callback(os.close, plugins_fd)
++        _deadline(deadline)
++        os.mkdir("friday_rework", 0o700, dir_fd=plugins_fd)
++        plugin_dst = open_dir_at(plugins_fd, "friday_rework")
++        stack.callback(os.close, plugin_dst)
++        _require(copy_tree(plugin_fd, plugin_dst, deadline=deadline) == plugin_rows,
++                 "payload_input_changed")
++        _deadline(deadline)
++        os.fchmod(plugin_dst, plugin_mode)
++        os.fsync(plugin_dst)
++        os.fsync(plugins_fd)
++        _same_named(plugin_parent, plugin_path.name, plugin_fd, plugin_before)
++
++        _deadline(deadline)
++        os.mkdir("metadata", 0o700, dir_fd=stage_fd)
++        metadata_fd = open_dir_at(stage_fd, "metadata")
++        stack.callback(os.close, metadata_fd)
++        for role, path in output_files.items():
++            if path.startswith("metadata/"):
++                parent, name = metadata_fd, path.split("/", 1)[1]
++            else:
++                parent, name = stage_fd, path
++            write_once(parent, name, raws[role], mode=pins[role]["mode"], deadline=deadline)
++        os.fsync(stage_fd)
++        payload_rows = inventory(stage_fd, deadline=deadline)
++        _require(payload_rows == expected, "payload_roster")
++        payload_entries = _payload_entries(payload_rows)
++        payload_sha = _payload_inventory_sha256(payload_rows, _PAYLOAD_TREE_DOMAIN)
++
++        provenance = {
++            "source_commit": source["commit"], "source_tree": source["tree"],
++            "variant": source["variant"],
++            "native_receipt_sha256": pins["native_receipt"]["sha256"],
++            "project_sha256": pins["project"]["sha256"],
++            "runtime_lock_sha256": pins["runtime_lock"]["sha256"],
++            "stamp_sha256": pins["stamp"]["sha256"],
++            "source_receipt_sha256": pins["source_receipt"]["sha256"],
++            "declaration_sha256": pins["data_format"]["sha256"],
++            "compatibility_sha256": None,
++        }
++        manifest = {
++            "kind": MANIFEST_KIND, "product": PRODUCT, "release_id": release_id,
++            "allocation_sha256": sha(encoded(allocation)), "provenance": provenance,
++            "managed_plugins": ["friday_rework"], "entries": payload_entries,
++        }
++        _manifest_rows(manifest)
++        manifest_raw = encoded(manifest)
++        manifest_sha = sha(manifest_raw)
++        admission = {
++            "kind": ADMISSION_KIND, "product": PRODUCT, "release_id": release_id,
++            "manifest_sha256": manifest_sha, "allocation": allocation,
++            "provenance_sha256": sha(encoded(provenance)),
++        }
++        admission_raw = encoded(admission)
++        admission_sha = sha(admission_raw)
++        write_once(stage_fd, MANIFEST_FILE, manifest_raw, deadline=deadline)
++        write_once(stage_fd, ADMISSION_FILE, admission_raw, deadline=deadline)
++        full_expected = dict(payload_rows)
++        full_expected[MANIFEST_FILE] = {"kind": "file", "mode": 0o600,
++                                       "size": len(manifest_raw), "sha256": manifest_sha}
++        full_expected[ADMISSION_FILE] = {"kind": "file", "mode": 0o600,
++                                        "size": len(admission_raw), "sha256": admission_sha}
++        _require(inventory(stage_fd, deadline=deadline) == full_expected, "payload_roster")
++        _require(_verify_fd(stage_fd, release_id, manifest_sha, admission_sha,
++                            deadline=deadline) == manifest, "payload_readback")
++        _require(inventory(stage_fd, deadline=deadline) == full_expected,
++                 "payload_late_write")
++
++        final_path = str(output_path / release_id)
++        receipt_name = release_id + ".build-payload-receipt.json"
++        receipt = {
++            "schema": _PAYLOAD_RECEIPT_SCHEMA,
++            "status": "ASSEMBLED_UNREVIEWED",
++            "input": spec,
++            "input_sha256": sha(encoded(spec)),
++            "assembler": {
++                "path": assembler_path,
++                "current_path_sha256": assembler_sha,
++                "identity_scope": "CURRENT_PATH_OBSERVATION_NOT_EXACT_LOADED_BYTES",
++            },
++            "runtime": {"python_version": sys.version},
++            "stages": ["inputs_verified", "native_copied", "plugin_copied",
++                       "members_written", "payload_digest_computed", "envelopes_written",
++                       "staging_verified", "payload_published", "published_payload_verified"],
++            "release_payload_tree_sha256": payload_sha,
++            "manifest_sha256": manifest_sha,
++            "admission_sha256": admission_sha,
++            "output": {
++                "path": final_path,
++                "inventory_sha256": _payload_inventory_sha256(full_expected, _PAYLOAD_OUTPUT_TREE_DOMAIN),
++                "entries": _payload_entries(full_expected),
++            },
++            "readback": {"manifest": True, "admission": True,
++                         "staging_payload": True, "published_payload": True},
++            "success": True,
++            "candidate_only": True,
++            "independent_review_required": True,
++        }
++        receipt_raw = encoded(receipt)
++        _require(0 < len(receipt_raw) <= MAX_JSON, "payload_receipt_size")
++
++        _deadline(deadline)
++        _pin_directory(output_path, output_fd)
++        _pin_directory(staging_path, staging_fd)
++        _require(not _children(output_fd, 2), "output_not_empty")
++        _require(_children(staging_fd, 2) == [stage_name], "payload_publish_preimage")
++        stage_before = os.fstat(stage_fd)
++        _same_named(staging_fd, stage_name, stage_fd, stage_before)
++        _deadline(deadline)
++        rename_new(staging_fd, stage_name, output_fd, release_id)
++        _deadline(deadline)
++        os.fsync(staging_fd)
++        os.fsync(output_fd)
++        os.fsync(stage_fd)
++        _require(_identity(_named(output_fd, release_id)) == _identity(stage_before),
++                 "payload_publish_readback")
++        _require(_verify_fd(stage_fd, release_id, manifest_sha, admission_sha,
++                            deadline=deadline) == manifest, "payload_publish_readback")
++        final_rows = inventory(stage_fd, deadline=deadline)
++        _require(final_rows == full_expected and not _children(staging_fd, 1)
++                 and _children(output_fd, 1) == [release_id], "payload_publish_readback")
++
++        write_once(output_fd, receipt_name, receipt_raw, deadline=deadline)
++        _deadline(deadline)
++        receipt_fd = open_file_at(output_fd, receipt_name)
++        stack.callback(os.close, receipt_fd)
++        receipt_before = os.fstat(receipt_fd)
++        _, receipt_readback = _stream(receipt_fd, limit=MAX_JSON, collect=True, deadline=deadline)
++        _same_named(output_fd, receipt_name, receipt_fd, receipt_before)
++        _require(receipt_readback == receipt_raw, "payload_receipt_readback")
++
++        named_output_fd = dirfd(output_path)
++        stack.callback(os.close, named_output_fd)
++        named_staging_fd = dirfd(staging_path)
++        stack.callback(os.close, named_staging_fd)
++        _require(_identity(os.fstat(named_output_fd)) == _identity(os.fstat(output_fd))
++                 and _identity(os.fstat(named_staging_fd)) == _identity(os.fstat(staging_fd)),
++                 "payload_final_identity")
++        _same_mount(named_output_fd, output_fd)
++        _same_mount(named_staging_fd, staging_fd)
++
++        named_payload_fd = open_dir_at(named_output_fd, release_id)
++        stack.callback(os.close, named_payload_fd)
++        _require(_identity(os.fstat(named_payload_fd)) == _identity(os.fstat(stage_fd)),
++                 "payload_final_identity")
++        _same_mount(named_payload_fd, stage_fd)
++        named_payload_before = os.fstat(named_payload_fd)
++        _require(_verify_fd(named_payload_fd, release_id, manifest_sha, admission_sha,
++                            deadline=deadline) == manifest, "payload_final_readback")
++        _same_named(named_output_fd, release_id, named_payload_fd, named_payload_before)
++        final_pins = {}
++        payload_record = _status_record(final_pins, named_payload_fd)
++        payload_record("", named_payload_before)
++        _require(inventory(named_payload_fd, deadline=deadline, record=payload_record)
++                 == full_expected, "payload_final_roster")
++
++        named_receipt_fd = open_file_at(named_output_fd, receipt_name)
++        stack.callback(os.close, named_receipt_fd)
++        _require(_identity(os.fstat(named_receipt_fd)) == _identity(os.fstat(receipt_fd)),
++                 "payload_final_identity")
++        _same_mount(named_receipt_fd, receipt_fd)
++        named_receipt_before = os.fstat(named_receipt_fd)
++        receipt_sha, named_receipt_readback = _stream(named_receipt_fd, limit=MAX_JSON,
++                                                      collect=True, deadline=deadline)
++        _same_named(named_output_fd, receipt_name, named_receipt_fd, named_receipt_before)
++        _require(named_receipt_readback == receipt_raw, "payload_final_readback")
++
++        _pin_directory(output_path, named_output_fd)
++        _pin_directory(staging_path, named_staging_fd)
++        output_root_before = os.fstat(named_output_fd)
++        staging_root_before = os.fstat(named_staging_fd)
++        expected_output = sorted([release_id, receipt_name])
++        _require(_children(named_output_fd, 3) == expected_output
++                 and not _children(named_staging_fd, 1), "payload_final_roster")
++        output_record = _status_record(final_pins, named_output_fd)
++        output_record("", output_root_before)
++        output_record(release_id, named_payload_before)
++        output_record(receipt_name, named_receipt_before)
++        staging_record = _status_record(final_pins, named_staging_fd)
++        staging_record("", staging_root_before)
++        result = {
++            "release_id": release_id,
++            "manifest_sha256": manifest_sha,
++            "admission_sha256": admission_sha,
++            "release_payload_tree_sha256": payload_sha,
++            "payload_path": final_path,
++            "receipt_path": str(output_path / receipt_name),
++            "receipt_sha256": receipt_sha,
++        }
++        _recheck_status_pins(final_pins, deadline)
++        _deadline(deadline)
++        return result
++
++
+ def add_artifact(input_parent_fd, name, store_fd, release_id, manifest_sha, admission_sha,
+                  auth, *, deadline=None):
+-    """Synthetic custody only. An unrecognized stage is held, never replayed."""
+-    _require(release_id_valid(release_id) and sha_valid(manifest_sha) and sha_valid(admission_sha)
+-             and type(auth) is _FixtureReleaseApproval
+-             and auth == (release_id, manifest_sha, admission_sha), "fixture_admission_required")
++    """Closed custody. An unrecognized stage is held, never replayed."""
++    pins = (release_id, manifest_sha, admission_sha)
++    _require(release_id_valid(release_id) and sha_valid(manifest_sha) and sha_valid(admission_sha), "release_pins")
++    if type(auth) is _RootGrant:
++        auth.add(input_parent_fd, name, store_fd, pins)
++    else:
++        _require(type(auth) is _FixtureReleaseApproval and auth == pins, "fixture_admission_required")
+     if deadline is None:
+         deadline = time.monotonic() + 120.0
+     _deadline(deadline)
+@@ -701,6 +1105,7 @@
+     except FileNotFoundError:
+         pass
+     else:
++        _require(type(auth) is not _RootGrant, "store_destination_occupied")
+         raise ReleaseError("store_stage_unresolved")
+     try:
+         _named(store_fd, release_id)
+@@ -744,7 +1149,9 @@
+ # File-only coordinator. Fixture providers are not product authority adapters.
+ 
+ 
+-_PHASES = frozenset(('release-add', 'release-verify', 'release-install', 'release-update', 'release-status'))
++_ROOT_PHASES = frozenset(('release-add', 'release-install', 'release-layout',
++                          'release-start', 'release-observe', 'release-stop'))
++_PHASES = _ROOT_PHASES | {'release-verify', 'release-update', 'release-status'}
+ _SCHEMA = 'friday.release-offline.v1'
+ _ROLE_SOURCE = 'hermes-agent.source.json'
+ _MARKER = 'FRIDAY-INSTALL.json'
+@@ -1651,8 +2058,9 @@
+ 
+ 
+ def execute(lease, request, evidence, *, fault=None):
+-    """Test-only placement of closed file roles. No product/manager/custody calls."""
+-    _must(type(lease) is Lease and isinstance(evidence, _FixtureEvidence), 'HELD_CONTEXT_REQUIRED')
++    """Place closed file roles. Real root authority only supports empty placement."""
++    root = type(evidence) is _RootGrant
++    _must(type(lease) is Lease and (root or isinstance(evidence, _FixtureEvidence)), 'HELD_CONTEXT_REQUIRED')
+     lease.check()
+     _must(not lease._claimed, 'LEASE_ATTEMPT_CONSUMED')
+     _must(_tx_closed(request, _REQUEST_FIELDS) and all(_token(request[k]) for k in ('op','instance','release_id')) and
+@@ -1662,6 +2070,7 @@
+     request = strict(encoded(request))
+     op = request['op']
+     fresh = request['mode'] == 'FRESH_INSTALL'
++    _must(not root or (fresh and fault is None), 'ROOT_EMPTY_PLACEMENT_ONLY')
+     manifest = verify_artifact(lease.sfd, request['release_id'], request['release_id'],
+                                request['manifest_sha256'], request['admission_sha256'], deadline=lease.deadline)
+     candidate_roles = _ondisk_roles(manifest)
+@@ -1731,9 +2140,12 @@
+                'admission_lock': lease._lock_ids['admission.lock'], 'writer_lock_preimage': lock_expected,
+                'writer_roster': [] if fresh else pre_quiesce['writer_roster'],
+                'legacy_attribution': legacy, 'source_managed_roles': source_roles, 'target_only_absent': target_only,
+-               'fixture_only': True, 'empty': fresh, 'before': prior_ref, 'budget_seconds': _FS_SECONDS,
++               'fixture_only': not root, 'empty': fresh, 'before': prior_ref, 'budget_seconds': _FS_SECONDS,
+                'j0_scope': [] if fresh else ['start_permit','stop_fixture','p0_fixture'], 'h_write_set': []}
+-    _expect(evidence, 'begin', opening, lease.deadline)
++    if root:
++        evidence.place(lease, opening, candidate_roles)
++    else:
++        _expect(evidence, 'begin', opening, lease.deadline)
+     _must(_previous(lease, op) == (previous, prior_join), 'HISTORY_DRIFT')
+     if previous is not None:
+         _file_state(lease, previous['op'], previous, require_permit_absent=False)
+@@ -1829,7 +2241,11 @@
+                 'writer_lock': lease._lock_ids['writer.lock'], 'budget_seconds': _FS_SECONDS,
+                 'write_set': {'home_if_absent': fresh, 'managed_plugins_parent_if_needed': bool(target_plugins),
+                               'stage': stage_name, 'retire': None if fresh else retire_name, 'roles': roles, 'receipt': 'receipt.json', 'seal': 'seal.json'}}
+-        admitted = _expect(evidence, 'admit', case, lease.deadline)
++        if root:
++            evidence.check_placement(lease, case, request, candidate_roles)
++            admitted = encoded(case)
++        else:
++            admitted = _expect(evidence, 'admit', case, lease.deadline)
+         decision_sha = sha(admitted)
+         check()
+         log.put('PREPLACEMENT_INTENT', admitted)
+@@ -2081,11 +2497,866 @@
+         return {'state': 'HOLD_UNKNOWN', 'reason': 'RECONCILIATION_REQUIRED'}
+ 
+ 
++# Deployment operator intake. This file is provisioned by the separately
++# admitted administrator after authenticating the owner's exact decision.
++# There is intentionally no CLI/env fallback, signing service or issuer here.
++_ROOT_AUTHORITY = Path('/etc/friday/synthetic-system-start.json')
++_ROOT_SCHEMA = 'friday.synthetic-root-authority.v1'
++_SYSTEM_UNIT = 'friday-qualified-gateway.service'
++_SYSTEM_FRAGMENT = '/etc/systemd/system/' + _SYSTEM_UNIT
++_SYSTEM_CGROUP = '/system.slice/' + _SYSTEM_UNIT
++_SYSTEMCTL = '/usr/bin/systemctl'
++_SYSTEM_BUS = '/usr/bin/busctl'
++_SYSTEMD = '/usr/lib/systemd/systemd'
++_ROOT_TOOLS = (_SYSTEMCTL, _SYSTEM_BUS, _SYSTEMD, '/usr/bin/test', '/usr/bin/link', '/usr/bin/unlink', '/usr/bin/sync')
++_CLIENT_ENV = {'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'}
++_PROJECTION_FIELDS = {
++    'schema', 'op', 'home', 'unit', 'fragment_path', 'fragment_sha256', 'cgroup',
++    'boot_id', 'deadline_mono_ns', 'early_stop_deadline_mono_ns', 'early_stop_grant_sha256',
++    'uid', 'gid', 'fresh', 'predecessor', 'host_lock', 'profile_lock',
++    'launcher', 'launcher_sha256', 'source', 'bootstrap_sha256', 'python', 'python_sha256',
++    'facts', 'facts_sha256', 'environment',
++}
++_PHASE_FIELDS = {
++    'release-add': {'incoming', 'name', 'release_id', 'manifest_sha256', 'admission_sha256'},
++    'release-install': {'request', 'roles', 'add_op'},
++    'release-layout': {'file_op', 'receipt_sha256', 'seal_sha256', 'inventory_sha256'},
++    'release-start': {'layout_op', 'layout_sha256', 'projection', 'stop_op', 'config_sha256',
++                      'manager_epoch', 'manager_environment_sha256', 'unit_properties'},
++    'release-observe': {'start_op'},
++    'release-stop': {'start_op'},
++}
++_GRANT_COMMON = {'op', 'issuer', 'operator_login_uid', 'instance', 'review_sha256',
++                 'request_sha256', 'not_before_mono_ns', 'deadline_mono_ns', 'decision_sha256'}
++_AUTHORITY_FIELDS = {'schema', 'issuer', 'operator', 'machine_sha256', 'boot_id', 'instance',
++                     'account', 'uid', 'gid', 'home', 'store', 'journal', 'programs', 'grants'}
++_UINT = re.compile(r'[0-9]+\Z')
++_BOOT_ID = re.compile(r'[0-9a-f]{32}\Z')
++
++
++def _clock_boot():
++    return Path('/proc/sys/kernel/random/boot_id').read_text('ascii').strip().replace('-', '')
++
++
++@contextlib.contextmanager
++def _protected_directory(path):
++    """Walk canonical root custody with no symlink, rename or alternate mount."""
++    path = _path(path)
++    with contextlib.ExitStack() as stack:
++        fd = os.open('/', _DIR)
++        stack.callback(os.close, fd)
++        for part in ('/', *path.parts[1:]):
++            if part != '/':
++                fd = open_dir_at(fd, part)
++                stack.callback(os.close, fd)
++            info = os.fstat(fd)
++            _must(info.st_uid == info.st_gid == 0 and not info.st_mode & 0o7022,
++                  'ROOT_PATH_CUSTODY')
++            _no_extra_metadata(fd)
++        yield fd
++
++
++def _protected_read(path, *, deadline, mode=None, limit=64 * 1024, digest_only=False):
++    path = _path(path)
++    with _protected_directory(path.parent) as pfd:
++        with contextlib.closing(_FD(open_file_at(pfd, path.name))) as held:
++            info = os.fstat(held.fd)
++            _must(info.st_uid == info.st_gid == 0 and (mode is None or stat.S_IMODE(info.st_mode) == mode),
++                  'ROOT_FILE_CUSTODY')
++            out = _stream(held.fd, limit=limit, collect=not digest_only, deadline=deadline)
++            _same_named(pfd, path.name, held.fd, info)
++            return (out[0] if digest_only else out[1]), info
++
++
++def _root_principal():
++    # sudo environment is not identity. Retain the kernel audit login UID
++    # of the approved existing administrator, not simply effective UID 0.
++    _must(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 0
++          and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
++          and all(_CLIENT_ENV.get(k) == v for k, v in os.environ.items()) and os.getcwd() == '/',
++          'ROOT_OPERATOR_UNBOUND')
++    login = Path('/proc/self/loginuid').read_text('ascii').strip()
++    _must(_UINT.fullmatch(login) and 0 < int(login) < 2**32 - 1, 'ROOT_OPERATOR_UNBOUND')
++    return int(login)
++
++
++def _root_inputs(input_path, phase, deadline):
++    login = _root_principal()
++    try:
++        raw, _ = _protected_read(_ROOT_AUTHORITY, deadline=deadline, mode=0o600)
++    except FileNotFoundError:
++        raise ReleaseError('OFFLINE_ADMISSION_UNBOUND') from None
++    policy = strict(raw)
++    _must(_tx_closed(policy, _AUTHORITY_FIELDS) and encoded(policy) == raw and policy['schema'] == _ROOT_SCHEMA
++          and _hex(policy['issuer']) and _token(policy['instance'])
++          and _BOOT_ID.fullmatch(policy['boot_id']) and policy['boot_id'] == _clock_boot(),
++          'ROOT_SUBJECT_UNBOUND')
++    machine, _ = _protected_read('/etc/machine-id', deadline=deadline)
++    _must(sha(machine) == policy['machine_sha256'], 'ROOT_HOST_UNBOUND')
++    passwd, _ = _protected_read('/etc/passwd', deadline=deadline)
++    accounts = [line.split(':') for line in passwd.decode('utf-8').splitlines()]
++    group, _ = _protected_read('/etc/group', deadline=deadline)
++    groups = [line.split(':') for line in group.decode('utf-8').splitlines()]
++    uid, gid = policy['uid'], policy['gid']
++    operator = policy['operator']
++    _must(_tx_closed(operator, {'name', 'login_uid'}) and _token(operator['name'])
++          and type(operator['login_uid']) is int and operator['login_uid'] == login
++          and len([row for row in accounts if len(row) == 7 and
++                   row[0] == operator['name'] and row[2] == str(login)]) == 1
++          and type(uid) is type(gid) is int and 0 < uid < 2**32 - 1 and 0 < gid < 2**32 - 1
++          and login != uid and _token(policy['account'])
++          and [row[0] for row in accounts if len(row) == 7 and row[2] == str(uid)] == [policy['account']]
++          and len([row for row in accounts if len(row) == 7 and row[0] == policy['account']
++                   and row[2:4] == [str(uid), str(gid)]
++                   and row[-1] in ('/usr/sbin/nologin', '/sbin/nologin', '/bin/false')]) == 1
++          and [(row[0], row[3]) for row in groups if len(row) == 4 and row[2] == str(gid)] ==
++              [(policy['account'], '')]
++          and not any(len(row) == 4 and policy['account'] in row[3].split(',') for row in groups),
++          'ROOT_ACCOUNTS_UNBOUND')
++    # This consumer never imports an application module. Ensure both source
++    # siblings and the CPython executable are the approved protected bytes.
++    source = _path(__file__)
++    entrypoint = source.with_name('friday_install.py')
++    executable = _path(sys.executable)
++    programs = policy['programs']
++    _must(_tx_closed(programs, {str(source), str(entrypoint), str(executable), *_ROOT_TOOLS}),
++          'ROOT_PROGRAM_ROSTER')
++    for path, digest in programs.items():
++        current, info = _protected_read(path, deadline=deadline, limit=_MAX_FILE, digest_only=True)
++        _must(current == digest, 'ROOT_PROGRAM_DRIFT')
++        if path == str(executable):
++            _must(os.path.samestat(info, os.stat('/proc/self/exe')), 'ROOT_INTERPRETER_DRIFT')
++    request_raw, _ = _protected_read(input_path, deadline=deadline, mode=0o600)
++    request = strict(request_raw)
++    _must(_tx_closed(request, {'schema', 'op'}) and request['schema'] == _ROOT_SCHEMA and _token(request['op']),
++          'ROOT_REQUEST_SHAPE')
++    _must(type(policy['grants']) is dict and phase in policy['grants'] and
++          not set(policy['grants']) - _ROOT_PHASES, 'ROOT_PHASE_UNBOUND')
++    grant = _root_grant_row(policy, phase)
++    _must(request['op'] == grant['op'] and sha(request_raw) == grant['request_sha256'], 'ROOT_REQUEST_UNBOUND')
++    return _RootGrant(policy, phase, grant, sha(raw), deadline)
++
++
++def _root_grant_row(policy, phase):
++    row = policy['grants'].get(phase)
++    _must(_tx_closed(row, _GRANT_COMMON | _PHASE_FIELDS[phase]) and _token(row['op'])
++          and _hex(row['request_sha256']) and _hex(row['decision_sha256'])
++          and _hex(row['review_sha256']) and row['review_sha256'] != row['decision_sha256']
++          and row['issuer'] == policy['issuer'] and row['instance'] == policy['instance']
++          and type(row['operator_login_uid']) is int
++          and row['operator_login_uid'] == policy['operator']['login_uid']
++          and all(type(row[k]) is int for k in ('not_before_mono_ns', 'deadline_mono_ns'))
++          and 0 < row['not_before_mono_ns'] < row['deadline_mono_ns'] < 2**63,
++          'ROOT_PHASE_GRANT_SHAPE')
++    return row
++
++
++class _RootGrant:
++    def __init__(self, policy, phase, row, intake_sha, deadline):
++        self.policy, self.phase, self.row, self.intake_sha = policy, phase, row, intake_sha
++        self.deadline = min(deadline, row['deadline_mono_ns'] / 1e9)
++        self.paths = tuple(_path(policy[k]) for k in ('home', 'store', 'journal'))
++        self.used = False
++        self.check()
++        h, s, j = self.paths
++        _must(not any(_inside(a, b) for a,b in ((h,s), (h,j), (s,j), (h.parent,s), (h.parent,j))),
++              'ROOT_DEPLOYMENT_OVERLAP')
++
++    @property
++    def reservation(self):
++        return f'grant-{self.phase}-{self.row["op"]}.json'
++
++    def check(self):
++        _deadline(self.deadline)
++        now = time.monotonic_ns()
++        _must(self.policy['boot_id'] == _clock_boot() and
++              self.row['not_before_mono_ns'] <= now < self.row['deadline_mono_ns'],
++              'ROOT_PHASE_EXPIRED')
++
++    def reserve(self, journal, **pins):
++        self.check()
++        _must(not self.used and _tx_named(journal, self.reservation) is None, 'ROOT_PHASE_CONSUMED')
++        raw = encoded({'phase': self.phase, 'op': self.row['op'], 'boot_id': self.policy['boot_id'],
++                       'intake_sha256': self.intake_sha, 'grant_sha256': sha(encoded(self.row)), **pins})
++        # A visible record is never removed or reissued, even if the caller
++        # lost the fsync acknowledgement or the guest changes boot.
++        self.used = True
++        write_once(journal, self.reservation, raw, deadline=self.deadline)
++        return sha(raw)
++
++    def pins(self, lease):
++        _must((lease.home, lease.store, lease.journal) == self.paths, 'ROOT_LEASE_SCOPE')
++        lease.check()
++        wanted = self.policy
++        _must(wanted['instance'] == self.row.get('request', {}).get('instance', wanted['instance']),
++              'ROOT_INSTANCE_DRIFT')
++        self.check()
++
++    def add(self, incoming, name, store, pins):
++        _must(self.phase == 'release-add' and self.used and name == self.row['name']
++              and pins == tuple(self.row[k] for k in ('release_id','manifest_sha256','admission_sha256')),
++              'ROOT_ADD_UNBOUND')
++        _pin_directory(self.row['incoming'], incoming)
++        _pin_directory(self.paths[1], store)
++        self.check()
++
++    def place(self, lease, opening, roles):
++        self.pins(lease)
++        _must(self.phase == 'release-install' and opening['request'] == self.row['request']
++              and opening['empty'] is True and opening['permit'] is None
++              and opening['before'] is None and roles == self.row['roles'],
++              'ROOT_PLACEMENT_UNBOUND')
++        _must(_token(self.row['add_op']), 'ROOT_ADD_UNBOUND')
++        added = strict(read_at(lease.jfd, 'added-' + self.row['add_op'] + '.json', deadline=self.deadline))
++        _must(added == {k: opening['request'][k] for k in ('release_id','manifest_sha256','admission_sha256')},
++              'ROOT_ADD_UNBOUND')
++        self.reserve(lease.jfd, request_sha256=self.row['request_sha256'],
++                     preimage_sha256=opening['request']['preimage'], roles=roles)
++
++    def check_placement(self, lease, case, request, roles):
++        self.pins(lease)
++        _must(self.used and self.row['request'] == request and self.row['roles'] == roles
++              and case['empty'] is True and case['p0'] is None and case['edge'] is None
++              and case['write_set']['roles'] == roles and case['write_set']['retire'] is None
++              and sha(encoded(case['preimage'])) == request['preimage'], 'ROOT_PLACEMENT_DRIFT')
++
++
++def _root_file_phase(grant):
++    row, phase = grant.row, grant.phase
++    home, store, journal = grant.paths
++    with contextlib.ExitStack() as stack:
++        fds = [stack.enter_context(_protected_directory(p)) for p in (home.parent, store, journal)]
++        for fd in fds:
++            _private_ordinary(os.fstat(fd), directory=True)
++        _must(len({_mount(fd) for fd in fds}) == 1, 'ROOT_FILESYSTEM_SCOPE')
++        lease = Lease(home, store, journal)
++        lease.deadline = grant.deadline
++        stack.enter_context(lease)
++        grant.pins(lease)
++        _must(all(os.path.samestat(os.fstat(a), os.fstat(b)) for a,b in
++                  zip(fds, (lease.hparent, lease.sfd, lease.jfd))), 'ROOT_LEASE_SCOPE')
++        if phase == 'release-layout':
++            return _root_layout(grant, lease)
++        if phase == 'release-install':
++            _must(row['op'] == row['request'].get('op'), 'ROOT_PLACEMENT_UNBOUND')
++            return execute(lease, row['request'], grant)
++        _must(_token(row['name']) and release_id_valid(row['release_id'])
++              and _hex(row['manifest_sha256']) and _hex(row['admission_sha256']), 'ROOT_ADD_UNBOUND')
++        incoming = _path(row['incoming'])
++        _must(not any(_inside(incoming, p) for p in (home.parent, store, journal)), 'ROOT_ADD_OVERLAP')
++        pfd = stack.enter_context(_protected_directory(incoming))
++        pins = tuple(row[k] for k in ('release_id', 'manifest_sha256', 'admission_sha256'))
++        with _open_dir(pfd, row['name']) as afd:
++            _verify_fd(afd, *pins, deadline=grant.deadline)
++        _must(all(_tx_named(lease.sfd, n) is None for n in (pins[0], '.stage-' + pins[0])),
++              'ROOT_ADD_TARGET_OCCUPIED')
++        lease.check()
++        grant.reserve(lease.jfd, release_id=pins[0], manifest_sha256=pins[1], admission_sha256=pins[2])
++        add_artifact(pfd, row['name'], lease.sfd, *pins, grant, deadline=grant.deadline)
++        write_once(lease.jfd, 'added-' + row['op'] + '.json',
++                   encoded(dict(zip(('release_id','manifest_sha256','admission_sha256'), pins))),
++                   deadline=grant.deadline)
++        return {'state': 'ARTIFACT_ADDED', 'release_id': pins[0], 'op': row['op']}
++
++
++def _layout_tree(root, owner, *, deadline, transfer=None):
++    """Closed inode/content roster; root traverses and reads H as data only."""
++    rows = {}
++    total = 0
++
++    def visit(fd, prefix, depth):
++        nonlocal total
++        _deadline(deadline)
++        _must(depth <= _MAX_DEPTH, 'LAYOUT_DEPTH')
++        for name in _children(fd, _MAX_ENTRIES - len(rows)):
++            path = prefix + name
++            info = _named(fd, name)
++            is_dir = stat.S_ISDIR(info.st_mode)
++            _must(len(rows) < _MAX_ENTRIES and (info.st_uid, info.st_gid) == owner
++                  and not info.st_mode & 0o7022 and
++                  (is_dir or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)), 'LAYOUT_ROSTER')
++            leaf = os.open(name, _DIR if is_dir else _FILE, dir_fd=fd)
++            try:
++                _same_named(fd, name, leaf, info)
++                _same_mount(fd, leaf)
++                _no_extra_metadata(leaf)
++                row = [info.st_dev, info.st_ino, info.st_mode]
++                rows[path] = row
++                if is_dir:
++                    visit(leaf, path + '/', depth + 1)
++                else:
++                    _must(info.st_size <= min(_MAX_FILE, _MAX_TREE - total), 'LAYOUT_BYTES')
++                    hashed = hashlib.sha256()
++                    offset = 0
++                    while offset < info.st_size:
++                        _deadline(deadline)
++                        data = os.pread(leaf, min(_CHUNK, info.st_size - offset), offset)
++                        _must(bool(data), 'LAYOUT_DRIFT')
++                        offset += len(data)
++                        hashed.update(data)
++                    total += offset
++                    row.extend((offset, hashed.hexdigest()))
++                # Revalidate and transfer only the exact existing object.
++                _same_named(fd, name, leaf, info)
++                if transfer is not None:
++                    os.fchown(leaf, *transfer)
++                    os.fsync(leaf)
++                    post = os.fstat(leaf)
++                    _must((post.st_uid, post.st_gid) == transfer and
++                          [post.st_dev, post.st_ino, post.st_mode] == row[:3], 'LAYOUT_TRANSFER_DRIFT')
++                    _same_named(fd, name, leaf, post)
++            finally:
++                os.close(leaf)
++    visit(root, '', 0)
++    return rows
++
++
++def _root_layout(grant, lease):
++    """Transfer after same-EUID terminal; never reinterpret old status after chown."""
++    grant.pins(lease)
++    row = grant.row
++    terminal = {k: row[k] for k in ('receipt_sha256', 'seal_sha256', 'inventory_sha256')}
++    _must(_token(row['file_op']) and all(_hex(v) for v in terminal.values()), 'LAYOUT_FILE_UNBOUND')
++    lease._stopped = True  # File terminal was for empty placement, never a STOP.
++    lease.take_writer()
++    observed = status(lease, row['file_op'])
++    _must(observed.get('state') == 'FILE_COMMITTED' and
++          all(observed.get(k) == v for k,v in terminal.items()), 'LAYOUT_FILE_UNBOUND')
++    with _open_dir(lease.ops, row['file_op']) as opfd:
++        receipt, _ = _terminal(opfd, row['file_op'], deadline=grant.deadline)
++    _must(receipt['previous'] is None and receipt['cut_id'] is None and
++          receipt['instance'] == grant.policy['instance'] and
++          _tx_named(lease.jfd, 'start.permit') is None, 'LAYOUT_NOT_EMPTY_PREDECESSOR')
++    place_record = strict(read_at(lease.jfd, 'grant-release-install-' + row['file_op'] + '.json',
++                                  deadline=grant.deadline))
++    _must(place_record['phase'] == 'release-install' and place_record['op'] == row['file_op']
++          and place_record['roles'] == receipt['inventory']['roles'], 'LAYOUT_FILE_UNBOUND')
++    owner = grant.policy['uid'], grant.policy['gid']
++    with _open_dir(lease.hparent, lease.home.name) as hfd:
++        stage = '.friday-stage-' + row['file_op']
++        roles = receipt['inventory']['roles']
++        top = {_ROLE_SOURCE, 'hermes-agent', stage}
++        if any(role.startswith('plugins/') for role in roles):
++            top.add('plugins')
++            with _open_dir(hfd, 'plugins') as pfd:
++                _must(set(_children(pfd, _MAX_ENTRIES)) == {Path(role).name for role in roles
++                                                            if role.startswith('plugins/')}, 'LAYOUT_EXTRA_ROLE')
++        _must(set(_children(hfd, 6)) == top, 'LAYOUT_EXTRA_ROLE')
++        before = _layout_tree(hfd, (0, 0), deadline=grant.deadline)
++        h_id = os.fstat(hfd)
++        hp_id = os.fstat(lease.hparent)
++        lease.check(writer=True)
++        grant.reserve(lease.jfd, historical=terminal, roster_sha256=sha(encoded(before)))
++        _must(_layout_tree(hfd, (0, 0), deadline=grant.deadline, transfer=owner) == before,
++              'LAYOUT_TRANSFER_DRIFT')
++        _must(_layout_tree(hfd, owner, deadline=grant.deadline) == before, 'LAYOUT_READBACK')
++        _create_dir(hfd, 'state')
++        with _open_dir(hfd, 'state') as state:
++            _create_dir(state, 'locks')
++            with _open_dir(state, 'locks') as locks:
++                host = 'host-gateway.lock'
++                write_once(locks, host, b'', 0o644, deadline=grant.deadline)
++                host_info = _named(locks, host)
++                os.fchown(locks, *owner)
++                os.fsync(locks)
++            os.fchown(state, *owner)
++            os.fsync(state)
++        write_once(hfd, 'gateway.lock', b'', 0o644, deadline=grant.deadline)
++        profile_info = _named(hfd, 'gateway.lock')
++        os.fchown(hfd, *owner)
++        os.fsync(hfd)
++        grant.check()
++        after_home = os.fstat(hfd)
++        _must(os.path.samestat(h_id, after_home) and (after_home.st_uid, after_home.st_gid) == owner
++              and stat.S_IMODE(after_home.st_mode) == 0o700, 'LAYOUT_HOME_READBACK')
++        _same_named(lease.hparent, lease.home.name, hfd, after_home)
++        os.fchown(lease.hparent, 0, owner[1])
++        os.fchmod(lease.hparent, 0o710)   # First point at which G can traverse H.
++        os.fsync(lease.hparent)
++        parent = os.fstat(lease.hparent)
++        _must(os.path.samestat(parent, hp_id) and (parent.st_uid, parent.st_gid) == (0,owner[1])
++              and stat.S_IMODE(parent.st_mode) == 0o710, 'LAYOUT_PARENT_READBACK')
++        result = {'schema': _ROOT_SCHEMA, 'op': row['op'], 'instance': grant.policy['instance'],
++                  'home': str(lease.home), 'home_identity': _object(after_home), 'parent_identity': _object(parent),
++                  'historical': {'op': row['file_op'], 'release_id': receipt['release_id'], **terminal},
++                  'boot_id': grant.policy['boot_id'], 'roster_sha256': sha(encoded(before)),
++                  'native_source_sha256': receipt['inventory']['live']['roles']['hermes-agent']['sha256'],
++                  'host_lock': {'dev': host_info.st_dev, 'ino': host_info.st_ino},
++                  'profile_lock': {'dev': profile_info.st_dev, 'ino': profile_info.st_ino}}
++        raw = encoded(result)
++        write_once(lease.jfd, 'layout-' + row['op'] + '.json', raw, deadline=grant.deadline)
++        return {'state': 'LAYOUT_COMMITTED', 'op': row['op'], 'layout_sha256': sha(raw)}
++
++
++
++_PRE_STOP_SECONDS = 90
++_START_SECONDS = 145
++_FIXED_PROPERTIES = {
++    'Id': _SYSTEM_UNIT, 'Names': _SYSTEM_UNIT, 'FragmentPath': _SYSTEM_FRAGMENT,
++    'DropInPaths': '', 'NeedDaemonReload': 'no', 'LoadState': 'loaded',
++    'Triggers': '', 'TriggeredBy': '', 'WantedBy': '', 'RequiredBy': '', 'UpheldBy': '',
++    'Type': 'notify', 'NotifyAccess': 'main', 'Restart': 'no',
++    'KillMode': 'mixed', 'Delegate': 'no', 'NoNewPrivileges': 'yes',
++    'ExecStop': '', 'ExecStopPost': '', 'ExecStartPost': '', 'ExecReload': '',
++    'RestartForceExitStatus': '', 'SuccessExitStatus': '', 'EnvironmentFiles': '',
++    'WorkingDirectory': '/', 'StandardInput': 'null', 'StandardOutput': 'journal',
++    'StandardError': 'journal', 'UnitFileState': 'static', 'PassEnvironment': '',
++    'SetLoginEnvironment': 'no', 'Upholds': '',
++}
++_BOUND_PROPERTIES = frozenset(('User', 'Group', 'ExecStart', 'ExecStartPre', 'Environment', 'UnsetEnvironment',
++                              'LoadCredential', 'ReadOnlyPaths', 'WatchdogUSec', 'TimeoutStartUSec',
++                              'TimeoutStopUSec', 'KillSignal', 'WatchdogSignal', 'FinalKillSignal',
++                              'SendSIGKILL', 'Slice'))
++_LIVE_PROPERTIES = frozenset(('ActiveState', 'SubState', 'MainPID', 'ControlPID', 'ControlGroup', 'Job',
++                             'InvocationID', 'Result', 'ExecMainCode', 'ExecMainStatus'))
++_MANAGER_KEYS = frozenset(('LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'LC_COLLATE', 'LC_MESSAGES',
++                           'LC_NUMERIC', 'LC_TIME', 'PATH', 'SYSTEMD_LOG_LEVEL'))
++
++
++@contextlib.contextmanager
++def _system_exclusive(grant):
++    journal = grant.paths[2]
++    with _protected_directory(journal) as fd:
++        _private_ordinary(os.fstat(fd), directory=True)
++        with contextlib.closing(_FD(open_file_at(fd, 'admission.lock'))) as lock:
++            info = os.fstat(lock.fd)
++            _private_ordinary(info, directory=False)
++            try:
++                fcntl.flock(lock.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            except BlockingIOError:
++                raise ReleaseError('LOCK_BUSY') from None
++            _same_named(fd, 'admission.lock', lock.fd, info)
++            _prove_exclusive_flock(lock.fd, owner=os.getpid(), identity=_object(info), deadline=grant.deadline)
++            grant.check()
++            yield fd
++
++
++def _manager_process(pid):
++    raw = Path(f'/proc/{pid}/stat').read_bytes()
++    # comm is parenthesized and may contain spaces or parentheses.
++    left, sep, body = raw.rpartition(b') ')
++    _must(sep and left.split(b' ', 1)[0] == str(pid).encode(), 'SYSTEM_PROCESS_IDENTITY')
++    fields = body.split()
++    _must(len(fields) > 19 and fields[19].isdigit(), 'SYSTEM_PROCESS_IDENTITY')
++    return fields[19].decode('ascii')
++
++
++def _manager_epoch(grant):
++    _, expected = _protected_read(_SYSTEMD, deadline=grant.deadline, limit=_MAX_FILE, digest_only=True)
++    _must(os.path.samestat(expected, os.stat('/proc/1/exe')), 'SYSTEM_MANAGER_EXECUTABLE')
++    return grant.policy['boot_id'] + ':' + _manager_process(1)
++
++
++def _run_client(argv, deadline):
++    _deadline(deadline)
++    result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                            env=_CLIENT_ENV, cwd='/', timeout=deadline - time.monotonic(),
++                            close_fds=True, check=False)
++    _deadline(deadline)
++    _must(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= 128 * 1024,
++          'SYSTEM_MANAGER_READBACK')
++    return result.stdout
++
++
++def _bus_argv(method, signature, *args):
++    return [_SYSTEM_BUS, '--system', '--no-pager', '--allow-interactive-authorization=no', 'call',
++            'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
++            method, signature, *args]
++
++
++def _manager_read(grant, start):
++    # GetUnit does not load an absent unit. Scope is separately provisioned.
++    answer = _run_client(_bus_argv('GetUnit', 's', _SYSTEM_UNIT), grant.deadline)
++    _must(re.fullmatch(rb'o "/org/freedesktop/systemd1/unit/[A-Za-z0-9_]+"' + rb'\n', answer),
++          'SYSTEM_MANAGER_UNIT_ABSENT')
++    keys = set(_FIXED_PROPERTIES) | _BOUND_PROPERTIES | _LIVE_PROPERTIES
++    argv = [_SYSTEMCTL, '--system', '--no-pager', '--no-ask-password', 'show', '--all',
++            *['--property=' + key for key in sorted(keys)], _SYSTEM_UNIT]
++    lines = _run_client(argv, grant.deadline).decode('utf-8').splitlines()
++    props = {}
++    for line in lines:
++        k, sep, value = line.partition('=')
++        _must(sep and k in keys and k not in props and len(value) <= 32768, 'SYSTEM_MANAGER_UNIT_SHAPE')
++        props[k] = value
++    _must(props.keys() == keys and all(props[k] == v for k,v in _FIXED_PROPERTIES.items())
++          and all(props[k] == v for k,v in start['unit_properties'].items())
++          and _manager_epoch(grant) == start['manager_epoch'], 'SYSTEM_MANAGER_UNIT_DRIFT')
++    return props
++
++
++def _safe_unit_file(grant, row, projection):
++    unit, _ = _protected_read(_SYSTEM_FRAGMENT, deadline=grant.deadline, mode=0o644)
++    _must(sha(unit) == projection['fragment_sha256'], 'SYSTEM_FRAGMENT_DRIFT')
++    q = str(grant.paths[2]) + '/%b/' + row['op']
++    _must(re.fullmatch(r'(?:/[A-Za-z0-9._-]+)+', str(grant.paths[2])) and
++          re.fullmatch(r'(?:/[A-Za-z0-9._-]+)+/hermes', projection['launcher']), 'SYSTEM_OPERANDS_UNSUPPORTED')
++    p, c = q + '/start.permit', q + '/start.consumed'
++    lines = unit.decode('utf-8').splitlines()
++    # Pin reviewed bytes, then independently fence absolute stock precommands
++    # and the one intentional boot expansion. Allow deterministic quoting.
++    def strip_quotes(s):
++        return s.replace('"', '')
++    pre = [strip_quotes(line[len('ExecStartPre='):]) for line in lines if line.startswith('ExecStartPre=')]
++    _must(pre == [f'+/usr/bin/test ! -L {p}', f'+/usr/bin/test -f {p}', f'+/usr/bin/link {p} {c}',
++                  f'+/usr/bin/unlink {p}', f'+/usr/bin/sync -f {q}']
++          and [strip_quotes(line) for line in lines if line.startswith('ExecStart=')] ==
++              [f'ExecStart={projection["launcher"]} gateway run --friday-scoped-system']
++          and [strip_quotes(line) for line in lines if line.startswith('LoadCredential=')] ==
++              ['LoadCredential=friday-start:' + q + '/start.projection']
++          and all('%' not in line.replace('%b', '') and ('%b' not in line or
++                    line.startswith(('ExecStartPre=', 'LoadCredential='))) for line in lines)
++          and not any(line.startswith(('[Install]', 'ExecStop', 'ExecReload', 'ExecStartPost',
++                    'EnvironmentFile=', 'RestartForceExitStatus=', 'SuccessExitStatus=', 'Wants=', 'Requires='))
++                      for line in lines), 'SYSTEM_FRAGMENT_UNSUPPORTED')
++
++
++def _projected_start(grant, row, layout):
++    p = row['projection']
++    _must(_tx_closed(p, _PROJECTION_FIELDS), 'START_PROJECTION_SHAPE')
++    g, boot = grant.policy, grant.policy['boot_id']
++    _must(_token(row['stop_op']) and row['stop_op'] != row['op'], 'EARLY_STOP_UNBOUND')
++    stop = _root_grant_row(g, 'release-stop')
++    _must(stop['op'] == row['stop_op'] and stop['start_op'] == row['op']
++          and stop['decision_sha256'] != row['decision_sha256']
++          and stop['not_before_mono_ns'] <= time.monotonic_ns()
++          and stop['deadline_mono_ns'] >= row['deadline_mono_ns'] + _PRE_STOP_SECONDS * 10**9
++          and p['early_stop_grant_sha256'] == sha(encoded(stop))
++          and type(p['early_stop_deadline_mono_ns']) is int
++          and p['early_stop_deadline_mono_ns'] == stop['deadline_mono_ns'], 'EARLY_STOP_UNBOUND')
++    _must(type(p['schema']) is int and p['schema'] == 1 and p['op'] == row['op'] and
++          p['home'] == str(grant.paths[0]) and p['unit'] == _SYSTEM_UNIT and
++          p['fragment_path'] == _SYSTEM_FRAGMENT and p['cgroup'] == _SYSTEM_CGROUP and
++          p['boot_id'] == boot and type(p['deadline_mono_ns']) is int and
++          p['deadline_mono_ns'] == row['deadline_mono_ns'] and
++          type(p['uid']) is type(p['gid']) is int and (p['uid'], p['gid']) == (g['uid'], g['gid'])
++          and p['fresh'] is True and p['predecessor'] is None
++          and all(p[k] == layout[k] for k in ('host_lock', 'profile_lock'))
++          and all(_hex(p[k]) for k in ('launcher_sha256','bootstrap_sha256','python_sha256',
++                                       'facts_sha256','fragment_sha256'))
++          and _tx_closed(row['unit_properties'], _BOUND_PROPERTIES)
++          and row['unit_properties']['User'] == row['unit_properties']['Group'] == g['account'],
++          'START_PROJECTION_UNBOUND')
++    for key in ('launcher', 'python', 'facts'):
++        path = _path(p[key])
++        _must(not _inside(path, grant.paths[0].parent), 'START_PRECLAIM_WRITABLE')
++        digest, info = _protected_read(path, deadline=grant.deadline, limit=_MAX_FILE, digest_only=True)
++        _must(digest == p[key + '_sha256'] and info.st_mode & stat.S_IROTH
++              and (key == 'facts' or info.st_mode & stat.S_IXOTH)
++              and all(parent.stat().st_mode & stat.S_IXOTH for parent in path.parents),
++              'START_PRECLAIM_DRIFT')
++    source, facts, environment = map(_path, (p['source'], p['facts'], p['environment']))
++    _must(facts.name == 'facts.json' and facts.parent.name == sha(os.fsencode(source))[:16]
++          and environment.name == 'venv' and re.fullmatch(r'gen-[0-9a-f]{32}', environment.parent.name)
++          and environment.parent.parent == facts.parent / 'environments', 'START_PM_GENERATION_UNBOUND')
++    with _protected_directory(environment), _protected_directory(source) as source_fd:
++        digest, _ = _protected_read(source / 'hermes_bootstrap.py',
++                                    deadline=grant.deadline, limit=_MAX_FILE, digest_only=True)
++        actual_source = inventory(source_fd, deadline=grant.deadline)
++    _must(all(directory.stat().st_mode & stat.S_IXOTH for parent in (source, environment)
++              for directory in (parent, *parent.parents))
++          and all(entry['mode'] & (5 if entry['kind'] == 'dir' else 4) ==
++                  (5 if entry['kind'] == 'dir' else 4) for entry in actual_source.values()),
++          'START_PRECLAIM_NOT_G_READABLE')
++    facts_raw, _ = _protected_read(facts, deadline=grant.deadline, limit=1024**2)
++    _must(sha(facts_raw) == p['facts_sha256'] and
++          strict(facts_raw)['packages']['venv']['environment'] == str(environment), 'START_PM_GENERATION_UNBOUND')
++    _must(digest == p['bootstrap_sha256'] and
++          sha(encoded(actual_source)) == layout['native_source_sha256'], 'START_PRECLAIM_DRIFT')
++    return p
++
++
++def _verify_layout_readback(grant, row, journal):
++    _must(_token(row['layout_op']) and _hex(row['layout_sha256']) and _hex(row['config_sha256']),
++          'START_LAYOUT_SHAPE')
++    raw = read_at(journal, 'layout-' + row['layout_op'] + '.json', deadline=grant.deadline)
++    _must(sha(raw) == row['layout_sha256'], 'START_LAYOUT_DRIFT')
++    layout = strict(raw)
++    home = grant.paths[0]
++    _must(layout['op'] == row['layout_op'] and layout['home'] == str(home)
++          and layout['instance'] == grant.policy['instance'] and layout['boot_id'] == grant.policy['boot_id'],
++          'START_LAYOUT_SCOPE')
++    with _protected_directory(home.parent.parent) as parent, _open_dir(parent, home.parent.name) as pfd:
++        _must(_object(os.fstat(pfd)) == layout['parent_identity'], 'START_LAYOUT_DRIFT')
++        hfd = os.open(home.name, _DIR, dir_fd=pfd)
++        try:
++            _same_mount(pfd, hfd)
++            _must(_object(os.fstat(hfd)) == _object(_named(pfd, home.name)) == layout['home_identity'],
++                  'START_LAYOUT_DRIFT')
++            # G owns its private runtime configuration. O binds the admitted
++            # preimage as data, and never invokes its loaders or site hooks.
++            info = _named(hfd, 'config.yaml')
++            _must(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
++                  and (info.st_uid, info.st_gid) == (grant.policy['uid'], grant.policy['gid'])
++                  and stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 1024**2,
++                  'START_CONFIG_CUSTODY')
++            with contextlib.closing(_FD(os.open('config.yaml', _FILE | _NOATIME, dir_fd=hfd))) as config:
++                _same_named(hfd, 'config.yaml', config.fd, info)
++                _same_mount(hfd, config.fd)
++                _no_extra_metadata(config.fd)
++                _must(sha(os.read(config.fd, info.st_size + 1)) == row['config_sha256'],
++                      'START_CONFIG_DRIFT')
++                _same_named(hfd, 'config.yaml', config.fd, info)
++            for name in ('gateway.pid', 'gateway_state.json'):
++                _must(_tx_named(hfd, name) is None, 'START_FOREIGN_OWNER')
++            state = os.open('state', _DIR, dir_fd=hfd)
++            try:
++                locks = os.open('locks', _DIR, dir_fd=state)
++                try:
++                    for partfd in (state, locks):
++                        _same_mount(hfd, partfd)
++                        info = os.fstat(partfd)
++                        _must((info.st_uid, info.st_gid) == (grant.policy['uid'], grant.policy['gid'])
++                              and stat.S_IMODE(info.st_mode) == 0o700, 'START_LAYOUT_DRIFT')
++                        _no_extra_metadata(partfd)
++                    _must(_tx_named(state, 'gateway.lifecycle.json') is None, 'START_FOREIGN_OWNER')
++                    _must(all(_tx_named(locks, name) is None for name in
++                              ('host-gateway.json', 'host-gateway.token')), 'START_FOREIGN_OWNER')
++                    for fd, name, key in ((hfd, 'gateway.lock', 'profile_lock'),
++                                          (locks, 'host-gateway.lock', 'host_lock')):
++                        info = _named(fd, name)
++                        with contextlib.closing(_FD(open_file_at(fd, name))) as pinned:
++                            _must((info.st_uid, info.st_gid, info.st_nlink) == (0,0,1)
++                                  and stat.S_IMODE(info.st_mode) in (0o444, 0o644)
++                                  and layout[key] == {'dev': info.st_dev, 'ino': info.st_ino}, 'START_LOCK_DRIFT')
++                            _same_named(fd, name, pinned.fd, info)
++                            try:
++                                fcntl.flock(pinned.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++                            except BlockingIOError:
++                                raise ReleaseError('START_FOREIGN_LOCK_HOLDER') from None
++                finally:
++                    os.close(locks)
++            finally:
++                os.close(state)
++        finally:
++            os.close(hfd)
++    return layout
++
++
++def _no_old_unit(props):
++    _must(props['ActiveState'] == 'inactive' and props['SubState'] == 'dead' and
++          props['MainPID'] == props['ControlPID'] == '0' and props['Job'] in ('', '0')
++          and props['ControlGroup'] in ('', _SYSTEM_CGROUP) and props['Result'] == 'success',
++          'START_OLD_UNIT_UNRESOLVED')
++    procs = Path('/sys/fs/cgroup' + _SYSTEM_CGROUP + '/cgroup.procs')
++    try:
++        _must(procs.read_bytes().strip() == b'', 'START_OLD_CGROUP_BUSY')
++    except FileNotFoundError:
++        pass
++
++
++def _manager_environment(grant, row):
++    raw = _run_client([_SYSTEMCTL, '--system', '--no-pager', '--no-ask-password', 'show-environment'],
++                      grant.deadline)
++    _must(sha(raw) == row['manager_environment_sha256'], 'SYSTEM_MANAGER_ENVIRONMENT_DRIFT')
++    for line in raw.decode('utf-8').splitlines():
++        key, sep, _ = line.partition('=')
++        _must(sep and key in _MANAGER_KEYS, 'SYSTEM_MANAGER_ENVIRONMENT_UNSUPPORTED')
++
++
++def _spawn_job(method):
++    # Start refuses conflicts. Separately admitted same-unit STOP can
++    # supersede our activation job, but a reply never proves cessation.
++    _must(method in ('StartUnit', 'StopUnit'), 'SYSTEM_REQUEST_UNSUPPORTED')
++    mode = 'fail' if method == 'StartUnit' else 'replace'
++    return subprocess.Popen(_bus_argv(method, 'ss', _SYSTEM_UNIT, mode), stdin=subprocess.DEVNULL,
++                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_CLIENT_ENV,
++                            cwd='/', close_fds=True)
++
++
++def _job_result(proc, grant):
++    try:
++        raw, err = proc.communicate(timeout=max(0.001, grant.deadline - time.monotonic()))
++    except BaseException:
++        # Only this exact client is ours. Its termination says nothing about
++        # a request already delivered to the manager.
++        proc.kill()
++        proc.wait(timeout=1)
++        raise
++    grant.check()
++    match = re.fullmatch(rb'o "/org/freedesktop/systemd1/job/([1-9][0-9]{0,14})"\n', raw)
++    _must(proc.returncode == 0 and not err and match, 'SYSTEM_JOB_RESPONSE_UNKNOWN')
++    return match[1].decode('ascii')
++
++
++def _start_dir(journal, boot, op, stack):
++    bfd = stack.enter_context(_open_dir(journal, boot))
++    qfd = stack.enter_context(_open_dir(bfd, op))
++    for fd in (bfd, qfd):
++        _private_ordinary(os.fstat(fd), directory=True)
++    return qfd
++
++
++def _root_start(grant):
++    r, g = grant.row, grant.policy
++    with contextlib.ExitStack() as stack:
++        jfd = stack.enter_context(_system_exclusive(grant))
++        _must(_token(r['stop_op']) and
++              _tx_named(jfd, f"grant-release-stop-{r['stop_op']}.json") is None, 'START_REVOKED')
++        layout = _verify_layout_readback(grant, r, jfd)
++        p = _projected_start(grant, r, layout)
++        qfd = _start_dir(jfd, g['boot_id'], r['op'], stack)
++        _must(not _children(qfd, 1), 'START_ATTEMPT_OCCUPIED')
++        _safe_unit_file(grant, r, p)
++        _manager_environment(grant, r)
++        _no_old_unit(_manager_read(grant, r))
++        _must(time.monotonic_ns() + _START_SECONDS * 10**9 < r['deadline_mono_ns'],
++              'START_INSUFFICIENT_ORIGINAL_TIME')
++        project_raw = encoded(p)
++        permit = encoded({'schema': _ROOT_SCHEMA, 'op': r['op'], 'boot_id': g['boot_id'],
++                          'projection_sha256': sha(project_raw), 'original_deadline_mono_ns': r['deadline_mono_ns'],
++                          'early_stop_grant_sha256': p['early_stop_grant_sha256']})
++        reserve = grant.reserve(jfd, permit_sha256=sha(permit), projection_sha256=sha(project_raw),
++                                fragment_sha256=p['fragment_sha256'], layout_sha256=r['layout_sha256'],
++                                manager_epoch=r['manager_epoch'], deadline_mono_ns=r['deadline_mono_ns'],
++                                early_stop_grant_sha256=p['early_stop_grant_sha256'])
++        write_once(qfd, 'start.projection', project_raw, deadline=grant.deadline)
++        write_once(qfd, 'start.permit', permit, deadline=grant.deadline)
++        info = _named(qfd, 'start.permit')
++        _must(_tx_named(qfd, 'start.consumed') is None, 'START_CONSUMED_COLLISION')
++        # Last possible-send record is before spawning. Even a spawn failure
++        # or crash before send never earns a retry on this grant.
++        _no_old_unit(_manager_read(grant, r))
++        write_once(qfd, 'dispatch.json', encoded({'reservation_sha256': reserve,
++                   'permit_id': _object(info), 'permit_sha256': sha(permit)}), deadline=grant.deadline)
++        grant.check()
++        proc = _spawn_job('StartUnit')
++    # Do not keep operator exclusion while accepting job reply/READY.
++    job = _job_result(proc, grant)
++    with contextlib.ExitStack() as stack:
++        jfd = stack.enter_context(_system_exclusive(grant))
++        qfd = _start_dir(jfd, g['boot_id'], r['op'], stack)
++        _must(_manager_epoch(grant) == r['manager_epoch'], 'SYSTEM_JOB_MANAGER_DRIFT')
++        write_once(qfd, 'start.job.json', encoded({'job': job, 'manager_epoch': r['manager_epoch'],
++                                                  'reservation_sha256': reserve}), deadline=grant.deadline)
++    return {'state': 'START_JOB_SUBMITTED', 'op': r['op'], 'job': job}
++
++
++def _original_start(jfd, start, grant):
++    raw = read_at(jfd, 'grant-release-start-' + start['op'] + '.json', deadline=grant.deadline)
++    record = strict(raw)
++    _must(record['grant_sha256'] == sha(encoded(start)) and record['op'] == start['op']
++          and record['phase'] == 'release-start' and record['boot_id'] == grant.policy['boot_id']
++          and record['manager_epoch'] == start['manager_epoch']
++          and record['projection_sha256'] == sha(encoded(start['projection'])), 'ORIGINAL_START_DRIFT')
++    return raw, record
++
++
++def _consumed(qfd, grant):
++    dispatch = strict(read_at(qfd, 'dispatch.json', deadline=grant.deadline))
++    _must(_tx_named(qfd, 'start.permit') is None, 'START_CONSUME_UNRESOLVED')
++    item = _named(qfd, 'start.consumed')
++    _must(_object(item) == dispatch['permit_id'] and item.st_nlink == 1 and
++          sha(read_at(qfd, 'start.consumed', deadline=grant.deadline)) == dispatch['permit_sha256'],
++          'START_CONSUME_UNRESOLVED')
++    _must(_version(_named(qfd, 'start.consumed')) == _version(item), 'START_CONSUME_UNRESOLVED')
++    return dispatch
++
++
++def _root_observe(grant):
++    start = _root_grant_row(grant.policy, 'release-start')
++    _must(grant.row['start_op'] == start['op'] and
++          time.monotonic_ns() < start['deadline_mono_ns'], 'START_OBSERVATION_EXPIRED')
++    with contextlib.ExitStack() as stack:
++        jfd = stack.enter_context(_protected_directory(grant.paths[2]))
++        qfd = _start_dir(jfd, grant.policy['boot_id'], start['op'], stack)
++        raw, reserved = _original_start(jfd, start, grant)
++        dispatch = _consumed(qfd, grant)
++        receipt = strict(read_at(qfd, 'start.job.json', deadline=grant.deadline))
++        _must(receipt['manager_epoch'] == start['manager_epoch'] and
++              receipt['reservation_sha256'] == dispatch['reservation_sha256'] == sha(raw) and
++              sha(read_at(qfd, 'start.projection', deadline=grant.deadline)) == reserved['projection_sha256'],
++              'START_JOB_DRIFT')
++        p = start['projection']
++        _safe_unit_file(grant, start, p)
++        props = _manager_read(grant, start)
++        _must(props['ActiveState'] == 'active' and props['SubState'] == 'running' and
++              _UINT.fullmatch(props['MainPID']) and int(props['MainPID']) > 0 and
++              props['ControlPID'] == '0' and props['Job'] in ('', '0') and
++              _BOOT_ID.fullmatch(props['InvocationID']) and props['InvocationID'] != '0' * 32 and
++              props['ControlGroup'] == _SYSTEM_CGROUP, 'START_ACTIVE_UNCONFIRMED')
++        pid = int(props['MainPID'])
++        birth = _manager_process(pid)
++        identity = Path(f'/proc/{pid}/status').read_text('ascii')
++        _must(f'Uid:\t{p["uid"]}\t{p["uid"]}\t{p["uid"]}\t{p["uid"]}' in identity.splitlines()
++              and f'Gid:\t{p["gid"]}\t{p["gid"]}\t{p["gid"]}\t{p["gid"]}' in identity.splitlines()
++              and Path(f'/proc/{pid}/cgroup').read_text('ascii').splitlines() == ['0::' + _SYSTEM_CGROUP]
++              and _manager_process(pid) == birth and _manager_read(grant, start) == props
++              and time.monotonic_ns() < start['deadline_mono_ns'], 'START_PROCESS_UNBOUND')
++        # Stock Type=notify reports running only after readiness notification,
++        # but the native product identify contract must also be verified.
++        return {'state': 'ACTIVE_NOT_READY', 'reason': 'NATIVE_IDENTIFY_UNBOUND', 'op': start['op'],
++                'main_pid': str(pid), 'invocation_id': props['InvocationID'], 'job': receipt['job']}
++
++
++def _root_stop(grant):
++    start = _root_grant_row(grant.policy, 'release-start')
++    _must(grant.row['start_op'] == start['op'] and start['stop_op'] == grant.row['op'],
++          'EARLY_STOP_SCOPE_DRIFT')
++    with contextlib.ExitStack() as stack:
++        jfd = stack.enter_context(_system_exclusive(grant))
++        qfd = _start_dir(jfd, grant.policy['boot_id'], start['op'], stack)
++        raw, reserved = _original_start(jfd, start, grant)
++        _must(reserved['early_stop_grant_sha256'] == sha(encoded(grant.row)), 'EARLY_STOP_SCOPE_DRIFT')
++        if _tx_named(qfd, 'dispatch.json') is None:
++            # This exact pre-send revoke is serialized with all publication
++            # and the possible-send record. Never delete C or a partial link.
++            _must(_tx_named(qfd, 'start.consumed') is None, 'EARLY_STOP_POSSIBLE_CONSUME')
++            info = _tx_named(qfd, 'start.permit')
++            if info is not None:
++                _must(sha(read_at(qfd, 'start.permit', deadline=grant.deadline)) ==
++                      reserved['permit_sha256'], 'EARLY_STOP_FOREIGN_PERMIT')
++            grant.reserve(jfd, original_start_op=start['op'], revoked_before_send=True)
++            if info is not None:
++                _must(_version(_named(qfd, 'start.permit')) == _version(info), 'EARLY_STOP_FOREIGN_PERMIT')
++                os.unlink('start.permit', dir_fd=qfd)
++                os.fsync(qfd)
++            _must(_tx_named(qfd, 'start.permit') is None, 'EARLY_STOP_REVOKE_UNCONFIRMED')
++            grant.check()
++            return {'state': 'START_REVOKED_BEFORE_SEND', 'op': grant.row['op']}
++        dispatch = strict(read_at(qfd, 'dispatch.json', deadline=grant.deadline))
++        _must(dispatch['reservation_sha256'] == sha(raw), 'EARLY_STOP_SCOPE_DRIFT')
++        _safe_unit_file(grant, start, start['projection'])
++        props = _manager_read(grant, start)
++        _must(props['ControlGroup'] in ('', _SYSTEM_CGROUP), 'EARLY_STOP_FOREIGN_UNIT')
++        reserve = grant.reserve(jfd, original_start_op=start['op'], manager_epoch=start['manager_epoch'])
++        grant.check()
++        proc = _spawn_job('StopUnit')  # No native planned-marker CLI.
++    job = _job_result(proc, grant)
++    with contextlib.ExitStack() as stack:
++        jfd = stack.enter_context(_system_exclusive(grant))
++        qfd = _start_dir(jfd, grant.policy['boot_id'], start['op'], stack)
++        _must(_manager_epoch(grant) == start['manager_epoch'], 'SYSTEM_JOB_MANAGER_DRIFT')
++        write_once(qfd, 'stop.job.json', encoded({'job': job, 'manager_epoch': start['manager_epoch'],
++                                                 'op': grant.row['op'], 'reservation_sha256': reserve}),
++                   deadline=grant.deadline)
++    return {'state': 'STOP_JOB_SUBMITTED_NOT_TERMINAL', 'op': grant.row['op'], 'job': job}
++
++
++def _root_cli(phase, input_path, deadline):
++    grant = _root_inputs(input_path, phase, deadline)
++    try:
++        if phase in ('release-add', 'release-install', 'release-layout'):
++            result = _root_file_phase(grant)
++        else:
++            result = {'release-start': _root_start, 'release-observe': _root_observe,
++                      'release-stop': _root_stop}[phase](grant)
++        return (2 if phase == 'release-observe' else 0), result
++    except (ReleaseError, OSError, subprocess.SubprocessError, KeyError, TypeError, RecursionError, ValueError) as exc:
++        # After any possible effect, only reconciliation in the original op
++        # may interpret persistent records. Nothing here consumes a new attempt.
++        return 2, {'state': 'HOLD_UNKNOWN' if grant.used else 'HOLD', 'phase': phase,
++                   'reason': exc.reason if isinstance(exc, ReleaseError) else 'ROOT_EFFECT_UNCONFIRMED',
++                   'op': grant.row['op']}
++
++
++
+ def cli(phase, input_path, *, started):
+     """One dispatcher; no credentials, admission issuance, or product execution."""
+     try:
+         _must(phase in _PHASES and 0 <= time.monotonic() - started < _FS_SECONDS, 'REQUEST_INVALID')
+-        if phase in ('release-add', 'release-install', 'release-update'):
++        if phase in _ROOT_PHASES and os.geteuid() == 0:
++            return _root_cli(phase, input_path, started + _FS_SECONDS)
++        if phase in _ROOT_PHASES or phase == 'release-update':
+             return 2, {'state': 'HOLD', 'phase': phase, 'reason': 'OFFLINE_ADMISSION_UNBOUND'}
+         path = _path(input_path)
+         parent = dirfd(path.parent)
+--- a/tests/test_friday_release.py
++++ b/tests/test_friday_release.py
+@@ -12,6 +12,7 @@
+ import stat
+ import subprocess
+ import sys
++import time
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -1540,3 +1541,859 @@
+     monkeypatch.setattr(release, '_J_AGG_LIMIT', per_record)
+     assert release.status_paths(home, store, journal, op)['state'] == 'HOLD_UNKNOWN'
+     assert _tree(home.parent.parent) == before
++
++def _root_policy(layout, *, login=2345):
++    incoming, store, journal, home = layout
++    return {'schema': release._ROOT_SCHEMA, 'issuer': _sha(b'external reviewed decision issuer'),
++            'operator': {'name': 'guest-admin', 'login_uid': login},
++            'machine_sha256': _sha(b'synthetic-machine\n'), 'boot_id': release._clock_boot(),
++            'instance': 'qualified-instance', 'account': 'dedicated-g',
++            'uid': 3456, 'gid': 3457, 'home': str(home), 'journal': str(journal),
++            'store': str(store), 'programs': {}, 'grants': {}}
++
++
++def _root_grant_fields(op, **fields):
++    now = time.monotonic_ns()
++    return {'op': op, 'request_sha256': _sha(release.encoded({'schema': release._ROOT_SCHEMA, 'op': op})),
++            'issuer': _sha(b'external reviewed decision issuer'), 'operator_login_uid': 2345,
++            'instance': 'qualified-instance', 'review_sha256': _sha(b'distinct accepted review'),
++            'decision_sha256': _sha(op.encode()), 'not_before_mono_ns': now - 10**9,
++            'deadline_mono_ns': now + 240 * 10**9, **fields}
++
++
++def _stub_qualification_custody(monkeypatch, policy):
++    from contextlib import contextmanager
++    import sys
++
++    @contextmanager
++    def protected(path):
++        fd = release.dirfd(path)
++        try:
++            yield fd
++        finally:
++            os.close(fd)
++
++    program_paths = {str(Path(release.__file__)), str(Path(release.__file__).with_name('friday_install.py')),
++                     sys.executable, *release._ROOT_TOOLS}
++    policy['programs'] = {p: _sha(p.encode()) for p in program_paths}
++
++    def read(path, **kw):
++        path = str(path)
++        if path in program_paths:
++            return policy['programs'][path], os.stat('/proc/self/exe')
++        if path == str(release._ROOT_AUTHORITY):
++            return release.encoded(policy), None
++        if path == '/etc/machine-id':
++            return b'synthetic-machine\n', None
++        if path == '/etc/passwd':
++            return b'guest-admin:x:2345:2345::/home/admin:/bin/sh\ndedicated-g:x:3456:3457::/nonexistent:/usr/sbin/nologin\n', None
++        if path == '/etc/group':
++            return b'guest-admin:x:2345:\ndedicated-g:x:3457:\n', None
++        return Path(path).read_bytes(), Path(path).stat()
++
++    monkeypatch.setattr(release, '_protected_directory', protected)
++    monkeypatch.setattr(release, '_root_principal', lambda: 2345)
++    monkeypatch.setattr(release, '_protected_read', read)
++
++
++def test_scoped_real_admission_adds_then_places_without_fixture_callback(layout, monkeypatch):
++    incoming, store, journal, home = layout
++    artifact, pins = _artifact(incoming, 'reviewed', 'scoped-abc', 'approved')
++    policy = _root_policy(layout)
++    add = _root_grant_fields('add-once', incoming=str(incoming), name=artifact.name, release_id=pins[0],
++                             manifest_sha256=pins[1], admission_sha256=pins[2])
++    policy['grants']['release-add'] = add
++    _stub_qualification_custody(monkeypatch, policy)
++    add_input = _write_json(incoming / 'add-input', {'schema': release._ROOT_SCHEMA, 'op': add['op']})
++    monkeypatch.setattr(release, '_expect', lambda *args: pytest.fail('real root lane must not use fixture approval'))
++    old_store = _tree(store)
++    old_journal = _tree(journal)
++    policy['operator']['login_uid'] = 5678
++    with pytest.raises(release.ReleaseError, match='ROOT_ACCOUNTS_UNBOUND'):
++        release._root_cli('release-add', add_input, time.monotonic() + 30)
++    assert _tree(store) == old_store and _tree(journal) == old_journal
++    policy['operator']['login_uid'] = 2345
++    add['issuer'] = _sha(b'unapproved issuer')
++    with pytest.raises(release.ReleaseError, match='ROOT_PHASE_GRANT_SHAPE'):
++        release._root_cli('release-add', add_input, time.monotonic() + 30)
++    assert _tree(store) == old_store and _tree(journal) == old_journal
++    add['issuer'] = policy['issuer']
++    add_input.write_bytes(add_input.read_bytes() + b' ')
++    with pytest.raises(release.ReleaseError, match='ROOT_REQUEST_UNBOUND'):
++        release._root_cli('release-add', add_input, time.monotonic() + 30)
++    assert _tree(store) == old_store and _tree(journal) == old_journal
++    add_input.write_bytes(add_input.read_bytes().strip())
++    assert release._root_cli('release-add', add_input, time.monotonic() + 30)[0] == 0
++    with _hold(layout) as lease:
++        request = _request(lease, pins, op='place-once')
++    request['instance'] = policy['instance']
++    roles = sorted(['hermes-agent', release._ROLE_SOURCE, f'plugins/{PLUGIN}'])
++    place = _root_grant_fields('place-once', request=request, roles=roles, add_op=add['op'])
++    policy['grants']['release-install'] = place
++    place_input = _write_json(incoming / 'place-input', {'schema': release._ROOT_SCHEMA, 'op': place['op']})
++    code, terminal = release._root_cli('release-install', place_input, time.monotonic() + 30)
++    assert code == 0 and terminal['state'] == 'FILE_COMMITTED'
++    operation = _operation(journal, place['op'])
++    original = _tree(operation)
++    assert not _journal(journal, place['op'])[0]['details']['fixture_only']
++    assert release.status_paths(home, store, journal, place['op']) == terminal
++    layout_grant = _root_grant_fields('layout-once', file_op=place['op'],
++                                      receipt_sha256=terminal['receipt_sha256'],
++                                      seal_sha256=terminal['seal_sha256'],
++                                      inventory_sha256=_sha(b'changed readback'))
++    policy['grants']['release-layout'] = layout_grant
++    layout_input = _write_json(incoming / 'layout-input', {'schema': release._ROOT_SCHEMA, 'op': layout_grant['op']})
++    assert release._root_cli('release-layout', layout_input, time.monotonic() + 30)[1]['reason'] == 'LAYOUT_FILE_UNBOUND'
++    assert not (journal / 'grant-release-layout-layout-once.json').exists()
++    assert release._root_cli('release-install', place_input, time.monotonic() + 30)[0] == 2
++    assert _tree(operation) == original
++    assert release._root_cli('release-add', add_input, time.monotonic() + 30)[0] == 2
++    assert (journal / 'grant-release-add-add-once.json').is_file()
++    assert (journal / 'grant-release-install-place-once.json').is_file()
++
++
++def test_scoped_job_lost_after_possible_consume_is_not_replayed(layout, monkeypatch):
++    incoming, _, journal, home = layout
++    policy = _root_policy(layout)
++    stop = _root_grant_fields('stop-once', start_op='start-once',
++                              deadline_mono_ns=time.monotonic_ns() + 450 * 10**9)
++    start = _root_grant_fields('start-once', layout_op='layout-closed', layout_sha256=_sha(b'layout'),
++                               config_sha256=_sha(b'config'),
++                               projection={'fragment_sha256': _sha(b'mocked exact unit')}, stop_op=stop['op'],
++                               manager_epoch='mocked-manager', manager_environment_sha256=_sha(b'locale'),
++                               unit_properties={})
++    start['projection'].update(early_stop_grant_sha256=_sha(release.encoded(stop)))
++    policy['grants'].update({'release-start': start, 'release-stop': stop})
++    _stub_qualification_custody(monkeypatch, policy)
++    q = _mkdir(_mkdir(journal / policy['boot_id']) / start['op'])
++    start_input = _write_json(incoming / 'start-input', {'schema': release._ROOT_SCHEMA, 'op': start['op']})
++    stop_input = _write_json(incoming / 'stop-input', {'schema': release._ROOT_SCHEMA, 'op': stop['op']})
++    monkeypatch.setattr(release, '_verify_layout_readback', lambda *args: {})
++    monkeypatch.setattr(release, '_projected_start', lambda grant, row, layout: row['projection'])
++    monkeypatch.setattr(release, '_safe_unit_file', lambda *args: None)
++    monkeypatch.setattr(release, '_manager_environment', lambda *args: None)
++    monkeypatch.setattr(release, '_manager_epoch', lambda *args: 'mocked-manager')
++    monkeypatch.setattr(release, '_manager_read', lambda *args: {
++        'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0',
++        'ControlPID': '0', 'Job': '', 'ControlGroup': '', 'Result': 'success'})
++    calls = []
++
++    def launch(method):
++        # The mocked external boundary can consume only after the fsynced
++        # reservation, exact projection and possible-send identity exist.
++        _assert_exclusive(journal / 'admission.lock')
++        calls.append(method)
++        if method == 'StartUnit':
++            assert (journal / 'grant-release-start-start-once.json').is_file()
++            assert (q / 'start.projection').is_file() and (q / 'dispatch.json').is_file()
++            os.link(q / 'start.permit', q / 'start.consumed')
++            (q / 'start.permit').unlink()
++        return method
++
++    def reply(method, grant):
++        # Early STOP's lock is already available while the start client reply
++        # is ambiguous. Its separate decision grants neither replay nor clean.
++        fd = os.open(journal / 'admission.lock', os.O_RDONLY)
++        try:
++            _FLOCK(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        finally:
++            os.close(fd)
++        if method == 'StartUnit':
++            raise release.ReleaseError('SYSTEM_JOB_RESPONSE_UNKNOWN')
++        return '45'
++
++    monkeypatch.setattr(release, '_spawn_job', launch)
++    monkeypatch.setattr(release, '_job_result', reply)
++    code, result = release._root_cli('release-start', start_input, time.monotonic() + 30)
++    assert code == 2 and result['state'] == 'HOLD_UNKNOWN'
++    raw = (q / 'start.consumed').read_bytes()
++    assert not (q / 'start.permit').exists()
++    assert not (q / 'start.job.json').exists()
++    assert release._root_cli('release-start', start_input, time.monotonic() + 30)[0] == 2
++    assert release._root_cli('release-stop', stop_input, time.monotonic() + 30) == (
++        0, {'state': 'STOP_JOB_SUBMITTED_NOT_TERMINAL', 'op': stop['op'], 'job': '45'})
++    assert release._root_cli('release-stop', stop_input, time.monotonic() + 30)[0] == 2
++    monkeypatch.setattr(release, '_clock_boot', lambda: 'a' * 32)
++    with pytest.raises(release.ReleaseError, match='ROOT_SUBJECT_UNBOUND'):
++        release._root_cli('release-start', start_input, time.monotonic() + 30)
++    assert calls == ['StartUnit', 'StopUnit'] and (q / 'start.consumed').read_bytes() == raw
++
++def _payload_file_pin(path):
++    raw = path.read_bytes()
++    return {'path': str(path), 'sha256': _sha(raw), 'mode': stat.S_IMODE(path.stat().st_mode),
++            'size': len(raw)}
++
++
++def _payload_tree_pin(path):
++    entries = []
++    for member in sorted(path.rglob('*')):
++        mode = stat.S_IMODE(member.stat().st_mode)
++        row = {'path': member.relative_to(path).as_posix(), 'mode': mode}
++        if member.is_dir():
++            row['kind'] = 'dir'
++        else:
++            raw = member.read_bytes()
++            row.update(kind='file', size=len(raw), sha256=_sha(raw))
++        entries.append(row)
++    entries.sort(key=lambda row: row['path'])
++    wire = json.dumps({'domain': 'friday.product.payload-input-tree.v1', 'entries': entries},
++                      sort_keys=True, ensure_ascii=True, separators=(',', ':'), allow_nan=False).encode('ascii')
++    return {'path': str(path), 'mode': stat.S_IMODE(path.stat().st_mode),
++            'inventory_sha256': _sha(wire)}
++
++
++def test_payload_assembly_input_tree_fixed_wire_vector():
++    rows = {
++        'empty': {'kind': 'dir', 'mode': 0o700},
++        'z.txt': {'kind': 'file', 'mode': 0o600, 'size': 3, 'sha256': _sha(b'abc')},
++    }
++    wire = (b'{"domain":"friday.product.payload-input-tree.v1","entries":['
++            b'{"kind":"dir","mode":448,"path":"empty"},'
++            b'{"kind":"file","mode":384,"path":"z.txt",'
++            b'"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":3}]}')
++    assert len(wire) == 229
++    assert _sha(wire) == '2414cb40ed5609874ce3c9b46be90178449d17669230d5160b4d7f079d07f268'
++    assert release.encoded({'domain': 'friday.product.payload-input-tree.v1',
++                            'entries': release._payload_entries(rows)}) == wire
++    assert release._payload_inventory_sha256(rows, release._PAYLOAD_INPUT_TREE_DOMAIN) == _sha(wire)
++
++
++@pytest.fixture
++def payload_inputs(tmp_path):
++    root = _mkdir(tmp_path / 'payload-fixture')
++    inputs = _mkdir(root / 'inputs')
++    native = _mkdir(inputs / 'native')
++    _mkdir(native / 'empty-fixture-dir')
++    _write(native / 'native.txt', b'fixture native bytes')
++    _write_json(native / 'install-stamp.json', {
++        'fixture': 'actual-build-time-stamp', 'identity': 'fixture-native-candidate'})
++    plugin = _mkdir(inputs / 'plugin')
++    _write(plugin / 'plugin.txt', b'fixture plugin bytes')
++    _write_json(plugin / 'plugin.json', {'fixture': 'accepted-plugin-input'})
++    parent_receipt = _write_json(inputs / 'native-parent.json', {
++        'fixture': 'native-parent-receipt', 'identity': 'fixture-native-parent'})
++    candidate_receipt = _write_json(inputs / 'native-candidate.json', {
++        'fixture': 'native-candidate-receipt', 'identity': 'fixture-native-candidate'})
++    project = _write_json(inputs / 'project.json', {
++        'fixture': 'accepted-project-map', 'plugin.txt': _sha(b'fixture plugin bytes')})
++    runtime_lock = _write_json(inputs / 'runtime-lock.json', {
++        'fixture': 'issued-runtime-lock', 'runtime': 'fixture-runtime'})
++    source_receipt = _write_json(inputs / 'source.json', {
++        'fixture': 'issued-source-receipt', 'status': 'SOURCE_COMPOSED_NOT_RUNTIME_ACCEPTED'})
++    data_format = _write_json(inputs / 'data-format.json', {
++        'fixture': 'issued-data-format', 'generation': 'fixture-generation'})
++    release_id = 'fixture-payload-r01'
++    descriptor = {
++        'schema': 'friday.product.payload-assembly-input.v1',
++        'release': {
++            'release_id': release_id,
++            'allocation': {
++                'kind': 'friday.product.release-allocation.v1', 'product': 'friday',
++                'release_id': release_id, 'allocator': 'pytest-fixture-allocator'},
++        },
++        'source': {
++            'commit': hashlib.sha1(b'fixture payload source commit').hexdigest(),
++            'tree': hashlib.sha1(b'fixture payload source tree').hexdigest(),
++            'variant': 'fixture-source424-input',
++        },
++        'native': {
++            'tree': _payload_tree_pin(native),
++            'parent_receipt': _payload_file_pin(parent_receipt),
++            'candidate_receipt': _payload_file_pin(candidate_receipt),
++        },
++        'plugin': _payload_tree_pin(plugin),
++        'members': {
++            'project': _payload_file_pin(project),
++            'runtime_lock': _payload_file_pin(runtime_lock),
++            'stamp': _payload_file_pin(native / 'install-stamp.json'),
++            'source_receipt': _payload_file_pin(source_receipt),
++            'data_format': _payload_file_pin(data_format),
++        },
++    }
++    return descriptor, _mkdir(root / 'output'), _mkdir(root / 'staging')
++
++
++def _payload_full_inventory(payload):
++    entries = _inventory(payload)
++    for name in ('MANIFEST.json', 'ADMISSION.json'):
++        raw = (payload / name).read_bytes()
++        entries.append({'path': name, 'kind': 'file', 'mode': stat.S_IMODE((payload / name).stat().st_mode),
++                        'size': len(raw), 'sha256': _sha(raw)})
++    return sorted(entries, key=lambda row: row['path'])
++
++
++def test_payload_assembly_exact_output_manifest_receipt_and_no_authority(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    result = release.assemble_payload(descriptor, output, staging)
++    payload = Path(result['payload_path'])
++    release_id = descriptor['release']['release_id']
++    assert payload == output / release_id
++    assert Path(result['receipt_path']) == output / f'{release_id}.build-payload-receipt.json'
++    assert Path(result['receipt_path']).parent == output and payload not in Path(result['receipt_path']).parents
++    assert list(staging.iterdir()) == []
++    assert not (payload / 'metadata/compatibility.json').exists()
++    assert not (payload / 'project.json').exists()
++    assert not (payload / 'runtime-lock.json').exists()
++    assert not (payload / 'data-format.json').exists()
++
++    expected_paths = {
++        'hermes-agent', 'hermes-agent/empty-fixture-dir', 'hermes-agent/native.txt',
++        'hermes-agent/install-stamp.json', 'hermes-agent.source.json',
++        'plugins', 'plugins/friday_rework', 'plugins/friday_rework/plugin.txt',
++        'plugins/friday_rework/plugin.json', 'metadata', 'metadata/native-receipt.json',
++        'metadata/project.json', 'metadata/runtime-lock.json', 'metadata/data-format.json',
++    }
++    assert {row['path'] for row in _inventory(payload)} == expected_paths
++    native = Path(descriptor['native']['tree']['path'])
++    plugin = Path(descriptor['plugin']['path'])
++    for source, prefix in ((native, 'hermes-agent'), (plugin, 'plugins/friday_rework')):
++        for member in source.rglob('*'):
++            target = payload / prefix / member.relative_to(source)
++            assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(member.stat().st_mode)
++            if member.is_file():
++                assert target.read_bytes() == member.read_bytes()
++    for role, relative in (('project', 'metadata/project.json'),
++                           ('runtime_lock', 'metadata/runtime-lock.json'),
++                           ('data_format', 'metadata/data-format.json'),
++                           ('source_receipt', 'hermes-agent.source.json')):
++        output_member = payload / relative
++        assert output_member.read_bytes() == Path(descriptor['members'][role]['path']).read_bytes()
++        assert stat.S_IMODE(output_member.stat().st_mode) == descriptor['members'][role]['mode']
++    native_receipt = payload / 'metadata/native-receipt.json'
++    assert native_receipt.read_bytes() == Path(descriptor['native']['candidate_receipt']['path']).read_bytes()
++    assert stat.S_IMODE(native_receipt.stat().st_mode) == descriptor['native']['candidate_receipt']['mode']
++
++    manifest_raw = (payload / 'MANIFEST.json').read_bytes()
++    admission_raw = (payload / 'ADMISSION.json').read_bytes()
++    manifest = json.loads(manifest_raw)
++    assert result['manifest_sha256'] == _sha(manifest_raw)
++    assert result['admission_sha256'] == _sha(admission_raw)
++    assert manifest['managed_plugins'] == ['friday_rework']
++    assert manifest['provenance']['compatibility_sha256'] is None
++    assert manifest['provenance']['declaration_sha256'] == descriptor['members']['data_format']['sha256']
++    assert manifest['entries'] == _inventory(payload)
++    output_fd = release.dirfd(output)
++    try:
++        assert release.verify_artifact(output_fd, release_id, release_id, result['manifest_sha256'],
++                                       result['admission_sha256']) == manifest
++    finally:
++        os.close(output_fd)
++
++    payload_domain = {'domain': 'friday.product.release-payload-tree.v1', 'entries': _inventory(payload)}
++    payload_wire = json.dumps(payload_domain, sort_keys=True, ensure_ascii=True,
++                              separators=(',', ':'), allow_nan=False).encode('ascii')
++    assert result['release_payload_tree_sha256'] == _sha(payload_wire)
++    assert result['release_payload_tree_sha256'] not in (result['manifest_sha256'], result['admission_sha256'])
++    receipt_raw = Path(result['receipt_path']).read_bytes()
++    receipt = json.loads(receipt_raw)
++    assert result['receipt_sha256'] == _sha(receipt_raw)
++    assert set(receipt) == {
++        'schema', 'status', 'input', 'input_sha256', 'assembler', 'runtime', 'stages',
++        'release_payload_tree_sha256', 'manifest_sha256', 'admission_sha256', 'output',
++        'readback', 'success', 'candidate_only', 'independent_review_required'}
++    assert receipt['schema'] == 'friday.product.build-payload-receipt.v1'
++    assert receipt['status'] == 'ASSEMBLED_UNREVIEWED'
++    assert receipt['input'] == descriptor
++    assert receipt['input_sha256'] == _sha(release.encoded(descriptor))
++    assert receipt['assembler'] == {
++        'path': str(Path(release.__file__)),
++        'current_path_sha256': _sha(Path(release.__file__).read_bytes()),
++        'identity_scope': 'CURRENT_PATH_OBSERVATION_NOT_EXACT_LOADED_BYTES'}
++    assert receipt['runtime'] == {'python_version': sys.version}
++    assert receipt['stages'] == [
++        'inputs_verified', 'native_copied', 'plugin_copied', 'members_written',
++        'payload_digest_computed', 'envelopes_written', 'staging_verified',
++        'payload_published', 'published_payload_verified']
++    assert receipt['release_payload_tree_sha256'] == result['release_payload_tree_sha256']
++    assert receipt['manifest_sha256'] == result['manifest_sha256']
++    assert receipt['admission_sha256'] == result['admission_sha256']
++    full_entries = _payload_full_inventory(payload)
++    assert receipt['output'] == {
++        'path': str(payload), 'entries': full_entries,
++        'inventory_sha256': _sha(release.encoded({
++            'domain': 'friday.product.payload-output-tree.v1', 'entries': full_entries}))}
++    assert receipt['readback'] == {'manifest': True, 'admission': True,
++                                   'staging_payload': True, 'published_payload': True}
++    assert receipt['success'] is True and receipt['candidate_only'] is True
++    assert receipt['independent_review_required'] is True
++    assert not {'grant', 'grants', 'authority', 'installed', 'launcher_ready', 'pm_ready'} & receipt.keys()
++
++
++def test_payload_assembly_is_deterministic_with_distinct_envelopes_and_never_replaces_roots(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    first = release.assemble_payload(descriptor, output, staging)
++    second_descriptor = copy.deepcopy(descriptor)
++    second_descriptor['release']['release_id'] = 'fixture-payload-r02'
++    second_descriptor['release']['allocation'].update(
++        release_id='fixture-payload-r02', allocator='pytest-fixture-allocator-two')
++    second_output = _mkdir(output.parent / 'second-output')
++    second_staging = _mkdir(output.parent / 'second-staging')
++    second = release.assemble_payload(second_descriptor, second_output, second_staging)
++    assert first['release_id'] != second['release_id']
++    assert first['release_payload_tree_sha256'] == second['release_payload_tree_sha256']
++    assert first['manifest_sha256'] != second['manifest_sha256']
++    assert first['admission_sha256'] != second['admission_sha256']
++    first_payload = Path(first['payload_path'])
++    second_payload = Path(second['payload_path'])
++    assert _inventory(first_payload) == _inventory(second_payload)
++    assert (first_payload / 'MANIFEST.json').read_bytes() != (second_payload / 'MANIFEST.json').read_bytes()
++    assert (first_payload / 'ADMISSION.json').read_bytes() != (second_payload / 'ADMISSION.json').read_bytes()
++    before = (_tree(second_output), _tree(second_staging))
++    with pytest.raises(release.ReleaseError, match='output_not_empty'):
++        release.assemble_payload(second_descriptor, second_output, second_staging)
++    assert (_tree(second_output), _tree(second_staging)) == before
++
++
++@pytest.mark.parametrize('role', ('native', 'plugin', 'native_parent', 'native_candidate',
++                                  'project', 'runtime_lock', 'stamp', 'source_receipt', 'data_format'))
++def test_payload_assembly_rejects_source_and_input_mismatch(payload_inputs, role):
++    descriptor, output, staging = payload_inputs
++    if role == 'native':
++        victim = Path(descriptor['native']['tree']['path']) / 'native.txt'
++    elif role == 'plugin':
++        victim = Path(descriptor['plugin']['path']) / 'plugin.txt'
++    elif role == 'native_parent':
++        victim = Path(descriptor['native']['parent_receipt']['path'])
++    elif role == 'native_candidate':
++        victim = Path(descriptor['native']['candidate_receipt']['path'])
++    else:
++        victim = Path(descriptor['members'][role]['path'])
++    raw = victim.read_bytes()
++    _write(victim, bytes([raw[0] ^ 1]) + raw[1:])
++    with pytest.raises(release.ReleaseError, match='payload_input_mismatch'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('mutation', ('extra_root', 'missing_member', 'extra_member',
++                                      'missing_candidate', 'allocation_mismatch'))
++def test_payload_assembly_rejects_extra_missing_roles_and_unbound_identity(payload_inputs, mutation):
++    descriptor, output, staging = copy.deepcopy(payload_inputs[0]), payload_inputs[1], payload_inputs[2]
++    if mutation == 'extra_root':
++        descriptor['grant'] = 'fixture-forbidden-grant'
++    elif mutation == 'missing_member':
++        del descriptor['members']['runtime_lock']
++    elif mutation == 'extra_member':
++        descriptor['members']['compatibility'] = copy.deepcopy(descriptor['members']['project'])
++    elif mutation == 'missing_candidate':
++        del descriptor['native']['candidate_receipt']
++    else:
++        descriptor['release']['allocation']['release_id'] = 'fixture-other-release'
++    with pytest.raises(release.ReleaseError):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++def test_payload_assembly_requires_the_actual_native_build_stamp(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    native = Path(descriptor['native']['tree']['path'])
++    (native / 'install-stamp.json').unlink()
++    descriptor['native']['tree'] = _payload_tree_pin(native)
++    with pytest.raises(release.ReleaseError, match='payload_missing_stamp'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize(('role', 'kind'), (('native', 'symlink'), ('native', 'hardlink'),
++                                            ('project', 'symlink'), ('project', 'hardlink')))
++def test_payload_assembly_rejects_symlinks_and_hardlinks(payload_inputs, role, kind):
++    descriptor, output, staging = payload_inputs
++    if role == 'native':
++        victim = Path(descriptor['native']['tree']['path']) / 'native.txt'
++    else:
++        victim = Path(descriptor['members']['project']['path'])
++    outside_trees = Path(descriptor['members']['project']['path']).parent
++    external = _write(outside_trees / f'external-{role}-{kind}.txt', victim.read_bytes())
++    victim.unlink()
++    if kind == 'symlink':
++        victim.symlink_to(external)
++    else:
++        try:
++            os.link(external, victim)
++        except OSError as exc:
++            pytest.skip(f'hardlinks unavailable on this fixture filesystem: {exc.errno}')
++    with pytest.raises(release.ReleaseError, match='unsafe_regular_file'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('role', ('file', 'tree', 'native_member'))
++def test_payload_assembly_rejects_wrong_modes(payload_inputs, role):
++    descriptor, output, staging = payload_inputs
++    if role == 'file':
++        Path(descriptor['members']['project']['path']).chmod(0o640)
++    elif role == 'tree':
++        Path(descriptor['native']['tree']['path']).chmod(0o750)
++    else:
++        (Path(descriptor['native']['tree']['path']) / 'native.txt').chmod(0o640)
++    with pytest.raises(release.ReleaseError, match='payload_input_mismatch'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('overlap', ('same_root', 'native_output'))
++def test_payload_assembly_rejects_overlapping_roots(payload_inputs, overlap):
++    descriptor, output, staging = payload_inputs
++    if overlap == 'same_root':
++        staging = output
++    else:
++        native = Path(descriptor['native']['tree']['path'])
++        output = _mkdir(native / 'payload-output')
++        descriptor['native']['tree'] = _payload_tree_pin(native)
++    with pytest.raises(release.ReleaseError, match='overlapping_roots'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == []
++
++
++def test_payload_assembly_refuses_late_write_without_cleanup_or_replay(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    original = release._verify_fd
++    injected = []
++
++    def verify_then_inject(*args, **kwargs):
++        verified = original(*args, **kwargs)
++        if not injected:
++            stage = staging / ('.payload-' + descriptor['release']['release_id'])
++            injected.append(_write(stage / 'late-foreign.json', b'late fixture write'))
++        return verified
++
++    monkeypatch.setattr(release, '_verify_fd', verify_then_inject)
++    with pytest.raises(release.ReleaseError, match='payload_late_write'):
++        release.assemble_payload(descriptor, output, staging)
++    assert len(injected) == 1 and injected[0].read_bytes() == b'late fixture write'
++    assert list(output.iterdir()) == []
++    unresolved = _tree(staging)
++    with pytest.raises(release.ReleaseError, match='stage_not_empty'):
++        release.assemble_payload(descriptor, output, staging)
++    assert _tree(staging) == unresolved and list(output.iterdir()) == []
++
++
++def test_payload_assembly_honors_deadline_before_any_write(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=0)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('root_name', ('output', 'staging'))
++def test_payload_assembly_rechecks_root_rosters_before_publication(payload_inputs, monkeypatch, root_name):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    target = output if root_name == 'output' else staging
++    original = release._pin_directory
++    injected = []
++
++    def pin_then_inject(path, fd):
++        original(path, fd)
++        if Path(path) == target and not injected:
++            injected.append(_write(target / 'foreign-root-drift.json', b'fixture root drift'))
++
++    monkeypatch.setattr(release, '_pin_directory', pin_then_inject)
++    reason = 'output_not_empty' if root_name == 'output' else 'payload_publish_preimage'
++    with pytest.raises(release.ReleaseError, match=reason):
++        release.assemble_payload(descriptor, output, staging)
++    assert len(injected) == 1 and injected[0].read_bytes() == b'fixture root drift'
++    assert not (output / release_id).exists()
++    assert (staging / ('.payload-' + release_id)).is_dir()
++
++
++@pytest.mark.parametrize('target', ('payload', 'receipt'))
++def test_payload_assembly_final_named_identity_must_match_held_objects(payload_inputs, monkeypatch, target):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    receipt_name = release_id + '.build-payload-receipt.json'
++    if target == 'payload':
++        original = release.open_dir_at
++        replaced = []
++
++        def replace_named_payload(parent, name):
++            if name == release_id and not replaced:
++                os.rename(output / release_id, output / 'moved-original-payload')
++                _mkdir(output / release_id)
++                replaced.append(True)
++            return original(parent, name)
++
++        monkeypatch.setattr(release, 'open_dir_at', replace_named_payload)
++    else:
++        original = release.open_file_at
++        opens = []
++
++        def replace_named_receipt(parent, name):
++            if name == receipt_name:
++                opens.append(name)
++                if len(opens) == 3:
++                    replacement = _write(output / 'same-bytes-replacement', (output / receipt_name).read_bytes())
++                    os.replace(replacement, output / receipt_name)
++            return original(parent, name)
++
++        monkeypatch.setattr(release, 'open_file_at', replace_named_receipt)
++    with pytest.raises(release.ReleaseError, match='payload_final_identity'):
++        release.assemble_payload(descriptor, output, staging)
++    assert (output / release_id).exists() and (output / receipt_name).is_file()
++    assert list(staging.iterdir()) == []
++
++
++def test_payload_assembly_final_joint_roster_covers_receipt_readback(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    receipt = output / (release_id + '.build-payload-receipt.json')
++    original = release._stream
++    injected = []
++
++    def stream_then_inject(fd, *args, **kwargs):
++        result = original(fd, *args, **kwargs)
++        if not injected and receipt.exists() and os.fstat(fd).st_ino == receipt.stat().st_ino:
++            injected.append(_write(output / 'late-output-foreign.json', b'late output root drift'))
++        return result
++
++    monkeypatch.setattr(release, '_stream', stream_then_inject)
++    with pytest.raises(release.ReleaseError, match='payload_final_roster'):
++        release.assemble_payload(descriptor, output, staging)
++    assert len(injected) == 1 and injected[0].read_bytes() == b'late output root drift'
++    assert (output / release_id).is_dir() and receipt.is_file()
++    assert list(staging.iterdir()) == []
++
++
++def test_payload_assembly_validates_complete_receipt_size_before_placement(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    original = release.encoded
++    original_rename = release.rename_new
++    renames = []
++
++    def oversized_receipt(value):
++        if type(value) is dict and value.get('schema') == release._PAYLOAD_RECEIPT_SCHEMA:
++            return b'x' * (release.MAX_JSON + 1)
++        return original(value)
++
++    def track_publication(src_fd, src, dst_fd, dst):
++        if src == '.payload-' + descriptor['release']['release_id'] and dst == descriptor['release']['release_id']:
++            renames.append((src, dst))
++        return original_rename(src_fd, src, dst_fd, dst)
++
++    monkeypatch.setattr(release, 'encoded', oversized_receipt)
++    monkeypatch.setattr(release, 'rename_new', track_publication)
++    with pytest.raises(release.ReleaseError, match='payload_receipt_size'):
++        release.assemble_payload(descriptor, output, staging)
++    assert not renames and list(output.iterdir()) == []
++    assert (staging / ('.payload-' + descriptor['release']['release_id'])).is_dir()
++
++
++def test_payload_assembly_deadline_precedes_first_staging_mutation(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    original = release._payload_assembler_path_observation
++
++    def expire_after_source_observation(deadline):
++        result = original(deadline)
++        clock[0] = 106.0
++        return result
++
++    monkeypatch.setattr(release, '_payload_assembler_path_observation', expire_after_source_observation)
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++def test_payload_assembly_deadline_precedes_publication(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    original = release._pin_directory
++
++    def expire_after_staging_pin(path, fd):
++        original(path, fd)
++        if Path(path) == staging:
++            clock[0] = 106.0
++
++    monkeypatch.setattr(release, '_pin_directory', expire_after_staging_pin)
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert list(output.iterdir()) == []
++    assert (staging / ('.payload-' + descriptor['release']['release_id'])).is_dir()
++
++
++def test_payload_assembly_deadline_after_publication_preserves_partial_effect(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    original = release.rename_new
++
++    def expire_after_rename(src_fd, src, dst_fd, dst):
++        result = original(src_fd, src, dst_fd, dst)
++        if src == '.payload-' + descriptor['release']['release_id'] and dst == descriptor['release']['release_id']:
++            clock[0] = 106.0
++        return result
++
++    monkeypatch.setattr(release, 'rename_new', expire_after_rename)
++    release_id = descriptor['release']['release_id']
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert (output / release_id).is_dir() and list(staging.iterdir()) == []
++    assert not (output / (release_id + '.build-payload-receipt.json')).exists()
++    partial = (_tree(output), _tree(staging))
++    clock[0] = 100.0
++    with pytest.raises(release.ReleaseError, match='output_not_empty'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert (_tree(output), _tree(staging)) == partial
++
++
++def test_payload_assembly_deadline_after_final_readback_prevents_success(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    release_id = descriptor['release']['release_id']
++    receipt_name = release_id + '.build-payload-receipt.json'
++    receipt = output / receipt_name
++    original = release._stream
++    receipt_reads = []
++
++    def expire_after_final_named_receipt_readback(fd, *args, **kwargs):
++        result = original(fd, *args, **kwargs)
++        if receipt.exists() and os.fstat(fd).st_ino == receipt.stat().st_ino:
++            receipt_reads.append(fd)
++            if len(receipt_reads) == 3:
++                clock[0] = 106.0
++        return result
++
++    monkeypatch.setattr(release, '_stream', expire_after_final_named_receipt_readback)
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert len(receipt_reads) == 3
++    assert (output / release_id).is_dir() and (output / receipt_name).is_file()
++    assert list(staging.iterdir()) == []
++    completed_effects = (_tree(output), _tree(staging))
++    clock[0] = 100.0
++    with pytest.raises(release.ReleaseError, match='output_not_empty'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert (_tree(output), _tree(staging)) == completed_effects
++
++
++
++def test_payload_assembly_final_named_inventory_checks_envelope_modes(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    original = release._verify_fd
++    verified = []
++
++    def verify_then_change_envelope_mode(fd, *args, **kwargs):
++        result = original(fd, *args, **kwargs)
++        verified.append(fd)
++        if len(verified) == 3:
++            os.chmod(output / descriptor['release']['release_id'] / release.MANIFEST_FILE, 0o604)
++        return result
++
++    monkeypatch.setattr(release, '_verify_fd', verify_then_change_envelope_mode)
++    with pytest.raises(release.ReleaseError, match='payload_final_roster'):
++        release.assemble_payload(descriptor, output, staging)
++    manifest = output / descriptor['release']['release_id'] / release.MANIFEST_FILE
++    assert stat.S_IMODE(manifest.stat().st_mode) == 0o604
++    assert (output / (descriptor['release']['release_id'] + '.build-payload-receipt.json')).is_file()
++
++
++def test_payload_assembly_final_common_recheck_catches_post_read_receipt_write(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    receipt_name = release_id + '.build-payload-receipt.json'
++    original = release._children
++    injected = []
++
++    def children_then_write(fd, limit):
++        names = original(fd, limit)
++        if names == sorted([release_id, receipt_name]) and not injected:
++            receipt = output / receipt_name
++            fd = os.open(receipt, os.O_WRONLY)
++            try:
++                assert os.pwrite(fd, b'X', 0) == 1
++                os.fsync(fd)
++            finally:
++                os.close(fd)
++            injected.append(True)
++        return names
++
++    monkeypatch.setattr(release, '_children', children_then_write)
++    with pytest.raises(release.ReleaseError, match='STATUS_OBSERVATION_DRIFT'):
++        release.assemble_payload(descriptor, output, staging)
++    assert injected == [True]
++    assert (output / receipt_name).read_bytes().startswith(b'X')
++
++
++def test_payload_assembly_maximum_depth_output_uses_relative_final_readback(payload_inputs):
++    descriptor, _, staging = payload_inputs
++    deep = staging.parent
++    index = 0
++    while len(deep.parts) - 1 < 47:
++        deep = deep / f'depth-{index}'
++        _mkdir(deep)
++        index += 1
++    output = _mkdir(deep / 'output')
++    assert len(output.parts) - 1 == 48
++    result = release.assemble_payload(descriptor, output, staging)
++    assert Path(result['payload_path']).parent == output
++    assert Path(result['receipt_path']).is_file()
++    assert release.sha_valid(result['receipt_sha256'])
++
++
++def test_payload_assembly_positive_inputs_distinguish_non_default_modes(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    native_path = Path(descriptor['native']['tree']['path'])
++    plugin_path = Path(descriptor['plugin']['path'])
++    project_path = Path(descriptor['members']['project']['path'])
++    os.chmod(native_path / 'native.txt', 0o640)
++    os.chmod(plugin_path / 'plugin.txt', 0o400)
++    os.chmod(project_path, 0o640)
++    descriptor['native']['tree'] = _payload_tree_pin(native_path)
++    descriptor['plugin'] = _payload_tree_pin(plugin_path)
++    descriptor['members']['project'] = _payload_file_pin(project_path)
++    result = release.assemble_payload(descriptor, output, staging)
++    payload = output / result['release_id']
++    manifest = json.loads((payload / release.MANIFEST_FILE).read_bytes())
++    rows = {row['path']: row for row in manifest['entries']}
++    assert rows['hermes-agent/native.txt']['mode'] == 0o640
++    assert rows['plugins/friday_rework/plugin.txt']['mode'] == 0o400
++    assert rows['metadata/project.json']['mode'] == 0o640
++    assert stat.S_IMODE((payload / release.MANIFEST_FILE).stat().st_mode) == 0o600
++    assert stat.S_IMODE((payload / release.ADMISSION_FILE).stat().st_mode) == 0o600
++
++
++
++def test_payload_assembly_final_root_versions_precede_roster_reads(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    receipt_name = release_id + '.build-payload-receipt.json'
++    original = release._children
++    injected = []
++
++    def roster_then_add_root_entry(fd, limit):
++        names = original(fd, limit)
++        if names == sorted([release_id, receipt_name]) and not injected:
++            _write(output / 'late-root-entry', b'after roster observation')
++            injected.append(True)
++        return names
++
++    monkeypatch.setattr(release, '_children', roster_then_add_root_entry)
++    with pytest.raises(release.ReleaseError, match='STATUS_OBSERVATION_DRIFT'):
++        release.assemble_payload(descriptor, output, staging)
++    assert injected == [True]
++    assert (output / 'late-root-entry').is_file()
++
++
++
++def test_payload_assembly_accepts_existing_source424_safe_name_characters(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    native_path = Path(descriptor['native']['tree']['path'])
++    names = (
++        '[email protected]',
++        'email = 615759+mkoistinen@users.noreply.github.com',
++        '{ID}+{username}@users.noreply.github.com',
++    )
++    emails = _mkdir(_mkdir(native_path / 'contributors') / 'emails')
++    for index, name in enumerate(names):
++        _write(emails / name, f'existing-source424-name-{index}\n'.encode())
++    descriptor['native']['tree'] = _payload_tree_pin(native_path)
++    result = release.assemble_payload(descriptor, output, staging)
++    payload = output / result['release_id'] / 'hermes-agent' / 'contributors' / 'emails'
++    for index, name in enumerate(names):
++        assert (payload / name).read_bytes() == f'existing-source424-name-{index}\n'.encode()
++    for name in ('', '.', '..', 'with/slash', 'with\\backslash', 'with\x00nul'):
++        with pytest.raises(release.ReleaseError, match='invalid_member'):
++            release._tree_member(name)
+--- a/tests/test_product_lifecycle.py
++++ b/tests/test_product_lifecycle.py
+@@ -338,3 +338,56 @@
+     assert 'systemctl' not in rendered and 'enable --now' not in rendered
+     assert not any(line.startswith(('ExecStop=', 'ExecStopPost=', 'ExecStartPre=', 'ExecStartPost='))
+                    for line in lines)
++
++
++def test_scoped_product_fragment_custody_and_stock_argv(monkeypatch, tmp_path):
++    import hashlib
++    from types import SimpleNamespace
++    from scripts import friday_release as release
++
++    journal = tmp_path / 'journal'
++    launcher = str(tmp_path / 'protected/bin/hermes')
++    q = str(journal) + '/%b/scope-a'
++    permit, consumed = q + '/start.permit', q + '/start.consumed'
++    unit = ('# Friday scoped system unit v1\n[Service]\n'
++            f'LoadCredential=friday-start:{q}/start.projection\n'
++            f'ExecStartPre=+/usr/bin/test ! -L {permit}\n'
++            f'ExecStartPre=+/usr/bin/test -f {permit}\n'
++            f'ExecStartPre=+/usr/bin/link {permit} {consumed}\n'
++            f'ExecStartPre=+/usr/bin/unlink {permit}\n'
++            f'ExecStartPre=+/usr/bin/sync -f {q}\n'
++            f'ExecStart="{launcher}" "gateway" "run" "--friday-scoped-system"\n').encode()
++    grant = SimpleNamespace(paths=(None, None, journal), deadline=123)
++    row = {'op': 'scope-a'}
++
++    def validate(raw):
++        def read(path, **kw):
++            assert path == release._SYSTEM_FRAGMENT and kw['mode'] == 0o644
++            return raw, None
++        monkeypatch.setattr(release, '_protected_read', read)
++        release._safe_unit_file(grant, row, {'launcher': launcher, 'fragment_sha256': hashlib.sha256(raw).hexdigest()})
++
++    validate(unit)
++    for altered in (unit.replace(b'%b', b'%%b'), unit.replace(b'/link ', b'/mv '),
++                    unit.replace(b'ExecStartPre=+', b'ExecStartPre=-+', 1),
++                    unit + b'ExecStopPost=/usr/bin/true\n', unit + b'[Install]\n'):
++        with pytest.raises(release.ReleaseError, match='SYSTEM_FRAGMENT_UNSUPPORTED'):
++            validate(altered)
++
++    calls = []
++
++    def boundary(argv, **kwargs):
++        calls.append((argv, kwargs))
++        return object()
++
++    monkeypatch.setattr(release.subprocess, 'Popen', boundary)
++    release._spawn_job('StartUnit')
++    release._spawn_job('StopUnit')
++    with pytest.raises(release.ReleaseError, match='SYSTEM_REQUEST_UNSUPPORTED'):
++        release._spawn_job('RestartUnit')
++    assert [argv[-4:] for argv, _ in calls] == [
++        ['StartUnit', 'ss', release._SYSTEM_UNIT, 'fail'],
++        ['StopUnit', 'ss', release._SYSTEM_UNIT, 'replace'],
++    ]
++    assert all(argv[0] == '/usr/bin/busctl' and args['cwd'] == '/'
++               and args['env'] == {'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'} for argv, args in calls)
