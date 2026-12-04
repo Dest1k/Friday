@@ -1,0 +1,2335 @@
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/platforms/api_server.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/platforms/api_server.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/platforms/api_server.py	2026-12-02 03:19:19.714570810 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/platforms/api_server.py	2026-12-04 14:56:22.144564456 +0300
+@@ -981,7 +981,9 @@
+ 
+ 
+ def _release_pending_api_work(adapter, reservation: dict[str, bool]) -> None:
+-    """Release a pending-work reservation exactly once."""
++    """Release a pending-work reservation exactly once; UNKNOWN mailbox custody stays held."""
++    if reservation.get("held"):
++        return
+     if reservation["active"]:
+         reservation["active"] = False
+         adapter._pending_agent_requests = max(0, adapter._pending_agent_requests - 1)
+@@ -3491,20 +3493,31 @@
+         """
+         if not isinstance(message, str):
+             return None
++        delivery_id = uuid.uuid4().hex
+         db = await self._ensure_session_db_async()
+         if db is None:
+             return None
+         home = Path(db.db_path).parent
+-        from tools.bot_live_delivery import deliver_to_live_owner, find_canonical_live_owner
++        from tools.bot_live_delivery import (
++            DeliveryCustodyUnknown, deliver_to_live_owner, find_canonical_live_owner,
++        )
+ 
+         def _admit() -> Optional[Dict[str, Any]]:
+             owner = find_canonical_live_owner(home)
+             # Only the canonical Bot Chat's own lineage: a peer turn into any other session runs here.
+             if owner is None or db.get_compression_tip(session_id) != owner["session_id"]:
+                 return None
+-            return deliver_to_live_owner(home, owner, message, author=author)
++            return deliver_to_live_owner(
++                home, owner, message, delivery_id=delivery_id, author=author,
++            )
+ 
+-        record = await asyncio.to_thread(_admit)
++        try:
++            record = await asyncio.to_thread(_admit)
++        except DeliveryCustodyUnknown:
++            reservation = _api_agent_request_reservation.get()
++            if reservation is not None:
++                reservation["held"] = True
++            raise
+         return None if record is None else (home, record)
+ 
+     async def _answer_through_live_bot_chat(self, ctx: Dict[str, Any]) -> Optional["web.Response"]:
+@@ -3521,6 +3534,7 @@
+         admitted = await self._admit_to_live_bot_chat(session_id, ctx["user_message"], ctx["run_kwargs"]["turn_author"])
+         if admitted is None:
+             return None
++        self._activate_admitted_request()
+         record = await self._await_live_bot_chat_receipt(*admitted)
+         delivery_id = record["delivery_id"]
+         headers = self._session_headers(session_id, ctx["gateway_session_key"])
+@@ -3562,6 +3576,7 @@
+         admitted = await self._admit_to_live_bot_chat(session_id, ctx["user_message"], ctx["run_kwargs"]["turn_author"])
+         if admitted is None:
+             return None
++        self._activate_admitted_request()
+         events = _SessionEventQueue(session_id, f"run_{uuid.uuid4().hex}")
+         response = await self._prepare_sse_response(request, session_id, ctx["gateway_session_key"])
+ 
+@@ -4366,14 +4381,15 @@
+                             self._bind_declared_conversation(
+                                 getattr(agent, "session_id", None) or session_id, gateway_session_key)
+                     clear_session_vars(tokens)
+-        self._activate_admitted_request()
+         self._inflight_agent_runs += 1
+         started_at = time.perf_counter()
+         usage: Optional[Dict[str, Any]] = None
+         try:
+ # Worker-scoped count rides along so the shutdown close gate still sees the thread
+             # after this handler task is cancelled (#116535); released in the worker's finally.
+-            result, usage = await _api_runs._submit_api_worker(loop, _run)
++            worker = _api_runs._submit_api_worker(loop, _run)
++            self._activate_admitted_request()
++            result, usage = await worker
+             return result, usage
+         finally:
+             self._inflight_agent_runs -= 1
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/platforms/api_server_runs.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/platforms/api_server_runs.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/platforms/api_server_runs.py	2026-12-02 03:19:19.715924116 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/platforms/api_server_runs.py	2026-12-04 14:55:57.315472032 +0300
+@@ -742,16 +742,18 @@
+         browser_control_principal=_api_server._api_request_browser_control_principal.get(),
+         browser_control_transport_family=_api_server._api_request_browser_control_transport_family.get(),
+         turn_author=turn_author)
+-    self._activate_admitted_request()
+     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
+     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
+     # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
+     admitted = await self._admit_to_live_bot_chat(session_id, user_message, turn_author) if selected_session_id else None
+     if admitted is not None:
++        # The durable receiver has committed and read back this exact delivery.
++        self._activate_admitted_request()
+         task = self._active_run_tasks[run_id] = asyncio.create_task(
+             _execute_run_via_live_owner(self, launch, *admitted, _api_server=_api_server))
+     else:
+         task = self._active_run_tasks[run_id] = asyncio.create_task(_execute_run(self, launch, _api_server=_api_server))
++        self._activate_admitted_request()
+     with suppress(TypeError):
+         self._background_tasks.add(task)  # tracked for shutdown drain
+     if hasattr(task, "add_done_callback"):
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/platforms/base.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/platforms/base.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/platforms/base.py	2026-12-02 03:19:19.716485618 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/platforms/base.py	2026-12-04 15:35:33.309815888 +0300
+@@ -2095,6 +2095,7 @@
+         self._pending_text_batches: Dict[str, MessageEvent] = {}
+         self._pending_text_batch_tasks: Dict[str, asyncio.Task] = {}
+         self._session_tasks: Dict[str, asyncio.Task] = {}
++        self._accepted_work_cutoff = False
+         # Busy-text policy is a per-profile config decision the runner installs after construction
+         # (``_wire_adapter_handlers``); a constructor-time process-env read would freeze the launch
+         # profile's values into every profile's adapter under multiplexing (#116893). Defaults here
+@@ -4036,6 +4037,7 @@
+                 state.event.reply_to_message_id = str(latest_anchor)
+             state.last_ts = now
+         state.cancel_timer()
++        self._mark_accepted_work(state.event, session_key)
+         delay = self._text_debounce_delay(session_key)
+         state.task = asyncio.create_task(self._flush_text_debounce(session_key, delay))
+ 
+@@ -4065,6 +4067,7 @@
+             return False
+         store.pop(session_key, None)
+         merge_pending_message_event(self._pending_messages, session_key, state.event, merge_text=True)
++        self._mark_accepted_work(self._pending_messages[session_key], session_key)
+         return True
+ 
+     def _discard_text_debounce(self, session_key: str) -> None:
+@@ -4110,6 +4113,54 @@
+         session_guard_change(self, session_key, _baseline_old_guard, None)
+         return True
+ 
++    def _mark_accepted_work(self, event: MessageEvent, session_key: str) -> None:
++        from gateway.session_identity import identity_of
++
++        source = event.source
++        event._accepted_work_owner = (
++            self, source, session_key, self._session_key_profile(source), identity_of(source),
++        )
++
++    def _accepted_work_claim_present(self, event: MessageEvent) -> bool:
++        owner = getattr(event, "_accepted_work_owner", None)
++        return isinstance(owner, tuple) and len(owner) == 5 and owner[0] is self
++
++    def _accepted_work_event_current(self, event: MessageEvent, session_key: str) -> bool:
++        """Whether this exact retained event still belongs to this adapter and route."""
++        if not getattr(self, "_accepted_work_cutoff", False):
++            return False
++        owner = getattr(event, "_accepted_work_owner", None)
++        if not isinstance(owner, tuple) or len(owner) != 5 or owner[0] is not self:
++            return False
++        source = event.source
++        if owner[2] != session_key or owner[3] != self._session_key_profile(source):
++            return False
++        from gateway.session_identity import identity_of
++        identity = identity_of(source)
++        return source is owner[1] or (owner[4] is not None and identity is owner[4])
++
++    def begin_accepted_work_cutoff(self) -> int:
++        """Close this adapter to new work and bind the work it already owns for same-life drain."""
++        self._accepted_work_cutoff = True
++        accepted = []
++        for session_key, event in list(self._pending_messages.items()):
++            if event is not None:
++                self._mark_accepted_work(event, session_key)
++                accepted.append(event)
++        for session_key, task in list(self._session_tasks.items()):
++            event = getattr(task, "_accepted_work_event", None)
++            if event is not None:
++                self._mark_accepted_work(event, session_key)
++                accepted.append(event)
++        return len({id(event) for event in accepted})
++
++    def accepted_work_pending(self) -> bool:
++        """Whether retained transport or session work still needs an actual disposition."""
++        return bool(
++            self._pending_messages
++            or any(not task.done() for task in self._session_tasks.values())
++        )
++
+     def _start_session_processing(self, event: MessageEvent, session_key: str, *,
+                                   interrupt_event: Optional[asyncio.Event] = None) -> bool:
+         """Spawn a background processing task under the session guard; True on success. If
+@@ -4119,11 +4170,19 @@
+         session_guard_change(self, session_key, self._active_sessions.get(session_key), guard)
+         self._active_sessions[session_key] = guard
+         event._friday_document_guard = (session_key, guard)
+-        task = asyncio.create_task(self._process_message_background(event, session_key))
++        processing = self._process_message_background(event, session_key)
++        try:
++            task = asyncio.create_task(processing)
++        except Exception:
++            processing.close()
++            self._release_session_guard(session_key, guard=guard)
++            finish_gateway_handoff(event, False)
++            return False
+         if not self._track_session_task(session_key, task, event):
+             self._session_tasks.pop(session_key, None)
+             self._release_session_guard(session_key, guard=guard)
+             return False
++        self._mark_accepted_work(event, session_key)
+         finish_gateway_handoff(event, True)
+         return True
+ 
+@@ -4133,11 +4192,17 @@
+             self._heal_stale_session_lock(session_key, preserve_pending=True)
+         if session_key in self._active_sessions:
+             return False
+-        pending = self.get_pending_message(session_key)
++        pending = self._pending_messages.get(session_key)
+         if pending is None:
+             return False
++        if (getattr(self, "_accepted_work_cutoff", False)
++                and not self._accepted_work_event_current(pending, session_key)):
++            return False
+         self._promote_external_word_tail(pending, session_key, ordinary_handoff=preserve_fifo)
+-        self._start_session_processing(pending, session_key)
++        if not self._start_session_processing(pending, session_key):
++            return False
++        if self._pending_messages.get(session_key) is pending:
++            del self._pending_messages[session_key]
+         return True
+ 
+     def _track_session_task(self, session_key: str, task: Any, event: MessageEvent) -> bool:
+@@ -4145,6 +4210,8 @@
+         ``create_task`` was stubbed with an unhashable sentinel (tests) — the owner entry is left
+         for the caller."""
+         self._session_tasks[session_key] = task
++        with contextlib.suppress(Exception):
++            task._accepted_work_event = event
+         try:
+             self._background_tasks.add(task)
+         except TypeError:
+@@ -4316,6 +4383,11 @@
+     async def handle_message(self, event: MessageEvent) -> None:
+         """Process an incoming message; returns quickly by spawning a background
+         task so new messages (and interrupts) can arrive while an agent runs."""
++        if (getattr(self, "_accepted_work_cutoff", False)
++                and not self._accepted_work_claim_present(event)):
++            event._gateway_accepted = False
++            finish_gateway_handoff(event, False)
++            return
+         event._gateway_accepted = False
+         if not self._message_handler:
+             # No handler = every inbound silently discarded on an adapter that still polls and sends;
+@@ -4328,12 +4400,14 @@
+                     "can send, but every inbound message is discarded.",
+                     self.name,
+                 )
++            finish_gateway_handoff(event, False)
+             return
+ 
+         if event.allow_gateway_control:
+             coerce_plaintext_gateway_command(event)
+         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
+         if self._drop_unresolved(event):
++            finish_gateway_handoff(event, False)
+             return
+         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
+         # Explicitly routed events already name their destination; recovering a
+@@ -4345,6 +4419,12 @@
+         if expected_session_key and session_key != expected_session_key:
+             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
+                            expected_session_key, session_key)
++            finish_gateway_handoff(event, False)
++            return
++        if (getattr(self, "_accepted_work_cutoff", False)
++                and not self._accepted_work_event_current(event, session_key)):
++            event._gateway_accepted = False
++            finish_gateway_handoff(event, False)
+             return
+         # On-entry self-heal: clear a guard whose owner task already exited.
+         restarting_album = self._is_album_handoff_during_restart(event)
+@@ -4393,8 +4473,11 @@
+                     logger.debug("[%s] Command '/%s' bypassing active-session guard for %s",
+                                  self.name, cmd, session_key)
+                     await self._dispatch_inline_reply(event)
++                event._gateway_accepted = True
++                finish_gateway_handoff(event, True)
+             except Exception as e:
+                 logger.error("[%s] Command '/%s' dispatch failed: %s", self.name, cmd, e, exc_info=True)
++                finish_gateway_handoff(event, False)
+             return
+         # Clarify bypass: while blocked on clarify_tool the next message must reach the
+         # text-intercept so numeric/exact/"Other" answers resolve it and unblock the agent.
+@@ -4413,8 +4496,11 @@
+                 logger.debug("[%s] Routing message to clarify text-intercept for %s", self.name, session_key)
+                 try:
+                     await self._dispatch_inline_reply(event)
++                    event._gateway_accepted = True
++                    finish_gateway_handoff(event, True)
+                 except Exception as e:
+                     logger.error("[%s] Clarify text-intercept dispatch failed: %s", self.name, e, exc_info=True)
++                    finish_gateway_handoff(event, False)
+                 return
+         if self._busy_session_handler is not None:
+             try:
+@@ -4471,6 +4557,7 @@
+         if event.message_type == MessageType.PHOTO:
+             logger.debug("[%s] Queuing photo follow-up for session %s without interrupt", self.name, session_key)
+             merge_pending_message_event(self._pending_messages, session_key, event)
++            self._mark_accepted_work(self._pending_messages[session_key], session_key)
+             event._gateway_accepted = True
+             return
+         if self._is_queue_text_debounce_candidate(event):
+@@ -4483,6 +4570,7 @@
+                          "(no interrupt, will cascade after current turn)", self.name, session_key)
+             merge_pending_message_event(self._pending_messages, session_key, event,
+                                         merge_text=event.message_type == MessageType.TEXT)
++            self._mark_accepted_work(self._pending_messages[session_key], session_key)
+             event._gateway_accepted = True
+ 
+     def _get_human_delay(self) -> float:
+@@ -5020,17 +5108,13 @@
+         it."""
+         if self._active_sessions.get(session_key) is not interrupt_event:
+             return
+-        late_pending = self._pending_messages.pop(session_key, None)
++        late_pending = self._pending_messages.get(session_key)
+         current_task = asyncio.current_task()
+         if late_pending is not None:
+             existing_task = self._session_tasks.get(session_key)
+             if existing_task is not None and existing_task is not current_task:
+-                # The in-band drain (or an earlier late-arrival drain) already spawned a follow-up task that
+-                # owns this session. Re-queue the late-arrival event so that task picks it up — avoids
+-                # spawning two concurrent _process_message_background tasks for the same key (#17758
+-                # follow-up: prevents the create_task path from racing with itself across the
+-                # in-band/finally boundary).
+-                self._pending_messages[session_key] = late_pending
++                # The in-band drain (or an earlier late-arrival drain) already owns the exact queued head.
++                pass
+             else:
+                 logger.debug(
+                     "[%s] Late-arrival pending message during cleanup — spawning drain task",
+@@ -5331,7 +5415,6 @@
+                 if pending_event is not None:
+                     delay = self._requeue_backoff_delay(session_key, pending_event, event)
+                     if not delay:  # a backed-off event stays queued until the drain task wakes
+-                        self._pending_messages.pop(session_key)
+                         self._promote_external_word_tail(
+                             pending_event, session_key, ordinary_handoff=not interrupt_event.is_set(),
+                         )
+@@ -5431,6 +5514,8 @@
+                     if (self._session_tasks.get(session_key) is fifo_delivery.task
+                             and self._active_sessions.get(session_key) is interrupt_event):
+                         self._cleanup_finished_session_task(session_key, interrupt_event)
++            if self._pending_messages.get(session_key) is not dispatch_event:
++                dispatch_event._accepted_work_owner = None
+ 
+     _REQUEUE_BACKOFF_INITIAL_SECONDS = 0.25
+     # Kept at 1s: nothing wakes the back-off sleep, so a genuine message merged into the slot
+@@ -5468,23 +5553,31 @@
+         return delay
+ 
+     def _spawn_drain_task(self, pending_event: MessageEvent, session_key: str,
+-                          delay: float = 0.0, *, owned_handoff: bool = False) -> None:
+-        """Hand the session to a fresh task for a queued follow-up — never recurse (chained
+-        follow-ups grew the C stack to SIGSEGV). Clearing (not deleting) the Event keeps the guard
+-        live for concurrent inbound; ownership moves so stale-lock detection works. With ``delay``
+-        the event stays in ``_pending_messages`` and the new owner task pops the slot only after
+-        sleeping, so a cancel/discard during the back-off needs no put-back and can't drop a
+-        newer message."""
++                          delay: float = 0.0, *, owned_handoff: bool = False) -> bool:
++        """Install the next owner before its coroutine can remove the exact retained FIFO head."""
+         self._clear_session_guard(session_key)
+-        # Capture the guard this drain owns now: a /stop//new guard swapped in during the
+-        # back-off must survive the slot-empty exit (#48300).
+         guard = self._active_sessions.get(session_key)
+         kwargs = {"owned_handoff": True} if owned_handoff else {}
+-        task = asyncio.create_task(self._drain_after(pending_event, session_key, delay, guard, **kwargs))
+-        self._track_session_task(session_key, task, pending_event)
++        draining = self._drain_after(pending_event, session_key, delay, guard, **kwargs)
++        try:
++            task = asyncio.create_task(draining)
++        except Exception:
++            draining.close()
++            finish_gateway_handoff(pending_event, False)
++            return False
++        if not self._track_session_task(session_key, task, pending_event):
++            self._session_tasks.pop(session_key, None)
++            finish_gateway_handoff(pending_event, False)
++            return False
++        self._mark_accepted_work(pending_event, session_key)
++        finish_gateway_handoff(pending_event, True)
++        return True
+ 
+     async def _drain_after(self, pending_event: MessageEvent, session_key: str, delay: float,
+                            guard: Optional[asyncio.Event], *, owned_handoff: bool = False) -> None:
++        removed = False
++        dispatch_started = False
++
+         def still_owner():
+             task = asyncio.current_task()
+             return (task is not None and not task.cancelling() and guard is not None
+@@ -5492,23 +5585,30 @@
+                     and self._active_sessions.get(session_key) is guard
+                     and self._session_tasks.get(session_key) is task)
+ 
+-        if delay > 0:
+-            await asyncio.sleep(delay)
++        try:
++            if delay > 0:
++                await asyncio.sleep(delay)
++                if (guard is not None or owned_handoff) and not still_owner():
++                    return
++                await self._flush_text_debounce_now(session_key)  # as every other task exit does
+             if (guard is not None or owned_handoff) and not still_owner():
+                 return
+-            await self._flush_text_debounce_now(session_key)  # as every other task exit does
+-        if (guard is not None or owned_handoff) and not still_owner():
+-            return
+-        if delay > 0 or owned_handoff:
+-            pending_event = self._pending_messages.pop(session_key, None)
+-            if pending_event is None:  # consumed elsewhere before this task took the slot
++            if self._pending_messages.get(session_key) is pending_event:
++                del self._pending_messages[session_key]
++                removed = True
++                self._promote_external_word_tail(
++                    pending_event, session_key, ordinary_handoff=guard is not None and not guard.is_set(),
++                )
++            elif delay > 0 or owned_handoff:
+                 self._cleanup_finished_session_task(session_key, guard)
+                 return
+-            self._promote_external_word_tail(
+-                pending_event, session_key, ordinary_handoff=guard is not None and not guard.is_set(),
+-            )
+-        pending_event._friday_document_guard = (session_key, guard) if guard is not None else None
+-        await self._process_message_background(pending_event, session_key)
++            pending_event._friday_document_guard = (session_key, guard) if guard is not None else None
++            dispatch_started = True
++            await self._process_message_background(pending_event, session_key)
++        except asyncio.CancelledError:
++            if removed and not dispatch_started and session_key not in self._pending_messages:
++                self._pending_messages[session_key] = pending_event
++            raise
+ 
+     def _promote_external_word_tail(self, event, session_key, *, force=False, ordinary_handoff=False):
+         # This head has its own adapter task and reply anchor. Keep the next
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_busy.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/run_busy.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_busy.py	2026-12-02 03:19:19.729730679 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/run_busy.py	2026-12-04 15:35:33.294815839 +0300
+@@ -114,14 +114,59 @@
+         else:
+             pending_slot[session_key] = queued_event
+         queued_event._gateway_accepted = True
++        mark_accepted = getattr(adapter, "_mark_accepted_work", None)
++        if callable(mark_accepted):
++            mark_accepted(queued_event, session_key)
+         if getattr(queued_event, "_gateway_handoff", None) is not None:
+-            if not getattr(self, "_draining", False):
++            if not getattr(self, "_draining", False) or getattr(adapter, "_accepted_work_cutoff", False):
+                 # The old guard can end while busy admission awaits. Recover a
+                 # stranded FIFO head before a later member can claim the session.
+                 adapter._start_pending_if_idle(session_key, preserve_fifo=True)
+             finish_gateway_handoff(queued_event, True)
+         return True
+ 
++    def _start_accepted_fifo_work(self) -> Dict[str, Any]:
++        """Start idle pre-cut heads without requiring another inbound event.
++
++        The returned entries are actual task transfers, not queue-depth evidence. Heads that cannot
++        register stay in their existing slot and are returned as held for the stop owner.
++        """
++        adapters = list(getattr(self, "adapters", {}).values())
++        for scoped in getattr(self, "_profile_adapters", {}).values():
++            adapters.extend(scoped.values())
++        started, held = [], []
++        for adapter in dict.fromkeys(adapters):
++            if not getattr(adapter, "_accepted_work_cutoff", False):
++                continue
++            pending_slot = getattr(adapter, "_pending_messages", {})
++            keys = set(pending_slot)
++            for session_key, state in self._sessions_map().items():
++                overflow = state.conversation.queued_events
++                if not overflow:
++                    continue
++                owner = getattr(overflow[0], "_accepted_work_owner", None)
++                if session_key in pending_slot or (isinstance(owner, tuple) and owner[0] is adapter):
++                    keys.add(session_key)
++            for session_key in sorted(keys):
++                if session_key in getattr(adapter, "_active_sessions", {}):
++                    continue
++                pending = pending_slot.get(session_key)
++                if pending is None:
++                    overflow = self._overflow_queue(session_key)
++                    if not overflow:
++                        continue
++                    pending = overflow.pop(0)
++                    pending_slot[session_key] = pending
++                    adapter._mark_accepted_work(pending, session_key)
++                if adapter._start_pending_if_idle(session_key, preserve_fifo=True):
++                    started.append({
++                        "adapter": adapter, "session_key": session_key, "event": pending,
++                        "task": adapter._session_tasks.get(session_key),
++                    })
++                elif session_key not in getattr(adapter, "_active_sessions", {}):
++                    held.append({"adapter": adapter, "session_key": session_key, "event": pending})
++        return {"started": started, "held": held}
++
+     def _promote_queued_event(
+         self, session_key: str, adapter: Any, pending_event: Optional["MessageEvent"]
+     ) -> Optional["MessageEvent"]:
+@@ -907,15 +952,19 @@
+         if not self._admit_bot_message_for_source(event.source):
+             return True
+         event._bot_loop_admitted = True
++        adapter = self._delivery_adapter_for(event.source)
++        retained_current = getattr(adapter, "_accepted_work_event_current", None)
++        retained = bool(callable(retained_current) and retained_current(event, session_key))
+         from gateway.external_word_intent import is_external_word_request
+         if is_external_word_request(event):
+-            if not self._draining:
++            if not self._draining or retained:
+                 self._queue_or_replace_pending_event(session_key, event)
+             return True
+         if getattr(event, "_preserve_native_origin", False) is True:
+             # Steer and redirect tie the response to the running turn. Keep native receipts
+             # and the reply anchor together, and leave recovery to the transport's admission record.
+-            if not self._draining and not await self._route_plaintext_approval_while_busy(event, session_key):
++            if ((not self._draining or retained)
++                    and not await self._route_plaintext_approval_while_busy(event, session_key)):
+                 if self._is_exact_managed_completion(event) and not self._managed_completion_event_current(
+                     event, event.source, session_key, event.metadata.get("gateway_session_id"),
+                 ):
+@@ -924,12 +973,11 @@
+             return True
+ 
+         effective_mode = self._effective_busy_input_mode(event.source)
+-        if self._draining:  # gateway restarting/stopping
++        if self._draining and not retained:  # gateway restarting/stopping
+             await self._send_busy_drain_notice(event, session_key, effective_mode)
+             return True
+         if await self._route_plaintext_approval_while_busy(event, session_key):
+             return True
+-        adapter = self._delivery_adapter_for(event.source)
+         if not adapter:
+             return False  # let default path handle it
+         # Internal synthetic events (delegation / background completions) must never interrupt or
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_inbound.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/run_inbound.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_inbound.py	2026-12-02 03:19:19.731466286 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/run_inbound.py	2026-12-04 15:42:11.893107726 +0300
+@@ -761,15 +761,18 @@
+         """Fast-path while this session's agent is running: interrupt by default (minimal latency);
+         busy_input_mode queue/steer, subagent and compression protection demote to queue."""
+         from gateway.run import _AGENT_PENDING_SENTINEL
++        adapter = self._delivery_adapter_for(source)
++        retained_current = getattr(adapter, "_accepted_work_event_current", None)
++        retained = bool(callable(retained_current) and retained_current(event, _quick_key))
+         if is_external_word_request(event):
+-            if not self._draining:
++            if not self._draining or retained:
+                 self._queue_or_replace_pending_event(_quick_key, event)
+             return None
+         _handled, _result = await self._hm_busy_slash_or_photo(event, source, _quick_key)
+         if _handled:
+             return _result
+         if getattr(event, "_preserve_native_origin", False) is True:
+-            if not self._draining:
++            if not self._draining or retained:
+                 self._queue_or_replace_pending_event(_quick_key, event)
+             return None
+ 
+@@ -787,7 +790,7 @@
+                 return EphemeralReply(t("gateway.stop.force_stopped_pending"))
+             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
+             return None
+-        if self._draining:
++        if self._draining and not retained:
+             if not self._queue_during_drain_enabled(effective_busy_input_mode):
+                 return t("gateway.busy.drain_rejected", action=self._status_action_gerund())
+             if self._queue_or_replace_pending_event(_quick_key, event):
+@@ -1320,6 +1323,28 @@
+             _handled = _result is not None
+         return _handled, _result
+ 
++    async def _transfer_startup_restore_head(self, event: "MessageEvent") -> Dict[str, Any]:
++        """Transfer one startup-staged event without removing it from the caller's queue first."""
++        source = getattr(event, "source", None)
++        adapter = self._intake_adapter_for(source)
++        if adapter is None:
++            return {"status": "held", "event": event, "reason": "adapter_unavailable"}
++        event._hermes_startup_restore_replay = True
++        try:
++            await adapter.handle_message(event)
++        except Exception as exc:
++            logger.debug("Startup-restore transfer remained held for %s", type(exc).__name__, exc_info=True)
++            return {"status": "held", "event": event, "adapter": adapter, "error": exc}
++        if event._gateway_accepted:
++            return {
++                "status": "accepted", "event": event, "adapter": adapter,
++                "task": adapter._session_tasks.get(self._session_key_for_source(source)),
++            }
++        handoff = getattr(event, "_gateway_handoff", None)
++        if handoff is not None and handoff.done() and not handoff.cancelled() and handoff.result() is False:
++            return {"status": "refused", "event": event, "adapter": adapter}
++        return {"status": "held", "event": event, "adapter": adapter}
++
+     def _hm_rescue_orphaned_fifo(
+         self, event: "MessageEvent", source: SessionSource, is_internal: bool, _quick_key: str
+     ) -> Tuple["MessageEvent", SessionSource, bool]:
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_turn.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/run_turn.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_turn.py	2026-12-02 03:19:19.735002202 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/run_turn.py	2026-12-04 15:35:56.252890248 +0300
+@@ -4034,8 +4034,13 @@
+                                      or getattr(overflow[0], "_preserve_native_origin", False) is True):
+                         head = slot[session_key] = self._promote_queued_event(session_key, adapter, None)
+                 # The next adapter task and its delivery need this event's own native origin.
+-                defer_adapter_turn = (is_external_word_request(head)
+-                                      or getattr(head, "_preserve_native_origin", False) is True)
++                defer_adapter_turn = (
++                    is_external_word_request(head)
++                    or getattr(head, "_preserve_native_origin", False) is True
++                    or (self._draining and head is not None
++                        and callable(getattr(adapter, "_accepted_work_event_current", None))
++                        and adapter._accepted_work_event_current(head, session_key))
++                )
+         if (result and adapter and session_key and not self._draining
+                 and getattr(source, '_friday_user_scope', None) is not None
+                 and not (result.get('pending_steer') or '').strip()):
+@@ -4150,7 +4155,13 @@
+                         pending_event = None
+                         pending = None
+ 
+-        if self._draining and (pending_event or pending):
++        retained_drain = bool(
++            self._draining and adapter is not None
++            and getattr(adapter, "_accepted_work_cutoff", False)
++            and (pending_event is None
++                 or adapter._accepted_work_event_current(pending_event, session_key))
++        )
++        if self._draining and not retained_drain and (pending_event or pending):
+             logger.info(
+                 "Discarding pending follow-up for session %s during gateway %s",
+                 session_key or "?", self._status_action_label(),
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/session_transcript.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/session_transcript.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/session_transcript.py	2026-12-02 03:19:19.743806643 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/session_transcript.py	2026-12-04 15:07:05.377958843 +0300
+@@ -373,6 +373,14 @@
+                     self._dirty_transcripts.pop(queue_session_id, None)
+         return spooled
+ 
++    def _receive_spooled_transcript(self, session_id: str, message: Dict[str, Any], occurrence_id: str) -> int:
++        db = self._db_for_session_id(session_id)
++        if db is None:
++            raise RuntimeError(f"no owning session store for spooled session {session_id}")
++        return db.receive_spooled_message(
++            session_id=session_id, occurrence_id=occurrence_id, message=message,
++        )
++
+     def _drain_spooled_drops(self, session_id: str) -> None:
+         """Replay cap-dropped spooled transcript messages after DB recovery. Best-effort: replay
+         failures keep the spool files for the next successful flush; nothing here may raise."""
+@@ -386,7 +394,10 @@
+             with self._transcript_retry_lock:
+                 known_failing = bool(self._transcript_append_failures.get(session_id))
+             _replayed, remaining = drain_transcript_spool(
+-                session_id, lambda message: self._append_transcript_message(session_id, message),
++                session_id,
++                lambda message, occurrence_id: self._receive_spooled_transcript(
++                    session_id, message, occurrence_id,
++                ),
+                 db_known_failing=known_failing,
+             )
+             if not remaining:
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/shutdown_flush.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/shutdown_flush.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/shutdown_flush.py	2026-12-02 03:19:19.744051744 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/gateway/shutdown_flush.py	2026-12-04 15:44:36.860577576 +0300
+@@ -4,8 +4,8 @@
+ ``agent._session_messages`` are the only surviving copies; shutdown ``.clear()`` would drop them.
+ All hooks write atomic JSON payloads under ``<hermes_home>/pending_messages/``:
+ ``flush_pending_to_file`` / ``flush_overflow_to_file`` (queue head / FIFO tail, before clear),
+-``recover_pending_to_db`` (after ``runner.start()``; replays via ``SessionDB.append_message``,
+-deletes each file on success), ``flush_agent_history_to_file`` (DB flush raised),
++``recover_pending_to_db`` (after ``runner.start()``; verified occurrence receipt before unlink),
++``flush_agent_history_to_file`` (DB flush raised),
+ ``spool_dropped_transcript_message`` / ``drain_transcript_spool``.
+ """
+ 
+@@ -16,6 +16,7 @@
+ import json
+ import logging
+ import os
++import re
+ import time
+ import uuid
+ from pathlib import Path
+@@ -45,23 +46,12 @@
+ 
+ def _write_payload(flush_dir: Path, payload: Dict[str, Any]) -> Path:
+     """Atomically write one private, uniquely named recovery payload; return its path."""
+-    from utils import atomic_json_write
++    from utils import atomic_json_write, fsync_directory
+     final_path = flush_dir / f"pending-{uuid.uuid4().hex}.json"
+     atomic_json_write(final_path, payload, mode=0o600, default=str)
+     if os.name == "posix":
+-        # Persist the directory entry too; keep the published file (the only recovery copy) even if
+-        # fsync fails.
+-        try:
+-            directory_fd = os.open(flush_dir, os.O_RDONLY)
+-        except OSError as exc:
+-            logger.debug("Failed to fsync pending-message directory: %s", exc)
+-        else:
+-            try:
+-                os.fsync(directory_fd)
+-            except OSError as exc:
+-                logger.debug("Failed to fsync pending-message directory: %s", exc)
+-            finally:
+-                os.close(directory_fd)
++        # Keep the published file if this fails; the caller must not report a durable spool.
++        fsync_directory(flush_dir, strict=True)
+     return final_path
+ 
+ 
+@@ -71,7 +61,11 @@
+         serialised = _serialise_value(value)
+         if serialised is None:
+             return False
+-        _write_payload(flush_dir, {"session_key": session_key, **extra, "data": serialised})
++        _write_payload(flush_dir, {
++            "session_key": session_key, "occurrence_id": uuid.uuid4().hex,
++            "created_at_ns": time.time_ns(), "known_not_started": kind in {"pending", "overflow"},
++            **extra, "data": serialised,
++        })
+         return True
+     except Exception as exc:
+         logger.debug("Failed to flush %s message for %s: %s", kind, session_key, exc)
+@@ -122,9 +116,11 @@
+     discards user data while the process stays up (#78182).
+     """
+     try:
++        occurrence_id = message.get("message_uid") or message.get("_append_message_uid") or uuid.uuid4().hex
+         return _write_payload(_get_flush_dir(), {
+             "session_key": session_id, "reason": TRANSCRIPT_CAP_DROP_REASON, "ts": int(time.time()),
+-            "seq": next(_TRANSCRIPT_SPOOL_SEQ),
++            "seq": next(_TRANSCRIPT_SPOOL_SEQ), "occurrence_id": occurrence_id,
++            "created_at_ns": time.time_ns(), "known_not_started": False,
+             "data": {"session_id": session_id, "message": message},
+         })
+     except Exception as exc:
+@@ -132,13 +128,42 @@
+         return None
+ 
+ 
++def _ensure_occurrence(path: Path, payload: Dict[str, Any]) -> str:
++    """Persist legacy spool identity before the first receiving transaction, then read it back."""
++    occurrence_id = payload.get("occurrence_id")
++    if occurrence_id is None:
++        from utils import atomic_json_write, fsync_directory
++
++        data = payload.get("data")
++        original = data.get("message") if isinstance(data, dict) else None
++        existing = original.get("message_uid") if isinstance(original, dict) else None
++        if existing is not None and (not isinstance(existing, str)
++                                     or re.fullmatch(r"[0-9a-f]{32}", existing) is None):
++            raise ValueError("invalid existing spool message identity")
++        occurrence_id = existing or uuid.uuid4().hex
++        payload["occurrence_id"] = occurrence_id
++        atomic_json_write(path, payload, mode=0o600, default=str)
++        fsync_directory(path.parent, strict=True)
++    if not isinstance(occurrence_id, str) or re.fullmatch(r"[0-9a-f]{32}", occurrence_id) is None:
++        raise ValueError("invalid spool occurrence identity")
++    if json.loads(path.read_text(encoding="utf-8-sig")) != payload:
++        raise RuntimeError("spool occurrence readback failed")
++    return occurrence_id
++
++
++def _remove_recovered(path: Path) -> None:
++    from utils import fsync_directory
++
++    path.unlink()
++    fsync_directory(path.parent, strict=True)
++
++
+ def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = False) -> tuple[int, int]:
+-    """Replay cap-dropped transcript messages spooled for *session_id*; return ``(replayed,
+-    remaining)``. ``replay(message_dict)`` runs per message in drop order; a spool file is deleted
+-    only after its replay succeeds. The first failure stops the drain (the DB is likely still
+-    unhealthy) and keeps the rest for retry. With ``db_known_failing`` (the caller's last write
+-    already failed and is being logged/escalated) a replay failure is expected and logs at DEBUG,
+-    so a stalled session does not add one WARNING per append on top of its ERROR (#114266).
++    """Replay cap-dropped messages in order through ``replay(message, occurrence_id)``.
++
++    The receiver must commit and read back the occurrence, returning its row ID. The first failure
++    stops the drain and retains that source and every later entry. ``db_known_failing`` only lowers
++    the duplicate failure log to DEBUG; it never changes custody.
+     """
+     try:
+         candidates = list(_get_flush_dir().glob("pending-*.json"))
+@@ -146,6 +171,7 @@
+         logger.debug("Cannot scan transcript spool: %s", exc)
+         return 0, 0
+     entries = []
++    held = 0
+     for path in candidates:
+         try:
+             payload = json.loads(path.read_text(encoding="utf-8-sig"))
+@@ -159,21 +185,26 @@
+             continue
+         message = (payload.get("data") or {}).get("message")
+         if not isinstance(message, dict):
+-            logger.warning("Removing structurally invalid transcript spool file %s", path)
+-            path.unlink(missing_ok=True)
++            logger.warning("Preserving structurally invalid transcript spool file %s", path)
++            held += 1
+             continue
+         entries.append((payload.get("ts", 0), payload.get("seq", 0), path.name, path, message))
+-    ordered, replayed, remaining = sorted(entries, key=lambda e: e[:3]), 0, 0
++    ordered, replayed, remaining = sorted(entries, key=lambda e: e[:3]), 0, held
+     for idx, (_ts, _seq, _name, path, message) in enumerate(ordered):
+         try:
+-            replay(message)
++            occurrence_id = _ensure_occurrence(path, json.loads(path.read_text(encoding="utf-8-sig")))
++            message = dict(message)
++            message.setdefault("timestamp", _ts)
++            receipt = replay(message, occurrence_id)
++            if type(receipt) is not int or receipt <= 0:
++                raise RuntimeError("spool receiver returned no committed row")
++            _remove_recovered(path)
+         except Exception as exc:
+             (logger.debug if db_known_failing else logger.warning)(
+                 "Replay of spooled transcript message %s for %s failed; "
+                 "keeping spool file for retry: %s", path, session_id, exc)
+-            remaining = len(ordered) - idx
++            remaining = held + len(ordered) - idx
+             break
+-        path.unlink(missing_ok=True)
+         replayed += 1
+     if replayed:
+         logger.info("Replayed %d spooled transcript message(s) for %s after DB recovery", replayed,
+@@ -195,31 +226,39 @@
+     if is_external_word_request(value) or getattr(value, "_preserve_native_origin", False) is True:
+         return None  # Native ingress proof is process-local and this spool only restores text.
+     if hasattr(value, "text"):  # MessageEvent-like object
++        message_type = getattr(value, "message_type", None)
++        if (message_type is not None and getattr(message_type, "value", message_type) != "text"):
++            return None
++        if any(getattr(value, attr, None) for attr in (
++                "media_urls", "media", "raw_message", "raw_event")):
++            return None
+         result: Dict[str, Any] = {"text": getattr(value, "text", "")}
+-        for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
+-                     "raw_event"):
++        for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to"):
+             val = getattr(value, attr, None)
+             if val is not None:
+-                result[attr] = val if _json_safe(val) else str(val)
++                if not _json_safe(val):
++                    return None
++                result[attr] = val
+         return result
+     if isinstance(value, str):  # runner-level _pending_messages
+         return {"text": value}
+     if isinstance(value, dict) and _json_safe(value):
++        message_type = value.get("message_type")
++        if (message_type is not None and message_type != "text") or any(
++                value.get(attr) for attr in ("media_urls", "media", "raw_message", "raw_event")):
++            return None
+         return value
+-    return {"text": str(value)}
++    return None
+ 
+ 
+ def recover_pending_to_db(session_db=None, *, session_resolver=None) -> int:
+-    """Replay flush-dir ``*.json`` files via ``SessionDB.append_message``, deleting each on success.
++    """Receive spool occurrences in per-session order, unlinking only after committed readback.
+ 
+-    ``session_db=None`` opens (and afterwards releases) the shared default ``state.db``.
+-    ``session_resolver`` (optional ``(session_key, not_after=ts) -> (session_id, db) | None``, e.g.
+-    ``SessionStore.resolve_session_id_for_key``) is required for real flush files: adapter
+-    ``MessageEvent`` objects carry no ``session_id``, so without it every recovery lands in the skip
+-    branch. A returned ``db`` routes the append to the profile store owning the key (multiplexed
+-    gateways); ``None`` falls back to ``session_db``. Returns the number of messages recovered.
++    ``session_resolver`` returns the exact ``(session_id, db)`` owner. A missing or unproved owner,
++    unsupported payload, or UNKNOWN readback leaves the source file held and never falls back to a
++    model-executable user append.
+     """
+-    flush_files = sorted(_get_flush_dir().glob("*.json"))
++    flush_files = list(_get_flush_dir().glob("*.json"))
+     if not flush_files:
+         return 0
+     own_db = session_db is None
+@@ -228,22 +267,37 @@
+         session_db = acquire()
+     recovered = 0
+     try:
++        entries = []
+         for path in flush_files:
+-            # One unparseable payload or rejected append must only skip THIS file: the file is
+-            # never unlinked, so aborting the pass would re-poison every later boot.
+-            # utf-8-sig: our BOM-tolerant read fix for flush files.
+             try:
+                 payload = json.loads(path.read_text(encoding="utf-8-sig"))
+-                # Agent-history snapshots use a different schema (reason +
+-                # messages list) and are meant for manual operator recovery,
+-                # not automatic DB insertion. Skip them silently.
+                 if payload.get("reason") == "shutdown-with-unpersisted-agent-history":
+                     continue
+-                if _recover_one_payload(session_db, path, payload,
+-                                        session_resolver=session_resolver):
++                timestamp = payload.get("ts")
++                if not isinstance(timestamp, (int, float)):
++                    timestamp = 0
++                sequence = payload.get("seq")
++                if type(sequence) is not int:
++                    sequence = -1 if payload.get("known_not_started") is True else 0
++                created = payload.get("created_at_ns")
++                entries.append((str(payload.get("session_key") or ""), timestamp, sequence,
++                                created if type(created) is int else 0, path.name, path, payload))
++            except Exception as exc:
++                logger.warning("Failed to read pending message from %s: %s", path, exc)
++        entries.sort(key=lambda entry: entry[:5])
++        blocked = set()
++        for *_order, path, payload in entries:
++            origin = str(payload.get("session_key") or "")
++            if origin in blocked:
++                continue
++            try:
++                if _recover_one_payload(session_db, path, payload, session_resolver=session_resolver):
++                    _remove_recovered(path)
+                     recovered += 1
+-                    path.unlink(missing_ok=True)
++                else:
++                    blocked.add(origin)
+             except Exception as exc:
++                blocked.add(origin)
+                 logger.warning("Failed to recover pending message from %s: %s", path, exc)
+     finally:
+         if own_db:  # shutdown cancellation/interrupt must not strand an owned DB
+@@ -257,32 +311,32 @@
+ 
+ def _recover_one_payload(session_db, path: Path, payload: Dict[str, Any], *,
+                          session_resolver=None) -> bool:
+-    """Append one flush payload to ``session_db``; False (file kept) when structurally invalid."""
+-    # Cap-dropped transcript payloads carry the full message dict keyed by session_id — replay directly
+-    # (#78182). This handles spool files that were never drained before a restart.
++    """Receive one exact occurrence; False always leaves its source under spool custody."""
+     if payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
+-        # Cap-dropped payloads carry the full message dict keyed by session_id — replay directly.
+         data = payload.get("data", {}) or {}
+-        spooled_sid, message = data.get("session_id", ""), data.get("message")
+-        if not spooled_sid or not isinstance(message, dict):
++        spooled_sid, original = data.get("session_id", ""), data.get("message")
++        if not spooled_sid or not isinstance(original, dict):
+             logger.warning("Cannot recover structurally invalid transcript spool "
+                            "file %s; preserved for manual inspection", path)
+             return False
+-        session_db.append_message(session_id=spooled_sid, role=message.get("role", "unknown"),
+-                                  content=message.get("content") or "",
+-                                  timestamp=message.get("timestamp") or payload.get("ts"))
++        occurrence_id = _ensure_occurrence(path, payload)
++        message = dict(original)
++        if message.get("timestamp") is None:
++            message["timestamp"] = payload.get("ts")
++        session_db.receive_spooled_message(
++            session_id=spooled_sid, occurrence_id=occurrence_id, message=message,
++        )
+         return True
+     session_key, data = payload.get("session_key", ""), payload.get("data", {})
+-    text = data.get("text", "")
+-    if not text or not session_key:
+-        logger.warning("Cannot recover structurally invalid pending message from %s; "
+-                       "the flush file has been preserved", path)
++    if (payload.get("known_not_started") is not True or not isinstance(data, dict)
++            or not isinstance(data.get("text"), str) or not data["text"] or not session_key):
++        logger.warning("Pending message lacks representable known-not-started custody; preserved: %s", path)
++        return False
++    message_type = data.get("message_type")
++    if ((message_type is not None and message_type != "text") or any(
++            data.get(attr) for attr in ("media_urls", "media", "raw_message", "raw_event"))):
++        logger.warning("Pending message has unsupported native/media custody; preserved: %s", path)
+         return False
+-    # session_key is a gateway routing key (e.g. "agent:main:telegram:..."); appending a row
+-    # needs the real session_id, which real payloads lack — the resolver supplies it together with
+-    # the store owning the key. ``session_db`` (the owned default) serves only payloads that already
+-    # carry a session_id; a resolver-resolved payload goes to the resolver's db alone, never the
+-    # ambient root store (a None db from the resolver is not a fallback signal — it is "preserve").
+     session_id, target_db = data.get("session_id", ""), session_db
+     if not session_id and session_resolver is not None:
+         try:
+@@ -292,13 +346,21 @@
+             resolved = None
+         if resolved and resolved[1] is not None:
+             session_id, target_db = resolved
+-    if not session_id:
+-        logger.warning("Cannot recover pending message for %s: no session_id in flush file and "
+-                       "session_key-to-id resolution failed. "
+-                       "The message text is preserved in %s", session_key, path)
++    if not session_id or target_db is None:
++        logger.warning("Cannot establish the exact pending-message receiver for %s; preserved: %s",
++                       session_key, path)
++        return False
++    timestamp = payload.get("ts")
++    if timestamp is None and type(payload.get("created_at_ns")) is int:
++        timestamp = payload["created_at_ns"] / 1_000_000_000
++    if timestamp is None:
+         return False
+-    target_db.append_message(session_id=session_id, role="user", content=text,
+-                             timestamp=payload.get("ts", int(time.time())))
++    occurrence_id = _ensure_occurrence(path, payload)
++    message = dict(data, timestamp=timestamp)
++    target_db.receive_spooled_message(
++        session_id=session_id, occurrence_id=occurrence_id, message=message,
++        session_key=session_key, known_not_started=True,
++    )
+     return True
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/hermes_state_messages.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/hermes_state_messages.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/hermes_state_messages.py	2026-12-02 03:19:20.020793907 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/hermes_state_messages.py	2026-12-04 15:36:18.919963714 +0300
+@@ -46,6 +46,7 @@
+ )
+ _MESSAGE_SCHEMA_KEYS = frozenset(_MESSAGE_WRITE_COLUMNS) | {"id", "compacted", "display_order"}
+ _NEW_DISPLAY_OCCURRENCE = object()
++_PENDING_CUSTODY_DISPLAY_KIND = "accepted_work_custody"
+ _BUMP_GENERATION_SQL = """
+             INSERT INTO conversation_generations (source, session_key, generation)
+             VALUES (?, ?, 1)
+@@ -461,6 +462,88 @@
+         # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
+         return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
+ 
++    def receive_spooled_message(
++        self, *, session_id: str, occurrence_id: str, message: Dict[str, Any],
++        session_key: Optional[str] = None, known_not_started: bool = False,
++    ) -> int:
++        """Receive one stable spool occurrence in a transaction and verify its committed row."""
++        if (not session_id or re.fullmatch(r"[0-9a-f]{32}", occurrence_id or "") is None
++                or not isinstance(message, dict)):
++            raise ValueError("invalid spool occurrence")
++        if known_not_started:
++            if not session_key or not isinstance(message.get("text"), str):
++                raise ValueError("pending custody requires exact origin and text")
++            msg = {
++                "role": "session_meta", "content": "", "message_uid": occurrence_id,
++                "display_kind": _PENDING_CUSTODY_DISPLAY_KIND,
++                "display_metadata": {
++                    "schema": "friday.accepted-work-custody.v1", "occurrence_id": occurrence_id,
++                    "session_key": session_key, "known_not_started": True, "payload": dict(message),
++                },
++                "timestamp": message.get("timestamp"),
++            }
++        else:
++            msg = dict(message)
++            existing_uid = msg.get(MESSAGE_UID) or msg.get("_append_message_uid")
++            if existing_uid is not None and existing_uid != occurrence_id:
++                raise ValueError("spool occurrence does not match message identity")
++            msg[MESSAGE_UID] = occurrence_id
++        tool_calls = _parse_tool_calls(msg.get("tool_calls"))
++        message_timestamp = _coerce_timestamp(msg.get("timestamp"), time.time())
++        stamp_message_uid(msg)
++        if msg.get(MESSAGE_UID) != occurrence_id:
++            raise ValueError("spool occurrence identity changed")
++        msg[DISPLAY_OCCURRENCE_UID] = (
++            None if msg.get("_compressed_summary") or known_not_started else occurrence_id
++        )
++        self._stamp_tool_call_uids(msg, tool_calls, {})
++        params = self._message_row_params(
++            session_id, msg.get("role", "unknown"), msg, tool_calls, message_timestamp,
++            keep_reasoning=True,
++        )
++        expected = dict(zip(_MESSAGE_WRITE_COLUMNS, params))
++
++        def matching_row(conn):
++            rows = conn.execute("SELECT * FROM messages WHERE message_uid = ?", (occurrence_id,)).fetchall()
++            if not rows:
++                return None
++            if len(rows) != 1:
++                raise ValueError("spool occurrence is not unique")
++            row = rows[0]
++            if any(row[column] != value for column, value in expected.items()):
++                raise ValueError("spool occurrence belongs to a different payload")
++            return row
++
++        def _do(conn):
++            existing = matching_row(conn)
++            if existing is not None:
++                # A prior commit remains verifiable even if a later reset forbids new custody.
++                return existing["id"]
++            origin = conn.execute(
++                "SELECT id, session_key, end_reason FROM sessions WHERE id = ?", (session_id,),
++            ).fetchone()
++            if origin is None:
++                raise ValueError("spool origin session is absent")
++            if known_not_started and (
++                origin["session_key"] != session_key or origin["end_reason"] in _RESET_END_REASONS
++            ):
++                raise ValueError("spool origin reset or routing generation changed")
++            self._check_transcript_write_guards(conn, session_id, None)
++            row_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
++            if not known_not_started:
++                self._bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
++            written = matching_row(conn)
++            if written is None or written["id"] != row_id:
++                raise RuntimeError("spool write transaction readback failed")
++            return row_id
++
++        row_id = self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
++        with self._read_ctx() as conn:
++            committed = matching_row(conn)
++        if committed is None or committed["id"] != row_id:
++            raise RuntimeError("spool committed readback failed")
++        return row_id
++
+     def append_delegation_delivery(self, session_id: str, content: str, metadata: Dict[str, Any],
+                                    *, authority_guard=None) -> int:
+         """Record a detached API result once, between client turns, including replay after rotation.
+@@ -1811,6 +1894,8 @@
+         # build's) needs the index, so rows this build wrote never pay for it. Indexed in order: same shadowing.
+         unindexed_tool_owners: List[Dict[str, Any]] = []
+         for row in rows:
++            if row["display_kind"] == _PENDING_CUSTODY_DISPLAY_KIND:
++                continue
+             content = self._loaded_view_content(row["role"], self._decode_content(row["content"]))
+             # Underscore-prefixed like ``_row_id``: transports strip it before the wire; compression's
+             # assembly copies strip it so rotated child handoffs still flush (_fresh_compaction_message_copy).
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/adapter.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/adapter.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/adapter.py	2026-12-02 03:19:20.449497662 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/adapter.py	2026-12-04 15:40:54.404856581 +0300
+@@ -3658,6 +3658,129 @@
+     def _native_stop_registered(self) -> bool:
+         return getattr(getattr(self, "gateway_runner", None), "_stop_task", None) is not None
+ 
++    def _pre_cut_claim_for_event(self, event):
++        admission = getattr(self, "_update_admission", None)
++        claim = admission.get() if admission is not None else None
++        lease = getattr(self, "_receipt_writer_lease", None)
++        update = getattr(claim, "native_update", None) if claim is not None else None
++        if (claim is None or update is None or lease is None
++                or not lease.claim_current(self._app, claim)
++                or event.platform_update_id != update.update_id
++                or getattr(event, "_ingress_update_id", update.update_id) != update.update_id):
++            return None
++        return claim
++
++    def _accepted_work_claim_present(self, event) -> bool:
++        return (super()._accepted_work_claim_present(event)
++                or self._pre_cut_claim_for_event(event) is not None)
++
++    def _accepted_work_event_current(self, event, session_key: str) -> bool:
++        if super()._accepted_work_event_current(event, session_key):
++            return True
++        if self._pre_cut_claim_for_event(event) is None:
++            return False
++        self._mark_accepted_work(event, session_key)
++        return super()._accepted_work_event_current(event, session_key)
++
++    async def cutoff_external_ingress(self) -> dict:
++        """Stop the producer, retain its exact queue, then close new admission before drain."""
++        lease = getattr(self, "_receipt_writer_lease", None)
++        self._polling_teardown_started = True
++        self._polling_progress_accepting = False
++        self._disarm_ptb_retry_loop()
++        transport_closed = True
++        cancelled = False
++        app = getattr(self, "_app", None)
++        updater = getattr(app, "updater", None) if app is not None else None
++        if updater is not None and getattr(updater, "running", False):
++            try:
++                transport_closed = await self._await_disconnect_step(
++                    updater.stop(), _UPDATER_STOP_TIMEOUT, "accepted-work ingress cutoff")
++            except asyncio.CancelledError:
++                transport_closed = False
++                cancelled = True
++            except Exception:
++                transport_closed = False
++                logger.warning("[Telegram] Accepted-work ingress cutoff failed", exc_info=True)
++        if lease is not None:
++            queue = getattr(app, "update_queue", None)
++            retained = list(getattr(queue, "_queue", ())) if queue is not None else []
++            lease.retain_pre_cut_updates(retained)
++            lease.closing = True
++            lease.ordinary_drain = True
++            if not transport_closed:
++                lease.lose_transport_witness()
++                lease.ordinary_drain = True
++        accepted = super().begin_accepted_work_cutoff()
++        retained_events = [
++            *getattr(self, "_held_inbound_events", ()),
++            *getattr(self, "_redispatching_album_events", {}).values(),
++            *self._pending_text_batches.values(), *self._pending_photo_batches.values(),
++            *self._media_group_events.values(),
++        ]
++        for event in retained_events:
++            self._mark_accepted_work(event, self._event_session_key(event))
++        if lease is not None and updater is not None and transport_closed:
++            lease.native_stop_proved = True
++        result = {
++            "accepted": accepted + len({id(event) for event in retained_events}),
++            "retained_updates": len(getattr(lease, "pre_cut_updates", {})),
++            "transport_closed": transport_closed,
++        }
++        if cancelled:
++            raise asyncio.CancelledError
++        return result
++
++    def accepted_work_pending(self) -> bool:
++        if super().accepted_work_pending():
++            return True
++        lease = getattr(self, "_receipt_writer_lease", None)
++        if lease is not None and (lease.claims or lease.pre_cut_updates):
++            # A retained receipt whose queue entry was consumed as a duplicate is released by
++            # process_update; any still-populated map otherwise remains transport custody.
++            if lease.claims:
++                return True
++        tasks = [
++            *self._media_group_tasks.values(), *self._pending_photo_batch_tasks.values(),
++            *self._pending_text_batch_tasks.values(), *getattr(self, "_dispatching_photos", {}),
++            *getattr(self, "_held_album_dispatch_tasks", ()),
++            getattr(self, "_held_inbound_redispatch_task", None),
++        ]
++        processor = getattr(getattr(self, "_app", None), "update_processor", None)
++        tasks.extend(getattr(processor, "_tails", {}).values())
++        if any(task is not None and not task.done() for task in tasks):
++            return True
++        if getattr(self, "_held_inbound_events", None):
++            return True
++        queue = getattr(getattr(self, "_app", None), "update_queue", None)
++        return bool(queue is not None and queue.qsize())
++
++    async def drain_accepted_transport(self) -> dict:
++        """Wait for retained Telegram receivers without giving their cancellation to a waiter."""
++        while True:
++            if getattr(self, "_held_inbound_events", None):
++                self._schedule_held_inbound_redispatch()
++            lease = getattr(self, "_receipt_writer_lease", None)
++            tasks = [
++                *self._media_group_tasks.values(), *self._pending_photo_batch_tasks.values(),
++                *self._pending_text_batch_tasks.values(), *getattr(self, "_dispatching_photos", {}),
++                *getattr(self, "_held_album_dispatch_tasks", ()),
++                getattr(self, "_held_inbound_redispatch_task", None),
++            ]
++            processor = getattr(getattr(self, "_app", None), "update_processor", None)
++            tasks.extend(getattr(processor, "_tails", {}).values())
++            if lease is not None:
++                tasks.extend(
++                    claim.dispatch_task for claim in self._inflight_update_ids.values()
++                    if claim.dispatch_task is not None
++                )
++            current = asyncio.current_task()
++            tasks = list({task for task in tasks if task is not current and not task.done()})
++            if not tasks:
++                break
++            await asyncio.wait(tasks)
++        return {"pending": self.accepted_work_pending()}
++
+     async def connect(self, *, is_reconnect: bool = False) -> bool:
+         """Connect via long polling, or a webhook server if ``TELEGRAM_WEBHOOK_URL`` is set.
+ 
+@@ -3678,6 +3801,7 @@
+             return False
+         # Explicit connect() is the only operation allowed to reopen polling after a completed teardown.
+         self._polling_teardown_started = False
++        self._accepted_work_cutoff = False
+         self._webhook_mode = False  # re-evaluated on every explicit connection
+         if not TELEGRAM_AVAILABLE:
+             logger.error("[%s] python-telegram-bot not installed. Run: pip install python-telegram-bot", self.name)
+@@ -3864,6 +3988,7 @@
+             task.cancel()
+         if awaitable_tasks:
+             await asyncio.gather(*awaitable_tasks, return_exceptions=True)
++        getattr(self, "_held_album_dispatch_tasks", set()).clear()
+         # Salvage buffered inbound events before clearing maps — unless permanent fatal, where no
+         # reconnect can drain and hold would re-orphan them.
+         if self._is_permanent_fatal():
+@@ -3931,7 +4056,7 @@
+         if lease is None:
+             await self._disconnect_receipt_owner(None)
+             return
+-        allow_drain = not lease.closing and lease.accepts(self._app)
++        allow_drain = lease.ordinary_drain or (not lease.closing and lease.accepts(self._app))
+         lease.closing = True
+         task = lease.stop_task
+         owns_settlement_waiter = False
+@@ -3951,7 +4076,6 @@
+                 if not settled and owns_settlement_waiter:
+                     lease.settlement.fail()
+         except asyncio.CancelledError:
+-            lease.ordinary_drain = False
+             if owns_settlement_waiter:
+                 lease.settlement.cancel()
+             raise
+@@ -4010,7 +4134,8 @@
+                 await self._await_disconnect_step(self._set_status_indicator(online=False), _DISCONNECT_STEP_TIMEOUT, "status-indicator update")
+         await self._await_disconnect_step(self._cancel_pending_delivery_tasks(), _DISCONNECT_STEP_TIMEOUT, "pending-delivery cancel")
+         transport_closed = True
+-        updater_stopped = app_stopped = False
++        updater_stopped = bool(lease is not None and lease.native_stop_proved)
++        app_stopped = False
+         if self._app:
+             try:
+                 # Bounded cleanup still returns. A failed or detached stop
+@@ -7635,9 +7760,17 @@
+             finally:
+                 if handoff is not None:
+                     del event._gateway_handoff
++            accepted = bool(event._gateway_accepted or (
++                handoff is not None and handoff.done() and not handoff.cancelled()
++                and handoff.result() is True))
++            if not accepted and (handoff is not None or getattr(self, "_accepted_work_cutoff", False)):
++                self._hold_inbound_event(event, where=f"{where}-flush-not-admitted")
+             event = None
+         except asyncio.CancelledError:
+-            if event is not None and (handoff is None or (not handoff.done() and not event._gateway_accepted)):
++            accepted = bool(event is not None and (event._gateway_accepted or (
++                handoff is not None and handoff.done() and not handoff.cancelled()
++                and handoff.result() is True)))
++            if event is not None and not accepted:
+                 self._hold_inbound_event(event, where=f"{where}-flush-cancelled")
+             raise
+         finally:
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/receipt_writer_lease.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/receipt_writer_lease.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/receipt_writer_lease.py	2026-12-02 03:19:20.450443067 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/receipt_writer_lease.py	2026-12-04 14:52:12.628635652 +0300
+@@ -223,6 +223,7 @@
+         self.bot_id = None
+         self.closing = False
+         self.ordinary_drain = False
++        self.pre_cut_updates = {}
+         self.startup_done = asyncio.Event()
+         self.transport_closed = False
+         self.transport_unproved = False
+@@ -279,10 +280,29 @@
+         if self.closing:
+             raise ReceiptWriterBusy("telegram_receipt_startup_retiring")
+ 
++    def _application_current(self, app):
++        return (not self.failed and self.path_fd is not None and self.application is app
++                and self.adapter._app is app and self.adapter._receipt_writer_lease is self)
++
+     def admits(self, app):
+-        return ((not self.closing or self.ordinary_drain) and not self.failed and self.path_fd is not None
+-                and self.application is app and self.adapter._app is app
+-                and self.adapter._receipt_writer_lease is self)
++        return not self.closing and self._application_current(app)
++
++    def retain_pre_cut_updates(self, updates):
++        """Retain exact update objects physically present when the producer stopped."""
++        for update in updates:
++            self.pre_cut_updates[id(update)] = update
++
++    def admits_update(self, app, update):
++        if self.admits(app):
++            return True
++        return (self.closing and self.ordinary_drain and self._application_current(app)
++                and self.pre_cut_updates.get(id(update)) is update)
++
++    def claim_current(self, app, claim):
++        """Continue only the exact claim registered before the cutoff."""
++        return (self._application_current(app) and not self.write_failed
++                and (not self.closing or self.ordinary_drain)
++                and self.adapter._inflight_update_ids.get(claim.key) is claim)
+ 
+     def accepts(self, app):
+         return not self.closing and not self.write_failed and self.admits(app)
+@@ -290,6 +310,7 @@
+     def close_transport(self):
+         self.closing = True
+         self.ordinary_drain = False
++        self.pre_cut_updates.clear()
+         self.transport_closed = not self.transport_unproved
+         self.finish_if_settled()
+ 
+@@ -317,6 +338,8 @@
+             or self.settlement_waiter_pending or (self.stop_task is not None and not self.stop_task.done())
+             or (self.settlement_task is not None and not self.settlement_returned)
+             or self.settlement_revocation is not None
++            or (getattr(self.adapter, "_accepted_work_cutoff", False)
++                and self.adapter.accepted_work_pending())
+             or (self.settlement is not None and (self.settlement.pending_marker is not None
+                 or (self.stop_started_ns is not None and self.settlement.result is None)))
+         )
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/telegram_held_inbound.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/telegram_held_inbound.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/telegram_held_inbound.py	2026-12-02 03:19:20.451618072 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/telegram_held_inbound.py	2026-12-04 15:30:25.698172723 +0300
+@@ -293,11 +293,17 @@
+         if tasks is None:
+             self._held_album_dispatch_tasks = tasks = set()
+ 
++        def accepted():
++            return bool(event._gateway_accepted or (
++                handoff.done() and not handoff.cancelled() and handoff.result() is True))
++
+         async def dispatch():
+             if self._is_permanent_fatal() or self._should_drop_delayed_delivery():
+                 return False
+             await self.handle_message(event)
+-            return True
++            # A direct/inline consumer returning normally is an actual disposition. If Base
++            # registered a queue/task it also resolves the handoff; explicit False never passes.
++            return accepted() or not handoff.done()
+ 
+         task = asyncio.create_task(dispatch())
+ 
+@@ -314,12 +320,18 @@
+         try:
+             await asyncio.wait((task, handoff), return_when=asyncio.FIRST_COMPLETED)
+             if handoff.done():
+-                if not task.done():
+-                    tasks.add(task)  # The drain owned the task until this transfer.
+-                return True
++                if accepted():
++                    if not task.done():
++                        tasks.add(task)  # The drain owned the task until this transfer.
++                    return True
++                await task
++                return False
+             return await task
+         except asyncio.CancelledError:
+-            await cancel_task(task)
++            if accepted():
++                tasks.add(task)
++            else:
++                await cancel_task(task)
+             raise
+ 
+     async def _redispatch_held_inbound(self, prior: Optional[asyncio.Task] = None) -> None:
+@@ -371,14 +383,16 @@
+                     else:
+                         await self.handle_message(event)
+                 except asyncio.CancelledError:
+-                    settled = handoff is not None and (handoff.done() or event._gateway_accepted)
++                    settled = bool(event._gateway_accepted or (handoff is not None and handoff.done()
++                    and not handoff.cancelled() and handoff.result() is True))
+                     self._rehold_from(events, idx + 1 if settled else idx, "redispatch-cancelled")
+                     raise
+                 except Exception:
+                     # Retryable failure: retain the unclaimed suffix and wait for a fresh trigger.
+                     logger.exception(
+                         "[Telegram] Failed to redispatch held inbound (%d chars); re-holding", len(getattr(event, "text", None) or ""))
+-                    settled = handoff is not None and (handoff.done() or event._gateway_accepted)
++                    settled = bool(event._gateway_accepted or (handoff is not None and handoff.done()
++                    and not handoff.cancelled() and handoff.result() is True))
+                     self._rehold_from(events, idx + 1 if settled else idx, "redispatch-failed")
+                     allow_followup_schedule = False
+                     return
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/update_admission.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/update_admission.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/plugins/platforms/telegram/update_admission.py	2026-12-02 03:19:20.452974779 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/plugins/platforms/telegram/update_admission.py	2026-12-04 14:47:00.936475402 +0300
+@@ -361,6 +361,8 @@
+                 lease.failed = True
+                 return
+             del pending[claim.key]
++            if claim.native_update is not None:
++                lease.pre_cut_updates.pop(id(claim.native_update), None)
+             if (not lease.failed and claim.external_word_closed is None and claim.archive_receipt_closed is None
+                     and (claim.accepted or (claim.completed and not claim.failed))):
+                 _record_receipt(self.adapter, claim.key, lease)
+@@ -378,7 +380,7 @@
+ 
+     async def process_update(self, update):
+         lease = getattr(self.adapter, "_receipt_writer_lease", None)
+-        if lease is None or not lease.admits(self):
++        if lease is None or not lease.admits_update(self, update):
+             return
+         if not isinstance(update, Update):
+             return await super().process_update(update)
+@@ -403,7 +405,7 @@
+             return
+         from gateway.external_word_intent import selected_update_message
+         selected = selected_update_message(update)
+-        if selected is not None and not lease.accepts(self):
++        if selected is not None and not lease.admits_update(self, update):
+             return
+         claim = _Claim(key, asyncio.current_task(), lease, native_update=update)
+         lease.claims += 1
+@@ -430,15 +432,15 @@
+                 await super().process_update(update)
+                 return
+             self._check_initialized()
+-            if not lease.accepts(self):
++            if not lease.claim_current(self, claim):
+                 return
+             # Consume the protected update before handing it to any adapter
+             # task. A lost ACK may never trigger an ordinary replay after restart.
+             stamp = _record_receipt(self.adapter, key, lease, external_word=True)
+             await asyncio.shield(self.adapter._update_receipt_flush)
+-            if (not lease.accepts(self)
++            if (not lease.claim_current(self, claim)
+                     or not await asyncio.to_thread(_verify_closed_receipt, self.adapter, key, stamp)
+-                    or not lease.accepts(self)):
++                    or not lease.claim_current(self, claim)):
+                 return
+             if selected is not None:
+                 claim.external_word_closed = stamp
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_api_server_active_work_drain.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_api_server_active_work_drain.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_api_server_active_work_drain.py	2026-12-02 03:19:21.001409481 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_api_server_active_work_drain.py	2026-12-04 15:21:33.560892838 +0300
+@@ -11,7 +11,7 @@
+ import hashlib
+ import threading
+ from types import SimpleNamespace
+-from unittest.mock import AsyncMock, MagicMock, patch
++from unittest.mock import AsyncMock, MagicMock, Mock, patch
+ 
+ import pytest
+ from aiohttp import web
+@@ -19,12 +19,14 @@
+ 
+ from gateway.config import Platform, PlatformConfig
+ from gateway.platforms import api_server_runs as _api_runs
++from gateway.platforms import api_server as _api_server
+ from gateway.platforms.api_server import APIServerAdapter
+ from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+ from gateway.run import _INTERRUPT_REASON_GATEWAY_SHUTDOWN
+ from hermes_state import SessionDB
+ from tests.gateway.restart_test_helpers import make_restart_runner
+ from tools import browser_tool_lifecycle as bt_lifecycle
++from tools import bot_live_delivery as mailbox
+ 
+ # Safety net so a regression parks the executor thread forever instead of
+ # hanging CI.  No assertion below depends on elapsed time.
+@@ -714,3 +716,89 @@
+     with pytest.raises(RuntimeError, match="Executor shutdown"):
+         _api_runs._submit_api_worker(_ShutExecutorLoop(), lambda: None)
+     assert _api_runs.api_worker_live_count() == baseline
++
++
++@pytest.mark.asyncio
++async def test_request_reservation_is_active_at_actual_worker_submission():
++    adapter = APIServerAdapter(PlatformConfig(enabled=True))
++    reservation = {"active": True}
++    token = _api_server._api_agent_request_reservation.set(reservation)
++    adapter._pending_agent_requests += 1
++    observed = []
++    agent = MagicMock()
++    agent.session_id = "s1"
++    agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
++    agent._last_compaction_in_place = False
++    agent.run_conversation.return_value = {"final_response": "done", "messages": []}
++
++    def submit(loop, fn):
++        observed.append(reservation["active"])
++        return loop.run_in_executor(None, fn)
++
++    try:
++        with patch.object(adapter, "_create_agent", return_value=agent), patch.object(
++            _api_runs, "_submit_api_worker", side_effect=submit,
++        ):
++            await adapter._run_agent(user_message="hello", conversation_history=[], session_id="s1")
++        assert observed == [True]
++        assert reservation["active"] is False
++        assert adapter._pending_agent_requests == 0
++    finally:
++        _api_server._release_pending_api_work(adapter, reservation)
++        _api_server._api_agent_request_reservation.reset(token)
++
++
++@pytest.mark.asyncio
++async def test_live_mailbox_receives_pre_minted_delivery_identity(monkeypatch, tmp_path):
++    adapter = APIServerAdapter(PlatformConfig(enabled=True))
++    owner = dict(
++        profile_home=str(tmp_path.resolve()), session_id="chat", lease_id="lease",
++        live_session_id="live",
++    )
++    db = SimpleNamespace(db_path=tmp_path / "state.db", get_compression_tip=lambda sid: sid)
++    supplied = []
++    original_deliver = mailbox.deliver_to_live_owner
++
++    def deliver(*args, **kwargs):
++        supplied.append(kwargs.get("delivery_id"))
++        return original_deliver(*args, **kwargs)
++
++    monkeypatch.setattr(adapter, "_ensure_session_db_async", AsyncMock(return_value=db))
++    monkeypatch.setattr(mailbox, "find_canonical_live_owner", lambda _home: owner)
++    monkeypatch.setattr(mailbox, "deliver_to_live_owner", deliver)
++
++    admitted = await adapter._admit_to_live_bot_chat("chat", "hello", None)
++    assert admitted is not None
++    record = admitted[1]
++    assert supplied == [record["delivery_id"]]
++    assert record["request_id"] == record["delivery_id"]
++    assert len(record["delivery_id"]) == 32 and int(record["delivery_id"], 16) >= 0
++
++
++@pytest.mark.asyncio
++async def test_live_mailbox_unknown_stays_reserved_after_handler_cleanup(monkeypatch, tmp_path):
++    adapter = APIServerAdapter(PlatformConfig(enabled=True))
++    owner = dict(
++        profile_home=str(tmp_path.resolve()), session_id="chat", lease_id="lease",
++        live_session_id="live",
++    )
++    db = SimpleNamespace(db_path=tmp_path / "state.db", get_compression_tip=lambda sid: sid)
++    reservation = {"active": True}
++    token = _api_server._api_agent_request_reservation.set(reservation)
++    adapter._pending_agent_requests += 1
++    monkeypatch.setattr(adapter, "_ensure_session_db_async", AsyncMock(return_value=db))
++    monkeypatch.setattr(mailbox, "find_canonical_live_owner", lambda _home: owner)
++    monkeypatch.setattr(
++        mailbox, "deliver_to_live_owner",
++        Mock(side_effect=mailbox.DeliveryCustodyUnknown("readback lost")),
++    )
++    try:
++        with pytest.raises(mailbox.DeliveryCustodyUnknown):
++            await adapter._admit_to_live_bot_chat("chat", "hello", None)
++        _api_server._release_pending_api_work(adapter, reservation)
++        assert reservation["held"] is True
++        assert adapter._pending_agent_requests == 1
++    finally:
++        reservation.pop("held", None)
++        _api_server._release_pending_api_work(adapter, reservation)
++        _api_server._api_agent_request_reservation.reset(token)
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_pending_drain_race.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_pending_drain_race.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_pending_drain_race.py	2026-12-02 03:19:21.123649038 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_pending_drain_race.py	2026-12-04 15:43:22.779337473 +0300
+@@ -225,3 +225,88 @@
+     assert sk not in adapter._pending_messages
+ 
+     await adapter.cancel_background_tasks()
++
++
++@pytest.mark.asyncio
++async def test_idle_pending_registration_failure_keeps_exact_head(monkeypatch):
++    adapter = _make_adapter()
++    sk = _sk()
++    pending = _make_event(text="retained")
++    adapter._pending_messages[sk] = pending
++    monkeypatch.setattr(adapter, "_start_session_processing", lambda *_a, **_k: False)
++
++    assert adapter._start_pending_if_idle(sk) is False
++    assert adapter._pending_messages[sk] is pending
++
++
++@pytest.mark.asyncio
++async def test_cutoff_starts_accepted_head_and_tail_without_new_input():
++    from tests.gateway.restart_test_helpers import make_restart_runner
++
++    adapter = _make_adapter()
++    runner, _unused = make_restart_runner()
++    sk = _sk()
++    adapter.gateway_runner = runner
++    runner.adapters = {Platform.TELEGRAM: adapter}
++    processed, drained = [], asyncio.Event()
++
++    async def process(event, session_key):
++        processed.append(event.text)
++        await asyncio.sleep(0)
++        following = runner._promote_queued_event(session_key, adapter, None)
++        if following is not None:
++            adapter._pending_messages[session_key] = following
++        adapter._finish_session_task(session_key, adapter._active_sessions[session_key])
++        if event.text == "tail":
++            drained.set()
++
++    adapter._process_message_background = process
++    adapter._message_handler = process
++    runner._enqueue_fifo(sk, _make_event(text="head"), adapter)
++    runner._enqueue_fifo(sk, _make_event(text="tail"), adapter)
++    adapter.begin_accepted_work_cutoff()
++    runner._draining = True
++
++    transfer = runner._start_accepted_fifo_work()
++    assert not transfer["held"]
++    assert transfer["started"][0]["task"] is adapter._session_tasks[sk]
++    await asyncio.wait_for(drained.wait(), timeout=5)
++    await asyncio.gather(*list(adapter._background_tasks))
++    assert processed == ["head", "tail"]
++    assert sk not in adapter._pending_messages
++
++    late = _make_event(text="late")
++    await adapter.handle_message(late)
++    assert late._gateway_accepted is False
++    assert processed == ["head", "tail"]
++    await adapter.cancel_background_tasks()
++
++
++@pytest.mark.asyncio
++async def test_startup_restore_head_transfers_before_source_removal():
++    from tests.gateway.restart_test_helpers import make_restart_runner
++
++    adapter = _make_adapter()
++    adapter._running = True
++    runner, _unused = make_restart_runner()
++    sk = _sk()
++    runner.adapters = {Platform.TELEGRAM: adapter}
++    adapter.gateway_runner = runner
++    processed = []
++
++    async def process(event, session_key):
++        processed.append((event, session_key))
++
++    adapter._process_message_background = process
++    adapter._message_handler = process
++    event = _make_event(text="startup staged")
++    import weakref
++    event.source._transport_adapter_ref = weakref.ref(adapter)
++
++    transfer = await runner._transfer_startup_restore_head(event)
++    assert transfer["status"] == "accepted"
++    assert transfer["task"] is adapter._session_tasks[sk]
++    await asyncio.gather(transfer["task"])
++    assert processed == [(event, sk)]
++    assert event._hermes_startup_restore_replay is True
++    await adapter.cancel_background_tasks()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_pending_queue_spool.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_pending_queue_spool.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_pending_queue_spool.py	2026-12-02 03:19:21.123833539 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_pending_queue_spool.py	2026-12-04 15:09:27.427487612 +0300
+@@ -42,6 +42,10 @@
+             raise RuntimeError("db unavailable")
+         self.rows.append(kwargs)
+ 
++    def receive_spooled_message(self, *, session_id, message, **_kwargs):
++        self.append_message(session_id=session_id, **message)
++        return len(self.rows)
++
+ 
+ @pytest.fixture()
+ def spool_home(tmp_path, monkeypatch):
+@@ -219,7 +223,7 @@
+             )
+         seen = []
+         replayed, remaining = shutdown_flush.drain_transcript_spool(
+-            "s", lambda m: seen.append(m["content"])
++            "s", lambda m, _occurrence: seen.append(m["content"]) or len(seen)
+         )
+         assert replayed == 3
+         assert remaining == 0
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_shutdown_flush.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_shutdown_flush.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_shutdown_flush.py	2026-12-02 03:19:21.160702708 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_shutdown_flush.py	2026-12-04 15:47:24.176119858 +0300
+@@ -12,6 +12,10 @@
+     flush_pending_to_file,
+     recover_pending_to_db,
+ )
++from gateway.platforms.event import MessageEvent, MessageType
++from gateway.session import SessionSource
++from gateway.config import Platform
++from hermes_state import SessionDB
+ 
+ 
+ def _make_flush_dir(tmp_path: Path) -> Path:
+@@ -44,15 +48,14 @@
+     monkeypatch.setattr(
+         "gateway.shutdown_flush._get_flush_dir", lambda: flush_dir
+     )
+-    event = MagicMock()
+-    event.text = "user message"
++    event = MessageEvent(
++        text="user message", message_type=MessageType.TEXT,
++        source=SessionSource(
++            platform=Platform.TELEGRAM, chat_id="456", chat_type="dm", user_id="456",
++            user_name="Alice",
++        ),
++    )
+     event.session_id = "20260728_120000_abc"
+-    event.platform = "telegram"
+-    event.sender_id = "456"
+-    event.sender_name = "Alice"
+-    event.reply_to = None
+-    event.media = None
+-    event.raw_event = None
+ 
+     count = flush_pending_to_file({"session_key_1": event}, reason="adapter_shutdown")
+     assert count == 1
+@@ -63,7 +66,7 @@
+     assert payload["data"]["session_id"] == "20260728_120000_abc"
+ 
+ 
+-def test_recover_inserts_via_append_message_and_deletes_file(tmp_path, monkeypatch):
++def test_recover_commits_pending_custody_and_deletes_file(tmp_path, monkeypatch):
+     flush_dir = _make_flush_dir(tmp_path)
+     monkeypatch.setattr(
+         "gateway.shutdown_flush._get_flush_dir", lambda: flush_dir
+@@ -73,6 +76,7 @@
+     payload = {
+         "session_key": "agent:main:telegram:supergroup:123",
+         "reason": "shutdown",
++        "known_not_started": True,
+         "ts": ts,
+         "data": {
+             "text": "lost message",
+@@ -86,12 +90,15 @@
+     count = recover_pending_to_db(mock_db)
+ 
+     assert count == 1
+-    mock_db.append_message.assert_called_once_with(
+-        session_id="20260728_120000_abc",
+-        role="user",
+-        content="lost message",
+-        timestamp=ts,
+-    )
++    mock_db.receive_spooled_message.assert_called_once()
++    call = mock_db.receive_spooled_message.call_args.kwargs
++    assert call["session_id"] == "20260728_120000_abc"
++    assert call["message"] == {
++        "text": "lost message", "session_id": "20260728_120000_abc", "timestamp": ts,
++    }
++    assert call["session_key"] == "agent:main:telegram:supergroup:123"
++    assert call["known_not_started"] is True
++    assert len(call["occurrence_id"]) == 32 and int(call["occurrence_id"], 16) >= 0
+     assert not flush_file.exists()
+ 
+ 
+@@ -106,6 +113,7 @@
+     payload = {
+         "session_key": "agent:main:whatsapp:dm:15551234567",
+         "reason": "shutdown",
++        "known_not_started": True,
+         "ts": ts,
+         "data": {"text": "lost message"},
+     }
+@@ -119,11 +127,14 @@
+ 
+     assert count == 1
+     resolver.assert_called_once_with("agent:main:whatsapp:dm:15551234567", not_after=ts)
+-    routed_db.append_message.assert_called_once_with(
+-        session_id="sid-resolved", role="user", content="lost message", timestamp=ts
+-    )
++    routed_db.receive_spooled_message.assert_called_once()
++    call = routed_db.receive_spooled_message.call_args.kwargs
++    assert call["session_id"] == "sid-resolved"
++    assert call["message"] == {"text": "lost message", "timestamp": ts}
++    assert call["session_key"] == "agent:main:whatsapp:dm:15551234567"
++    assert call["known_not_started"] is True
+     # The resolver's db is authoritative: the owned default store never sees a resolved payload.
+-    mock_db.append_message.assert_not_called()
++    mock_db.receive_spooled_message.assert_not_called()
+     assert not flush_file.exists()
+ 
+     # A resolver that names an id but no store (fail-closed profile home) preserves the file
+@@ -131,7 +142,7 @@
+     flush_file.write_text(json.dumps(payload), encoding="utf-8")
+     resolver = MagicMock(return_value=("sid-resolved", None))
+     assert recover_pending_to_db(mock_db, session_resolver=resolver) == 0
+-    mock_db.append_message.assert_not_called()
++    mock_db.receive_spooled_message.assert_not_called()
+     assert flush_file.exists()
+ 
+ 
+@@ -147,6 +158,8 @@
+         json.dumps(
+             {
+                 "session_key": "agent:main:telegram:123",
++                "known_not_started": True,
++                "ts": 1700000000,
+                 "data": {"text": "message", "session_id": "sid"},
+             }
+         ),
+@@ -156,7 +169,7 @@
+     class InterruptingDB:
+         released = False
+ 
+-        def append_message(self, **_kwargs):
++        def receive_spooled_message(self, **_kwargs):
+             raise KeyboardInterrupt
+ 
+     db = InterruptingDB()
+@@ -177,8 +190,9 @@
+     path.write_text(
+         json.dumps(
+             {
+-                "session_key": "agent:main:telegram:supergroup:123",
++                "session_key": f"agent:main:telegram:dm:{session_id}",
+                 "reason": "shutdown",
++                "known_not_started": True,
+                 "ts": 1700000000,
+                 "data": {"text": text, "session_id": session_id},
+             }
+@@ -191,10 +205,8 @@
+ def test_recover_skips_failing_payload_and_continues(tmp_path, monkeypatch):
+     """One unrecoverable file must not abort recovery of the others.
+ 
+-    Recovery walks ``sorted(glob("*.json"))``, so a file that raises an
+-    ordinary exception used to propagate out of the whole pass.  Because
+-    that file is never unlinked it would then re-poison every subsequent
+-    boot, stranding a different subset of messages each time.
++    A rejected occurrence remains held without blocking a different session. Because the source is
++    not unlinked, later passes can retry the same stable occurrence rather than creating a new row.
+     """
+     flush_dir = _make_flush_dir(tmp_path)
+     monkeypatch.setattr(
+@@ -207,10 +219,11 @@
+         def __init__(self):
+             self.appended = []
+ 
+-        def append_message(self, **kwargs):
++        def receive_spooled_message(self, **kwargs):
+             if kwargs["session_id"] == "sid-bad":
+                 raise RuntimeError("session is closed")
+             self.appended.append(kwargs["session_id"])
++            return len(self.appended)
+ 
+     db = PartiallyFailingDB()
+     assert recover_pending_to_db(db) == 1
+@@ -246,15 +259,14 @@
+ 
+ 
+ def _overflow_event(text: str, session_id: str = "20260901_120000_fifo"):
+-    event = MagicMock()
+-    event.text = text
++    event = MessageEvent(
++        text=text, message_type=MessageType.TEXT,
++        source=SessionSource(
++            platform=Platform.TELEGRAM, chat_id="1572286605", chat_type="dm",
++            user_id="1572286605", user_name="tester",
++        ),
++    )
+     event.session_id = session_id
+-    event.platform = "telegram"
+-    event.sender_id = "1572286605"
+-    event.sender_name = "tester"
+-    event.reply_to = None
+-    event.media = None
+-    event.raw_event = None
+     return event
+ 
+ 
+@@ -289,8 +301,7 @@
+ 
+ 
+ def test_flushed_overflow_is_replayed_by_recover_pending_to_db(tmp_path, monkeypatch):
+-    """Round-trip: overflow payloads use the slot-flush shape, so the existing
+-    startup recovery inserts them as user rows without any new reader."""
++    """Overflow payloads retain order and enter non-model custody through the strict reader."""
+     flush_dir = _make_flush_dir(tmp_path)
+     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
+     flush_overflow_to_file({"agent:main:telegram:dm:1": [_overflow_event("orphan-1")]})
+@@ -298,11 +309,11 @@
+     db = MagicMock()
+     recovered = recover_pending_to_db(session_db=db)
+     assert recovered == 1
+-    db.append_message.assert_called_once()
+-    kwargs = db.append_message.call_args.kwargs
++    db.receive_spooled_message.assert_called_once()
++    kwargs = db.receive_spooled_message.call_args.kwargs
+     assert kwargs["session_id"] == "20260901_120000_fifo"
+-    assert kwargs["role"] == "user"
+-    assert kwargs["content"] == "orphan-1"
++    assert kwargs["message"]["text"] == "orphan-1"
++    assert kwargs["known_not_started"] is True
+     assert list(flush_dir.glob("*.json")) == []
+ 
+ 
+@@ -322,5 +333,92 @@
+     spool_dropped_transcript_message("sess-1", {"role": "user", "content": "hi"})
+ 
+     replayed = []
+-    assert drain_transcript_spool("sess-1", replayed.append) == (1, 0)
+-    assert replayed == [{"role": "user", "content": "hi"}]
++    assert drain_transcript_spool(
++        "sess-1", lambda message, _occurrence: replayed.append(message) or 1,
++    ) == (1, 0)
++    assert replayed[0]["role"] == "user" and replayed[0]["content"] == "hi"
++    assert isinstance(replayed[0]["timestamp"], int)
++
++
++def test_pending_recovery_retains_unknown_then_commits_one_non_model_custody_row(
++    tmp_path, monkeypatch,
++):
++    flush_dir = _make_flush_dir(tmp_path)
++    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
++    key = "agent:main:telegram:dm:42"
++    db = SessionDB(tmp_path / "state.db")
++    try:
++        db.create_session("sid", source="telegram", session_key=key)
++        assert flush_pending_to_file({key: "accepted before stop"}) == 1
++        spool = next(flush_dir.glob("*.json"))
++        original_receive = db.receive_spooled_message
++
++        def lose_readback(**kwargs):
++            original_receive(**kwargs)
++            raise RuntimeError("lost committed readback")
++
++        with monkeypatch.context() as broken:
++            broken.setattr(db, "receive_spooled_message", lose_readback)
++            assert recover_pending_to_db(db, session_resolver=lambda *_a, **_k: ("sid", db)) == 0
++            assert spool.exists()
++
++        assert recover_pending_to_db(db, session_resolver=lambda *_a, **_k: ("sid", db)) == 1
++        assert not spool.exists()
++        rows = db._read_all("SELECT * FROM messages WHERE session_id = 'sid'")
++        assert len(rows) == 1
++        assert rows[0]["role"] == "session_meta"
++        assert rows[0]["display_kind"] == "accepted_work_custody"
++        metadata = db._decode_display_metadata(rows[0]["display_metadata"])
++        assert metadata["known_not_started"] is True
++        assert metadata["payload"]["text"] == "accepted before stop"
++        assert db.get_messages_as_conversation("sid") == []
++    finally:
++        db.close()
++
++
++def test_pending_recovery_refuses_a_reset_origin_and_keeps_source(tmp_path, monkeypatch):
++    flush_dir = _make_flush_dir(tmp_path)
++    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
++    key = "agent:main:telegram:dm:42"
++    db = SessionDB(tmp_path / "state.db")
++    try:
++        db.create_session("old", source="telegram", session_key=key)
++        db.end_session("old", "session_reset")
++        db.create_session(
++            "new", source="telegram", session_key=key, parent_session_id="old",
++            model_config={"_reset_from": "old"},
++        )
++        assert flush_pending_to_file({key: "must not cross reset"}) == 1
++        spool = next(flush_dir.glob("*.json"))
++
++        assert recover_pending_to_db(db, session_resolver=lambda *_a, **_k: ("old", db)) == 0
++        assert spool.exists()
++        assert db.get_messages_as_conversation("old") == []
++        assert db.get_messages_as_conversation("new") == []
++    finally:
++        db.close()
++
++
++def test_boot_transcript_spool_preserves_typed_message_and_never_duplicates(tmp_path, monkeypatch):
++    flush_dir = _make_flush_dir(tmp_path)
++    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
++    db = SessionDB(tmp_path / "state.db")
++    try:
++        db.create_session("sid", source="telegram")
++        message = {
++            "role": "assistant", "content": "answer", "timestamp": 1700000000,
++            "reasoning": "kept reasoning", "api_content": "exact provider content",
++            "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "noop", "arguments": "{}"}}],
++        }
++        from gateway.shutdown_flush import spool_dropped_transcript_message
++        assert spool_dropped_transcript_message("sid", message) is not None
++
++        assert recover_pending_to_db(db) == 1
++        assert recover_pending_to_db(db) == 0
++        rows = db.get_messages("sid")
++        assert len(rows) == 1
++        assert rows[0]["reasoning"] == "kept reasoning"
++        assert rows[0]["api_content"] == "exact provider content"
++        assert rows[0]["tool_calls"][0]["id"] == "call-1"
++    finally:
++        db.close()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_telegram_ingress_delivery_gap.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_telegram_ingress_delivery_gap.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_telegram_ingress_delivery_gap.py	2026-12-02 03:19:21.190868945 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_telegram_ingress_delivery_gap.py	2026-12-04 15:31:45.578665075 +0300
+@@ -160,3 +160,61 @@
+         await adapter.handle_message(event)
+         await adapter.handle_message(event)
+     assert len([r for r in caplog.records if "no gateway message handler" in r.message]) == 1
++
++
++def _cutoff_lease(adapter, app):
++    from plugins.platforms.telegram.receipt_writer_lease import ReceiptWriterLease
++
++    lease = object.__new__(ReceiptWriterLease)
++    lease.adapter = adapter
++    lease.application = app
++    lease.path_fd = 1
++    lease.failed = lease.write_failed = lease.closing = lease.ordinary_drain = False
++    lease.transport_unproved = lease.native_stop_proved = False
++    lease.pre_cut_updates = {}
++    lease.settlement = None
++    adapter._receipt_writer_lease = lease
++    adapter._app = app
++    return lease
++
++
++@pytest.mark.asyncio
++async def test_cutoff_retains_only_exact_queued_updates_and_existing_claims():
++    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
++    retained, late = object(), object()
++    queue = asyncio.Queue()
++    queue.put_nowait(retained)
++    updater = MagicMock()
++    updater.running = True
++    updater.stop = AsyncMock(side_effect=lambda: setattr(updater, "running", False))
++    app = MagicMock(updater=updater, update_queue=queue)
++    lease = _cutoff_lease(adapter, app)
++    claim = MagicMock(key="111:1")
++    adapter._inflight_update_ids = {claim.key: claim}
++
++    result = await adapter.cutoff_external_ingress()
++
++    assert result["transport_closed"] is True and result["retained_updates"] == 1
++    assert lease.admits(app) is False
++    assert lease.admits_update(app, retained) is True
++    assert lease.admits_update(app, late) is False
++    assert lease.claim_current(app, claim) is True
++    lease.ordinary_drain = False
++    assert lease.claim_current(app, claim) is False
++
++
++@pytest.mark.asyncio
++async def test_cutoff_stop_failure_is_closed_and_unproved():
++    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
++    updater = MagicMock()
++    updater.running = True
++    updater.stop = AsyncMock(side_effect=RuntimeError("stop failed"))
++    app = MagicMock(updater=updater, update_queue=asyncio.Queue())
++    lease = _cutoff_lease(adapter, app)
++
++    result = await adapter.cutoff_external_ingress()
++
++    assert result["transport_closed"] is False
++    assert lease.closing is True and lease.ordinary_drain is True
++    assert lease.transport_unproved is True
++    assert lease.admits(app) is False
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_telegram_text_batching.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_telegram_text_batching.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_telegram_text_batching.py	2026-12-02 03:19:21.198042778 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/gateway/test_telegram_text_batching.py	2026-12-04 15:27:33.196109488 +0300
+@@ -684,3 +684,56 @@
+         assert seen == [first, next_doc]
+         assert not adapter._held_inbound_events
+         assert not adapter._held_album_dispatch_tasks
++
++    @pytest.mark.asyncio
++    async def test_album_false_handoff_reholds_suffix_without_advancing(self):
++        from gateway.platforms.event import finish_gateway_handoff
++
++        adapter = _make_adapter()
++        first = _make_event("refused")
++        first._telegram_album_order = ("album", 1)
++        second = _make_event("still held")
++        second._telegram_album_order = ("album", 2)
++        attempts = []
++
++        async def refuse(event):
++            attempts.append(event)
++            event._gateway_accepted = False
++            finish_gateway_handoff(event, False)
++
++        adapter.handle_message = refuse
++        adapter._held_inbound_events = [first, second]
++        await adapter._redispatch_held_inbound()
++
++        assert attempts == [first]
++        assert adapter._held_inbound_events == [first, second]
++
++    @pytest.mark.asyncio
++    async def test_album_waiter_cancellation_does_not_cancel_transferred_task(self):
++        from gateway.platforms.event import finish_gateway_handoff
++
++        adapter = _make_adapter()
++        event = _make_event("owned")
++        event._telegram_album_order = ("album", 1)
++        entered, release = asyncio.Event(), asyncio.Event()
++        dispatch_tasks = []
++
++        async def handle(_event):
++            dispatch_tasks.append(asyncio.current_task())
++            _event._gateway_accepted = True
++            finish_gateway_handoff(_event, True)
++            entered.set()
++            await release.wait()
++
++        adapter.handle_message = handle
++        handoff = asyncio.get_running_loop().create_future()
++        event._gateway_handoff = handoff
++        waiter = asyncio.create_task(adapter._dispatch_held_album_member(event, handoff))
++        await asyncio.wait_for(entered.wait(), timeout=2)
++        waiter.cancel()
++        await asyncio.gather(waiter, return_exceptions=True)
++
++        assert dispatch_tasks and not dispatch_tasks[0].cancelled()
++        assert not dispatch_tasks[0].done()
++        release.set()
++        await asyncio.gather(*dispatch_tasks)
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/plugins/test_telegram_update_admission.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/plugins/test_telegram_update_admission.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/plugins/test_telegram_update_admission.py	2026-12-02 03:19:21.677326965 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/plugins/test_telegram_update_admission.py	2026-12-04 15:33:46.330409341 +0300
+@@ -892,4 +892,23 @@
+         await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+         assert [e.source.chat_id for e in delivered][0] == "43"
+         same_chat = "\n".join(e.text for e in delivered if e.source.chat_id == "42")
+-        assert same_chat == "hello\nsecond"
++        assert same_chat.splitlines() == ["hello", "second"]
++
++
++@pytest.mark.asyncio
++async def test_only_exact_retained_update_dispatches_after_ingress_cutoff(monkeypatch):
++    """A stopped producer's retained queue drains; a late object never reaches a handler."""
++    async with connected(monkeypatch) as (adapter, app, delivered):
++        retained = update(app.bot, uid=900, text="retained")
++        late = update(app.bot, uid=901, text="late")
++        lease = adapter._receipt_writer_lease
++        lease.retain_pre_cut_updates([retained])
++        lease.closing = lease.ordinary_drain = True
++
++        await app.process_update(retained)
++        await app.process_update(late)
++        await asyncio.gather(*adapter._pending_text_batch_tasks.values())
++
++        assert [event.text for event in delivered] == ["retained"]
++        assert adapter._updates_dispatched_total == 1
++        assert lease.admits_update(app, late) is False
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/tools/test_bot_live_owner_delivery.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/tools/test_bot_live_owner_delivery.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/tools/test_bot_live_owner_delivery.py	2026-12-02 03:19:21.794806601 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tests/tools/test_bot_live_owner_delivery.py	2026-12-04 15:37:42.151233473 +0300
+@@ -237,7 +237,7 @@
+     unreadable.chmod(0)
+     # Uninspectable is not absent: an exact-id retry must fail closed instead of
+     # minting a fresh receipt that overwrites the possibly-live one (#109820).
+-    with pytest.raises(PermissionError):
++    with pytest.raises(mailbox.DeliveryCustodyUnknown):
+         mailbox.deliver_to_live_owner(tmp_path, owner, "same id", delivery_id="e" * 32)
+     with pytest.raises(PermissionError):
+         mailbox.read_delivery_result(tmp_path, "e" * 32)
+@@ -260,7 +260,7 @@
+     assert sum(r.message.startswith(f"bot_live_delivery: skipping unreadable ticket {'e' * 32}.json")
+                for r in caplog.records) == 1
+     # Malformed is not absent: exact-id reads fail closed rather than overwrite the receipt.
+-    with pytest.raises(ValueError):
++    with pytest.raises(mailbox.DeliveryCustodyUnknown):
+         mailbox.deliver_to_live_owner(tmp_path, owner, "same id", delivery_id="e" * 32)
+     with pytest.raises(ValueError):
+         mailbox.read_delivery_result(tmp_path, "e" * 32)
+@@ -303,3 +303,38 @@
+     assert {path: path.read_text(encoding="utf-8") for path in damaged} == damaged
+     skipped = [r.message for r in caplog.records if r.message.startswith("bot_live_delivery: skipping unreadable ticket")]
+     assert len(skipped) == len(damaged), "each damaged ticket warns once per process, not per scan"
++
++
++def test_lost_admission_readback_retries_same_record_without_a_second_write(tmp_path, monkeypatch):
++    from tools import bot_live_delivery as mailbox
++
++    owner = dict(
++        profile_home=str(tmp_path.resolve()), session_id="chat", lease_id="lease",
++        live_session_id="live",
++    )
++    delivery_id = "a" * 32
++    original_read = mailbox._read
++    original_write = mailbox._write
++    writes = []
++
++    def write_then_lose_readback(path, record):
++        original_write(path, record)
++        writes.append(path)
++
++    with monkeypatch.context() as broken:
++        broken.setattr(mailbox, "_write", write_then_lose_readback)
++        broken.setattr(mailbox, "_read", lambda _path: None)
++        with pytest.raises(mailbox.DeliveryCustodyUnknown):
++            mailbox.deliver_to_live_owner(
++                tmp_path, owner, "accepted once", delivery_id=delivery_id,
++            )
++
++    path = mailbox._root(tmp_path) / f"{delivery_id}.json"
++    assert original_read(path)["status"] == "queued"
++    retried = mailbox.deliver_to_live_owner(
++        tmp_path, owner, "accepted once", delivery_id=delivery_id,
++    )
++    assert retried["delivery_id"] == delivery_id
++    assert retried["request_id"] == delivery_id
++    assert len(writes) == 1
++    assert len(list(mailbox._root(tmp_path).glob("*.json"))) == 1
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tools/bot_live_delivery.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tools/bot_live_delivery.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tools/bot_live_delivery.py	2026-12-02 03:19:22.033972292 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/B/hermes-agent/tools/bot_live_delivery.py	2026-12-04 15:36:41.348036405 +0300
+@@ -29,6 +29,10 @@
+ _TERMINAL = frozenset({"settled", "failed", "cancelled", "ambiguous"})
+ 
+ 
++class DeliveryCustodyUnknown(RuntimeError):
++    """A mailbox write may have committed, but its exact receiver record was not verified."""
++
++
+ def find_canonical_owner(profile_home: Path | str) -> dict[str, Any] | None:
+     """Return the exact Bot Chat tip's lease, including unsupported CLI owners."""
+     from hermes_cli.active_sessions import active_session_registry_snapshot
+@@ -194,6 +198,18 @@
+     atomic_json_write(path, record, indent=None, sort_keys=True, fsync_dir=True, mode=0o600)
+ 
+ 
++def _write_and_verify(path: Path, record: dict[str, Any]) -> dict[str, Any]:
++    """Commit under the mailbox lock, then prove the same complete record by reading it back."""
++    try:
++        _write(path, record)
++        actual = _read(path)
++    except Exception as exc:
++        raise DeliveryCustodyUnknown("mailbox settlement could not be verified") from exc
++    if actual != record:
++        raise DeliveryCustodyUnknown("mailbox readback differs from the admitted record")
++    return actual
++
++
+ def deliver_to_live_owner(
+     profile_home: Path | str, owner: dict[str, Any], message: str,
+     *, delivery_id: str | None = None, author: dict[str, Any] | None = None,
+@@ -210,19 +226,21 @@
+     key = _delivery_id(delivery_id if delivery_id is not None else uuid.uuid4().hex)
+     with _locked(profile_home) as root:
+         path = root / f"{key}.json"
+-        existing = _read(path)
++        try:
++            existing = _read(path)
++        except Exception as exc:
++            raise DeliveryCustodyUnknown("existing mailbox custody could not be read") from exc
+         if existing is not None:
+             if (existing["owner"] != pinned or existing["message"] != message or existing.get("author") != author
+                     or existing.get("notification_category", "result") != notification_category):
+                 raise ValueError("delivery id already belongs to a different payload")
+             return existing
+-        record = dict(delivery_id=key, id=key, owner=pinned, **pinned,
++        record = dict(delivery_id=key, id=key, request_id=key, owner=pinned, **pinned,
+                       message=message, status="queued", created_at=time.time_ns(),
+                       sequence=_next_sequence(root), **({"author": dict(author)} if author else {}))
+         if notification_category == "diagnostic":
+             record["notification_category"] = notification_category
+-        _write(path, record)
+-        return record
++        return _write_and_verify(path, record)
+ 
+ 
+ def _matches(home: Path | str, record: dict, owner: dict) -> bool:
+@@ -269,8 +287,7 @@
+         record = min(pending, key=lambda item: (
+             item.get("sequence", item["created_at"]), item["delivery_id"]))
+         record.update(status="claimed", claimed_at=time.time_ns())
+-        _write(root / f"{record['delivery_id']}.json", record)
+-        return record
++        return _write_and_verify(root / f"{record['delivery_id']}.json", record)
+ 
+ 
+ def complete_delivery(
+@@ -294,8 +311,7 @@
+         if record["status"] != "claimed":
+             raise ValueError("delivery must be claimed before completion")
+         record.update(outcome, completed_at=time.time_ns())
+-        _write(path, record)
+-        return record
++        return _write_and_verify(path, record)
+ 
+ 
+ def cancel_queued_delivery(
+@@ -313,8 +329,7 @@
+             return record
+         record.update(status="cancelled", reply="", error=error, reason=reason,
+                       completed_at=time.time_ns())
+-        _write(path, record)
+-        return record
++        return _write_and_verify(path, record)
+ 
+ 
+ def read_delivery_result(profile_home: Path | str, delivery_id: str) -> dict[str, Any] | None:

@@ -1,0 +1,2230 @@
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/cron/bot_chat_delivery.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/cron/bot_chat_delivery.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/cron/bot_chat_delivery.py	2026-12-02 03:19:19.633028038 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/cron/bot_chat_delivery.py	2026-12-04 14:46:12.098293606 +0300
+@@ -9,6 +9,7 @@
+ import json
+ import logging
+ import threading
++import time
+ from pathlib import Path
+ 
+ from hermes_cli.active_sessions import _FileLock
+@@ -17,8 +18,9 @@
+ 
+ logger = logging.getLogger(__name__)
+ _warned_unreadable: set[Path] = set()
+-_running: set[Path] = set()
+-_running_lock = threading.Lock()
++_workers: dict[Path, threading.Thread] = {}
++_workers_lock = threading.Lock()
++_accepting = True
+ 
+ 
+ def _root() -> Path:
+@@ -152,14 +154,7 @@
+         return
+     from hermes_cli.backend_retirement import retirement
+ 
+-    with _running_lock:
+-        if home in _running or not retirement.acquire():
+-            return
+-        _running.add(home)
+-
+     def release():
+-        with _running_lock:
+-            _running.discard(home)
+         retirement.release()
+ 
+     def run():
+@@ -168,9 +163,41 @@
+         finally:
+             release()
+ 
+-    try:
+-        threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True,
+-                         name="cron-bot-chat-drain").start()
+-    except BaseException:
+-        release()
+-        raise
++    with _workers_lock:
++        for worker_home, worker in list(_workers.items()):
++            if not worker.is_alive():
++                _workers.pop(worker_home, None)
++        if not _accepting or home in _workers or not retirement.acquire():
++            return
++        worker = threading.Thread(
++            target=contextvars.copy_context().run, args=(run,), daemon=True,
++            name="cron-bot-chat-drain",
++        )
++        _workers[home] = worker
++        try:
++            worker.start()
++        except BaseException:
++            _workers.pop(home, None)
++            release()
++            raise
++
++
++def stop_and_join(timeout: float = 5.0) -> bool:
++    """Fence detached delivery starts and join every worker created by this module."""
++    global _accepting
++    deadline = time.monotonic() + max(0.0, timeout)
++    with _workers_lock:
++        _accepting = False
++        workers = tuple(_workers.values())
++    for worker in workers:
++        if worker is threading.current_thread():
++            return False
++        worker.join(max(0.0, deadline - time.monotonic()))
++    settled = all(not worker.is_alive() for worker in workers)
++    if settled:
++        with _workers_lock:
++            for worker in workers:
++                for home, current in list(_workers.items()):
++                    if current is worker:
++                        _workers.pop(home, None)
++    return settled
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/cron/scheduler.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/cron/scheduler.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/cron/scheduler.py	2026-12-02 03:19:19.635967951 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/cron/scheduler.py	2026-12-04 15:46:57.462033276 +0300
+@@ -643,6 +643,10 @@
+ # in-flight key -> stale-inflight allowance (s), resolved once per run by get_wedged_job_ids.
+ _running_allowance_s: dict = {}
+ _running_futures: dict = {}
++_physical_futures: set = set()
++_worker_processes: dict = {}
++_worker_pids_physical: dict = {}
++_accepting = True
+ 
+ # Installed in ``_running_futures`` at claim time so a sweep landing before ``pool.submit`` returns
+ # never sees ``missing`` and releases a claim about to get its future.
+@@ -810,20 +814,52 @@
+         return key in _running_job_ids or key in _running_fire_owners
+ 
+ 
+-def _record_external_cron_worker(job_id: str, pid: Any, *, scope_isolated: bool) -> None:
++def _track_physical_future(key, future) -> None:
++    if future is _FUTURE_PENDING or not isinstance(future, concurrent.futures.Future):
++        return
++    _physical_futures.add(future)
++    future.add_done_callback(_physical_futures.discard)
++
++
++def _worker_pid_alive(pid: Any) -> bool:
++    try:
++        from gateway.status import _pid_exists
++        return _pid_exists(int(pid))
++    except Exception:
++        return True
++
++
++def _release_settled_worker(key, process=None) -> None:
++    """Release physical process records only after both launcher and worker are gone."""
++    with _running_lock:
++        process = process or _worker_processes.get(key)
++        pid = _worker_pids_physical.get(key)
++        process_alive = process is not None and process.poll() is None
++        if not process_alive and (pid is None or not _worker_pid_alive(pid)):
++            _worker_processes.pop(key, None)
++            _worker_pids_physical.pop(key, None)
++
++
++def _record_external_cron_worker(
++    job_id: str, pid: Any, *, scope_isolated: bool, process: Optional[subprocess.Popen] = None
++) -> None:
+     """Record the external worker holding *job_id* so a drain observer can name it, and whether
+     its scope isolates it from this process.
+ 
+     ``scope_isolated`` is the strong form of restart-safety: only a ``scoped`` dispatch
+     (``GatewayChildDispatch``) puts the worker in its own transient systemd scope, outside the
+     gateway cgroup. A ``degraded`` worker is still external but shares the cgroup and dies with a
+-    systemd stop, so it must NOT be listed as restart-safe. Called once per accepted handoff;
+-    both maps are cleared by ``release_running_job`` and by the worker waiter's ``finally``.
++    systemd stop, so it must NOT be listed as restart-safe. The Popen is retained from spawn;
++    an acknowledgement may replace its launcher PID with the actual worker PID. Physical records
++    are released only after both have exited, separately from logical ``release_running_job``.
+     """
+     key = _inflight_key(job_id)
+     with _running_lock:
+         with contextlib.suppress(TypeError, ValueError):
+             _running_worker_pids[key] = int(pid)
++            _worker_pids_physical[key] = int(pid)
++        if process is not None:
++            _worker_processes[key] = process
+         if scope_isolated:
+             _scope_isolated_job_ids.add(key)
+ 
+@@ -847,7 +883,8 @@
+ 
+     key = _inflight_key(job_id, _remember_inflight_home(_get_hermes_home()))
+     with retirement.work() as admitted, _running_lock:
+-        if not admitted or key in _running_job_ids:
++        if (not admitted or not _accepting or key in _running_job_ids
++                or key in _worker_pids_physical):
+             return False
+         _running_job_ids.add(key)
+         # Same critical section as the add: no window where an in-flight id lacks an age the sweep
+@@ -855,6 +892,7 @@
+         _running_since[key] = time.time()
+         _running_futures[key] = future
+         _running_registration_owners[key] = owner
++        _track_physical_future(key, future)
+         return True
+ 
+ 
+@@ -1266,11 +1304,15 @@
+     a single process-global pool is created by whichever profile the multiplexing gateway ticks
+     first and then silently imposes that profile's limit on every other profile.
+     """
++    if not _accepting:
++        raise RuntimeError("cron scheduler is stopping")
+     home = hermes_home_key(_remember_inflight_home(_get_hermes_home()))
+     pool = _parallel_pools.get(home)
+     if pool is None or _parallel_pool_max_workers.get(home) != max_workers:
+         if pool is not None:
+             pool.shutdown(wait=False, cancel_futures=False)
++            if any(thread.is_alive() for thread in getattr(pool, "_threads", ())):
++                raise RuntimeError(f"previous cron pool for {home} is still settling")
+         pool = concurrent.futures.ThreadPoolExecutor(
+             max_workers=max_workers, thread_name_prefix="cron-parallel")
+         _parallel_pools[home] = pool
+@@ -1283,14 +1325,17 @@
+ 
+     Pools are per home and used to live until ``atexit``: a host that serves many profiles — or
+     churns them — accumulated one ThreadPoolExecutor and its live ``cron-parallel`` threads per
+-    home ever ticked, and a deleted profile's pool was never reclaimed. ``wait=False`` so the
+-    ticker is never blocked; queued work still drains before the executor dies.
++    home ever ticked, and a deleted profile's pool was never reclaimed. ``wait=False`` keeps the
++    ticker responsive; live workers remain tracked until a later reap or final physical join.
+     """
+     for key in list(home_keys):
+-        pool = _parallel_pools.pop(key, None)
+-        _parallel_pool_max_workers.pop(key, None)
++        pool = _parallel_pools.get(key)
+         if pool is not None:
+             pool.shutdown(wait=False, cancel_futures=False)
++            if any(thread.is_alive() for thread in getattr(pool, "_threads", ())):
++                continue
++        _parallel_pools.pop(key, None)
++        _parallel_pool_max_workers.pop(key, None)
+ 
+ 
+ def _shutdown_parallel_pool() -> None:
+@@ -1301,6 +1346,59 @@
+     _parallel_pool_max_workers.clear()
+ 
+ 
++def join_cron_producers(timeout: float = 5.0) -> bool:
++    """Fence dispatch and physically settle futures, external workers, and pool threads."""
++    global _accepting
++    deadline = time.monotonic() + max(0.0, timeout)
++    with _running_lock:
++        _accepting = False
++    while True:
++        with _running_lock:
++            futures = {future for future in _physical_futures if not future.done()}
++            processes = dict(_worker_processes)
++            worker_pids = dict(_worker_pids_physical)
++            claims = bool(_running_job_ids)
++        for key, process in processes.items():
++            if process.poll() is None:
++                try:
++                    process.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
++                except subprocess.TimeoutExpired:
++                    pass
++            _release_settled_worker(key, process)
++        with _running_lock:
++            futures = {future for future in _physical_futures if not future.done()}
++            claims = bool(_running_job_ids)
++            worker_pids = dict(_worker_pids_physical)
++            processes = dict(_worker_processes)
++        if not futures and not claims and not processes and not worker_pids:
++            break
++        remaining = deadline - time.monotonic()
++        if remaining <= 0:
++            return False
++        if futures:
++            concurrent.futures.wait(futures, timeout=remaining)
++        else:
++            time.sleep(min(0.01, remaining))
++
++    pools = list(_parallel_pools.values())
++    for pool in pools:
++        pool.shutdown(wait=False, cancel_futures=False)
++    for pool in pools:
++        for thread in tuple(getattr(pool, "_threads", ())):
++            if thread is threading.current_thread():
++                return False
++            thread.join(max(0.0, deadline - time.monotonic()))
++            if thread.is_alive():
++                return False
++    with _running_lock:
++        settled = not _physical_futures and not _running_job_ids
++        settled = settled and not _worker_processes and not _worker_pids_physical
++    if settled:
++        _parallel_pools.clear()
++        _parallel_pool_max_workers.clear()
++    return settled
++
++
+ atexit.register(_shutdown_parallel_pool)
+ # Per-fire usage audit log; resolves via _get_hermes_home() so profile-scoped paths work.
+ def _usage_audit_path() -> Path:
+@@ -3581,15 +3679,11 @@
+         except subprocess.TimeoutExpired:
+             if not _is_terminal():
+                 continue
+-            # Recovery can win between the timeout and this ledger read. If
+-            # the worker has since exited, consume its diagnostics below before
+-            # cleanup; only a still-live terminal worker needs background reaping.
++            # A terminal row is not process completion. Keep the synchronous
++            # owner until the actual worker exits; final shutdown also retains Popen.
+             returncode = process.poll()
+             if returncode is None:
+-                from cron.scheduler_detached_worker import reap_terminal_worker_in_background
+-
+-                reap_terminal_worker_in_background(process)
+-                return True
++                continue
+         # The worker can commit its terminal row and exit between the first
+         # read and wait(). Re-read the exact attempt before declaring that
+         # it died without terminalizing.
+@@ -3657,6 +3751,8 @@
+                 stale.unlink(missing_ok=True)
+             except OSError:
+                 pass
++        if job_id is not None:
++            _release_settled_worker(_inflight_key(job_id), process)
+ 
+ 
+ def _launch_external_cron_worker(job: dict) -> bool:
+@@ -3796,6 +3892,9 @@
+         stderr_path.unlink(missing_ok=True)
+         raise
+ 
++    _record_external_cron_worker(
++        job_id, getattr(process, "pid", None), scope_isolated=dispatch.mode == "scoped", process=process
++    )
+     with _running_lock:
+         _restart_safe_waiter_job_ids.add(_inflight_key(job_id))
+ 
+@@ -3850,6 +3949,7 @@
+                 job_id,
+                 acknowledgement.get("pid") or process.pid,
+                 scope_isolated=dispatch.mode == "scoped",
++                process=process,
+             )
+             return _wait_for_external_cron_worker(
+                 process,
+@@ -3862,6 +3962,7 @@
+         if returncode is not None:
+             with _running_lock:
+                 _restart_safe_waiter_job_ids.discard(_inflight_key(job_id))
++            _release_settled_worker(_inflight_key(job_id), process)
+             payload_path.unlink(missing_ok=True)
+             from cron.scheduler_diagnostics import external_worker_stderr_tail
+             stderr_tail = external_worker_stderr_tail(stderr_path)
+@@ -4380,6 +4481,7 @@
+         _submit_key = _inflight_key(job_id, _claim_home)
+         if _running_registration_owners.get(_submit_key) is registration_owner:
+             _running_futures[_submit_key] = fut
++        _track_physical_future(_submit_key, fut)
+     return fut
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/cron/scheduler_thread.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/cron/scheduler_thread.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/cron/scheduler_thread.py	2026-12-02 03:19:19.637989160 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/cron/scheduler_thread.py	2026-12-04 14:45:08.470056754 +0300
+@@ -23,6 +23,7 @@
+                  stop_event: threading.Event, name: str = "cron-scheduler") -> None:
+         self._target, self._args, self._kwargs = target, args, dict(kwargs or {})
+         self._stop_event, self._name = stop_event, name
++        self._lifecycle_lock = threading.Lock()
+         # An external provider's start() (Chronos) arms remote one-shots and RETURNS by design;
+         # only a target that escaped with an exception is a dead ticker worth respawning.
+         self._crashed = False
+@@ -41,24 +42,40 @@
+         return threading.Thread(target=self._run, daemon=True, name=self._name)
+ 
+     def start(self) -> None:
+-        self._thread.start()
++        with self._lifecycle_lock:
++            if not self._stop_event.is_set():
++                self._thread.start()
+ 
+     def is_alive(self) -> bool:
+-        return self._thread.is_alive()
++        with self._lifecycle_lock:
++            return self._thread.is_alive()
+ 
+     def join(self, timeout: float | None = None) -> None:
+-        self._thread.join(timeout)
++        with self._lifecycle_lock:
++            thread = self._thread
++        thread.join(timeout)
++
++    def stop_and_join(self, timeout: float | None = None) -> bool:
++        """Fence restarts first, then physically join the thread current at that fence."""
++        with self._lifecycle_lock:
++            self._stop_event.set()
++            thread = self._thread
++        if thread is threading.current_thread():
++            return False
++        thread.join(timeout)
++        return not thread.is_alive()
+ 
+     def restart_if_dead(self) -> bool:
+-        """Respawn the ticker when it crashed without ``stop_event``; True when a restart happened."""
+-        if self._stop_event.is_set() or self._thread.is_alive() or not self._crashed:
+-            return False
+-        self.restarts += 1
+-        logger.error(
+-            "Cron ticker thread %r died without a stop request; restarting (restart #%d). Scheduled jobs "
+-            "did not fire while it was down — check errors.log for the escaping exception.",
+-            self._name, self.restarts,
+-        )
+-        self._thread = self._spawn()
+-        self._thread.start()
+-        return True
++        """Respawn the ticker only while its lifecycle still accepts new work."""
++        with self._lifecycle_lock:
++            if self._stop_event.is_set() or self._thread.is_alive() or not self._crashed:
++                return False
++            self.restarts += 1
++            logger.error(
++                "Cron ticker thread %r died without a stop request; restarting (restart #%d). Scheduled jobs "
++                "did not fire while it was down — check errors.log for the escaping exception.",
++                self._name, self.restarts,
++            )
++            self._thread = self._spawn()
++            self._thread.start()
++            return True
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/control_socket.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/control_socket.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/control_socket.py	2026-12-02 03:19:19.698460236 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/control_socket.py	2026-12-04 14:50:21.516222045 +0300
+@@ -10,6 +10,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import concurrent.futures
+ import contextlib
+ from dataclasses import dataclass
+ from functools import partial
+@@ -23,6 +24,7 @@
+ import struct
+ import sys
+ import tempfile
++import threading
+ import time
+ from pathlib import Path
+ from typing import Any, Callable, Optional
+@@ -158,11 +160,27 @@
+         self._pointer_file: Optional[Path] = None
+         self._handlers: dict[str, Callable[..., dict[str, Any]]] = {
+             "identify": build_identify_payload, "status": build_status_payload, **(verb_handlers or {})}
++        self._handler_joins = tuple(
++            getattr(handler, "join_physical", None) for handler in self._handlers.values()
++            if callable(getattr(handler, "join_physical", None))
++        )
++        self._state_lock = threading.Lock()
++        self._accepting = True
++        self._connection_tasks: set[asyncio.Task] = set()
++        self._handler_futures: set[concurrent.futures.Future] = set()
++        self._join_tasks: set[asyncio.Task] = set()
++        self._join_results: list[bool] = []
++        self._executor = concurrent.futures.ThreadPoolExecutor(
++            max_workers=4, thread_name_prefix="gateway-control"
++        )
++        self._executor_threads: tuple[threading.Thread, ...] = ()
+         from hermes_cli.friday_gateway_owner import bind_identify
+         self._handlers["identify"] = bind_identify(self._home, self._handlers["identify"])
+ 
+     async def start(self) -> bool:
+         """Bind and start serving. Returns True on success, False otherwise."""
++        if not self._accepting:
++            return False
+         try:
+             return await (self._start_windows() if _IS_WINDOWS else self._start_posix())
+         except Exception as exc:
+@@ -256,13 +274,17 @@
+         logger.info("Gateway control pipe listening at %s", pipe_name)
+         return self._pipe_server is not None
+ 
+-    async def stop(self, *, drain: bool = True) -> None:
+-        """Stop serving and remove the socket/pointer files."""
++    async def stop(self, *, drain: bool = True, deadline: Optional[float] = None) -> bool:
++        """Fence new requests, then join handlers and owned executor threads within one deadline."""
++        deadline = time.monotonic() + _DEFAULT_CLIENT_TIMEOUT if deadline is None else deadline
++        with self._state_lock:
++            self._accepting = False
++            executor = self._executor
+         if self._server is not None:
+             self._server.close()
+             if drain:
+-                with contextlib.suppress(Exception):
+-                    await self._server.wait_closed()
++                wait_closed = asyncio.create_task(self._server.wait_closed())
++                self._connection_tasks.add(wait_closed)
+             else:
+                 abort_clients = getattr(self._server, "abort_clients", None)
+                 if abort_clients is not None:
+@@ -271,9 +293,60 @@
+             with contextlib.suppress(Exception):
+                 self._pipe_server.close()
+         self._server = self._pipe_server = None
+-        self._posix_bind_identity = None
+-        self._posix_generation = None
+-        self.cleanup_files()
++
++        current = asyncio.current_task()
++        connections = {task for task in self._connection_tasks if task is not current and not task.done()}
++        for task in connections:
++            task.cancel()
++        for join in self._handler_joins:
++            self._join_tasks.add(asyncio.create_task(join(deadline=deadline)))
++
++        while True:
++            for task in tuple(self._join_tasks):
++                if not task.done():
++                    continue
++                self._join_tasks.discard(task)
++                try:
++                    self._join_results.append(task.result() is True)
++                except BaseException:
++                    self._join_results.append(False)
++            connections = {
++                task for task in self._connection_tasks if task is not current and not task.done()
++            }
++            futures = tuple(job for job in self._handler_futures if not job.done())
++            waiters = [
++                *connections, *self._join_tasks,
++                *(asyncio.wrap_future(job) for job in futures),
++            ]
++            if not waiters:
++                break
++            remaining = max(0.0, deadline - time.monotonic())
++            if remaining <= 0:
++                break
++            await asyncio.wait(waiters, timeout=remaining)
++
++        if executor is not None:
++            if not self._executor_threads:
++                executor.shutdown(wait=False)
++                self._executor_threads = tuple(getattr(executor, "_threads", ()))
++            for thread in self._executor_threads:
++                while thread.is_alive() and time.monotonic() < deadline:
++                    await asyncio.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
++                if not thread.is_alive():
++                    thread.join(0)
++        settled = (
++            all(task.done() for task in self._connection_tasks)
++            and all(job.done() for job in self._handler_futures)
++            and not self._join_tasks
++            and all(self._join_results)
++            and all(not thread.is_alive() for thread in self._executor_threads)
++        )
++        if settled:
++            self._posix_bind_identity = None
++            self._posix_generation = None
++            self._executor = None
++            self.cleanup_files()
++        return settled
+ 
+     def cleanup_files(self) -> None:
+         """Best-effort removal of socket + pointer files (atexit-safe)."""
+@@ -320,19 +393,30 @@
+         return encoded + b"\n"
+ 
+     async def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        task = asyncio.current_task()
++        if task is not None:
++            self._connection_tasks.add(task)
++            task.add_done_callback(self._connection_tasks.discard)
+         try:
+             raw = await asyncio.wait_for(reader.readline(), timeout=_DEFAULT_CLIENT_TIMEOUT)
+             if not raw or len(raw) > _MAX_REQUEST_BYTES:
+                 return
+-            # Handlers read disk; keep that off the loop that drives every platform
+-            # adapter so a fast-polling consumer can't stall heartbeats.
+             peer = _unix_peer(writer.get_extra_info("socket"))
+             handler = partial(self.handle_request_line, raw.rstrip(b"\n"), peer=peer)
+-            response = await asyncio.get_running_loop().run_in_executor(None, handler)
++            with self._state_lock:
++                if not self._accepting or self._executor is None:
++                    return
++                job = self._executor.submit(handler)
++                self._handler_futures.add(job)
++                job.add_done_callback(self._handler_futures.discard)
++            # Disconnect/cancellation closes only the reply path. The actual job stays retained.
++            response = await asyncio.shield(asyncio.wrap_future(job))
+             writer.write(response)
+             await writer.drain()
+         except (asyncio.TimeoutError, ConnectionError, OSError):
+             pass
++        except asyncio.CancelledError:
++            raise
+         except Exception:
+             logger.debug("Control socket connection handler error", exc_info=True)
+         finally:
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/d02_receiver_control.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/d02_receiver_control.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/d02_receiver_control.py	2026-12-02 03:19:19.699496141 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/d02_receiver_control.py	2026-12-04 14:52:32.149708318 +0300
+@@ -10,6 +10,7 @@
+ from pathlib import Path
+ import re
+ import stat
++import threading
+ import time
+ 
+ from .d02_receiver_state import check_receiver_state
+@@ -190,22 +191,67 @@
+         self.select_route = select_route
+         self.check_rights = check_rights
+         self._private_job = None
++        self._private_executor = None
++        self._loop_jobs = set()
++        self._lifecycle_lock = threading.Lock()
++        self._accepting = True
+ 
+     def doc(self, reference, **options):
+         return _private_doc(reference, self.read_owned, **options)
+ 
+     async def _run_private(self, deadline, fn, *args):
+         require(time.monotonic() < deadline, "d02_control_private_work_expired")
+-        # Socket handlers synchronously await the owning loop from its default
+-        # executor. A nested submission to that pool can starve its own caller.
+-        require(self._private_job is None or self._private_job.done(), "d02_control_private_work_owned")
+-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="friday-d02")
+-        try:
+-            job = self._private_job = executor.submit(copy_context().run, fn, *args)
+-        finally:
+-            executor.shutdown(wait=False)
++        # Socket handlers synchronously await the owning loop from another
++        # executor. Keep the actual private future and its worker until final join.
++        with self._lifecycle_lock:
++            require(self._accepting, "d02_control_private_work_closed")
++            require(self._private_job is None or self._private_job.done(), "d02_control_private_work_owned")
++            if self._private_executor is None:
++                self._private_executor = concurrent.futures.ThreadPoolExecutor(
++                    max_workers=1, thread_name_prefix="friday-d02"
++                )
++            job = self._private_job = self._private_executor.submit(copy_context().run, fn, *args)
+         async with asyncio.timeout_at(deadline):
+-            return await asyncio.wrap_future(job)
++            return await asyncio.shield(asyncio.wrap_future(job))
++
++    async def join_physical(self, *, deadline):
++        """Join the private child before its dependent loop tasks; retain everything on failure."""
++        with self._lifecycle_lock:
++            self._accepting = False
++            job, executor = self._private_job, self._private_executor
++            loop_jobs = tuple(self._loop_jobs)
++        if job is not None and not job.done():
++            remaining = max(0.0, deadline - time.monotonic())
++            if remaining <= 0:
++                return False
++            _done, pending = await asyncio.wait(
++                {asyncio.wrap_future(job)}, timeout=remaining
++            )
++            if pending or not job.done():
++                return False
++        if loop_jobs:
++            _done, pending = await asyncio.wait(
++                {asyncio.wrap_future(loop_job) for loop_job in loop_jobs},
++                timeout=max(0.0, deadline - time.monotonic()),
++            )
++            if pending:
++                return False
++        if executor is not None:
++            executor.shutdown(wait=False)
++            for thread in tuple(getattr(executor, "_threads", ())):
++                while thread.is_alive() and time.monotonic() < deadline:
++                    await asyncio.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
++                if thread.is_alive():
++                    return False
++                thread.join(0)
++        with self._lifecycle_lock:
++            settled = all(loop_job.done() for loop_job in self._loop_jobs)
++            settled = settled and (job is None or job.done())
++            if settled:
++                self._loop_jobs.clear()
++                self._private_job = None
++                self._private_executor = None
++            return settled
+ 
+     @staticmethod
+     def _rights_current(witness, transport_deadline):
+@@ -940,7 +986,13 @@
+             budget = {"arm": ARM_SECONDS, "confirm": SHORT_SECONDS, "cutoff": SHORT_SECONDS,
+                       "finalize": _RESERVE}[request["action"]]
+             deadline = min(time.monotonic() + budget, request["expires_monotonic"])
+-            future = asyncio.run_coroutine_threadsafe(self.dispatch(params["root_request"], deadline), loop)
++            with self._lifecycle_lock:
++                if not self._accepting:
++                    return {"accepted": False, "error": "d02_receiver_control_closed", "no_retry": True}
++                future = asyncio.run_coroutine_threadsafe(
++                    self.dispatch(params["root_request"], deadline), loop
++                )
++                self._loop_jobs.add(future)
+             return future.result(timeout=max(0, deadline - time.monotonic()))
+         except concurrent.futures.TimeoutError:
+             if future is not None:
+@@ -1009,7 +1061,15 @@
+ 
+     controller = control_type(home=home, slot=slot, store=store, read_owned=read_owned,
+                                  select_route=select, check_rights=rights)
+-    return lambda params: controller.handle(params, loop)
++    from functools import partial
++
++    handler = partial(controller.handle, loop=loop)
++
++    async def join_physical(*, deadline):
++        return await controller.join_physical(deadline=deadline)
++
++    handler.join_physical = join_physical
++    return handler
+ 
+ 
+ def ordinary_d02_receiver_verb(runner, loop):
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/hosted_room_native.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/hosted_room_native.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/hosted_room_native.py	2026-12-02 03:19:19.704593464 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/hosted_room_native.py	2026-12-04 15:24:14.996887866 +0300
+@@ -23,6 +23,8 @@
+     """One existing service/worker per native gateway; no dashboard/CLI authority."""
+     from tui_gateway.hosted_room_service import HostedRoomService
+     with _SERVICE_LOCK:
++        if getattr(runner, "_native_hosted_room_stop_requested", False):
++            raise RoomConsentDenied()
+         service = getattr(runner, "_native_hosted_room_service", None)
+         if service is None:
+             service = HostedRoomService(None)
+@@ -33,8 +35,9 @@
+ 
+ def stop_native_room_service(runner, *, timeout=5.0):
+     with _SERVICE_LOCK:
++        runner._native_hosted_room_stop_requested = True
+         service = getattr(runner, "_native_hosted_room_service", None)
+-    return True if service is None else service.stop(timeout=timeout)
++        return True if service is None else service.stop(timeout=timeout)
+ 
+ 
+ async def dispatch_native_room(runner, event, source, *, is_internal=False):
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_adapters.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/run_adapters.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_adapters.py	2026-12-02 03:19:19.728968675 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/run_adapters.py	2026-12-04 14:43:06.486602680 +0300
+@@ -85,15 +85,13 @@
+         return task in done
+ 
+     async def _await_adapter_cleanup_with_timeout(self, awaitable: Awaitable[Any], timeout: float) -> bool:
+-        """Await adapter cleanup with a detach-on-deadline bound; True when it completed."""
+-        if timeout <= 0:
+-            await awaitable
+-            return True
++        """Await the retained cleanup task; timeout/cancellation never proves that it finished."""
+         task = asyncio.ensure_future(awaitable)
+         custody = getattr(self, "_startup_cleanup_tasks", None)
+-        if custody is not None:
+-            self._track_task_in(custody, task)
+-        if not await self._wait_or_detach(task, timeout):
++        if not isinstance(custody, set):
++            custody = self._startup_cleanup_tasks = set()
++        self._track_task_in(custody, task)
++        if timeout > 0 and not await self._wait_or_detach(task, timeout):
+             return False
+         await task
+         return True
+@@ -113,38 +111,41 @@
+             return True
+         return False
+ 
+-    async def _bounded_adapter_teardown(self, adapter, platform, *, profile: Optional[str] = None) -> None:
+-        """Tear down one adapter on the shutdown path with bounded awaits (never raises). Unbounded,
+-        a half-dead transport stalls past systemd's ``TimeoutStopSec``; the SIGKILL skips ``atexit``
+-        PID-file cleanup and the next start dies with "PID file race lost".
+-
+-        Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
+-        network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
+-        """
++    async def _bounded_adapter_teardown(self, adapter, platform, *, profile: Optional[str] = None) -> bool:
++        """Tear down one adapter and report whether both physical cleanup calls completed."""
+         timeout = self._adapter_disconnect_timeout_secs()
+         suffix = f" (profile: {profile})" if profile else ""
+         started_at = time.monotonic()
++        cancelled = False
+         try:
+-            if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
++            cancelled = await self._await_adapter_cleanup_with_timeout(
++                adapter.cancel_background_tasks(), timeout
++            )
++            if not cancelled:
+                 logger.warning(
+                     "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",
+                     platform.value, timeout, suffix,
+                 )
+         except Exception as e:
+             logger.debug("✗ %s background-task cancel error%s: %s", platform.value, suffix, e)
+-        with _log_suppressed(
+-            logging.ERROR, "✗ %s disconnect error after %.2fs%s: %s",
+-            platform.value, time.monotonic() - started_at, suffix,
+-        ):
+-            if await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout):
+-                logger.info(
+-                    "✓ %s disconnected (%.2fs)%s", platform.value, time.monotonic() - started_at, suffix,
+-                )
+-            else:
+-                logger.warning(
+-                    "✗ %s disconnect timed out after %.1fs - forcing continue%s",
+-                    platform.value, timeout, suffix,
+-                )
++        try:
++            disconnected = await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout)
++        except Exception as e:
++            logger.error(
++                "✗ %s disconnect error after %.2fs%s: %s",
++                platform.value, time.monotonic() - started_at, suffix, e,
++            )
++            disconnected = False
++        if disconnected:
++            logger.info(
++                "✓ %s disconnected (%.2fs)%s", platform.value, time.monotonic() - started_at, suffix,
++            )
++        else:
++            logger.warning(
++                "✗ %s disconnect timed out after %.1fs - forcing continue%s",
++                platform.value, timeout, suffix,
++            )
++        return cancelled and disconnected
+ 
+     @staticmethod
+     def _env_timeout_override(name: str) -> Optional[float]:
+@@ -266,7 +267,7 @@
+ 
+         Idempotent if already queued. See #80598.
+         """
+-        if not adapter.fatal_error_retryable:
++        if not adapter.fatal_error_retryable or self._adapter_stop_requested():
+             return False
+         platform_config = self.config.platforms.get(adapter.platform)
+         if not platform_config:
+@@ -361,9 +362,9 @@
+                         "%s adapter was lost without entering the reconnection "
+                         "queue; exiting gateway so the service manager restarts it.", platform.value,
+                     )
+-                    self._exit_reason = f"{platform.value} adapter lost without reconnection queue"
+-                    self._exit_with_failure = True
+-                    await self.stop()
++                    self._request_stop_and_return(
++                        f"{platform.value} adapter lost without reconnection queue", failure=True
++                    )
+ 
+     def _queue_retryable_best_effort(self, adapter: BasePlatformAdapter, why: str) -> None:
+         with _log_suppressed(
+@@ -422,13 +423,12 @@
+                 )
+                 self._ensure_reconnect_watcher_running()
+                 return
+-            self._exit_reason = adapter.fatal_error_message or "All messaging adapters disconnected"
++            reason = adapter.fatal_error_message or "All messaging adapters disconnected"
+             if adapter.fatal_error_retryable:
+-                self._exit_with_failure = True
+                 logger.error("No connected messaging platforms remain. Shutting down gateway for service restart.")
+             else:
+                 logger.error("No connected messaging platforms remain. Shutting down gateway cleanly.")
+-            await self.stop()
++            self._request_stop_and_return(reason, failure=adapter.fatal_error_retryable)
+         elif not self.adapters and self._failed_platforms:
+             # All down but queued: stay alive (cron runs, watcher recovers) rather than restart-loop.
+             logger.warning(
+@@ -453,11 +453,67 @@
+         task.add_done_callback(tasks.discard)
+         return task
+ 
++    def _request_stop_and_return(self, reason: str, *, failure: bool = False, cleanly: bool = False):
++        """Latch the first reason and actual stop owner without waiting for it to drain this caller."""
++        if not getattr(self, "_exit_reason", None):
++            self._exit_reason = reason
++        if failure:
++            self._exit_with_failure = True
++            self._exit_cleanly = False
++        elif cleanly and not getattr(self, "_exit_with_failure", False):
++            self._exit_cleanly = True
++        owner = getattr(self, "_stop_task", None)
++        if owner is None:
++            from gateway.run import GatewayRunner
++
++            owner = Context().run(lambda: asyncio.create_task(GatewayRunner._stop_impl(self)))
++            self._stop_task = owner
++            wake = getattr(self, "_wake_for_terminal_stop", None)
++            if wake is not None:
++                owner.add_done_callback(wake)
++        return owner
++
+     def _request_clean_exit(self, reason: str) -> None:
+-        self._exit_cleanly = True
+-        self._exit_reason = reason
++        self._request_stop_and_return(reason, cleanly=True)
+         self._shutdown_event.set()
+ 
++    def _adapter_stop_requested(self) -> bool:
++        shutdown = getattr(self, "_shutdown_event", None)
++        return bool(
++            (shutdown is not None and shutdown.is_set()) or getattr(self, "_stop_task", None) is not None
++        )
++
++    def _adapter_work_allowed(self) -> bool:
++        return bool(getattr(self, "_running", False)) and not self._adapter_stop_requested()
++
++    async def _join_adapter_producers(self, *, deadline: float) -> bool:
++        """Join retained adapter/fatal/reconnect tasks without turning a timeout into completion."""
++        current = asyncio.current_task()
++        tasks = {
++            task
++            for name in ("_fatal_handler_tasks", "_startup_cleanup_tasks", "_background_tasks")
++            for task in (getattr(self, name, None) or set())
++            if isinstance(task, asyncio.Future) and task is not current
++            and task is not getattr(self, "_stop_task", None)
++        }
++        reconnect = getattr(self, "_reconnect_watcher_task", None)
++        if isinstance(reconnect, asyncio.Future) and reconnect is not current:
++            tasks.add(reconnect)
++        for pending in (getattr(self, "_profile_failed_platforms", None) or {}).values():
++            if isinstance(pending, dict):
++                tasks.update(
++                    task for task in pending.values()
++                    if isinstance(task, asyncio.Future) and task is not current
++                )
++        if not tasks:
++            return True
++        done, pending = await asyncio.wait(
++            tasks, timeout=max(0.0, deadline - time.monotonic())
++        )
++        if done:
++            await asyncio.gather(*done, return_exceptions=True)
++        return not pending
++
+     @staticmethod
+     def _supervised_backoff(attempt: int) -> float:
+         """Capped exponential respawn delay (a method so tests can collapse the schedule)."""
+@@ -504,7 +560,7 @@
+                 # Clean return = deliberate shutdown or a self-disabling watcher; NEVER respawn.
+                 return
+             logger.error("Supervised task %s died: %r", name, exc, exc_info=exc)
+-            if not (restart and self._running):
++            if not (restart and self._adapter_work_allowed()):
+                 return
+             # A healthy run before the crash is a FRESH failure, not a crash-loop: reset the counter.
+             healthy = time.monotonic() - _started >= self._SUPERVISED_HEALTHY_SECS
+@@ -525,7 +581,7 @@
+ 
+             async def _respawn():
+                 await asyncio.sleep(backoff)
+-                if self._running:
++                if self._adapter_work_allowed():
+                     self._spawn_supervised(
+                         coro_factory, name, restart=restart, _attempt=effective_attempt + 1,
+                         on_spawn=on_spawn, on_give_up=on_give_up,  # only the LAST give-up matters
+@@ -647,7 +703,7 @@
+         retries it, and the stranded check in ``_handle_adapter_fatal_error_detached`` treats a queued
+         platform as safe — so the process is never restarted either.
+         """
+-        if not getattr(self, "_running", False):
++        if not self._adapter_work_allowed():
+             return
+         if getattr(self, "_failed_platforms", None):
+             self._schedule_slow_reconnect_watcher_respawn(attempt=0)
+@@ -672,7 +728,7 @@
+             await asyncio.sleep(self._RECONNECT_WATCHER_SLOW_RETRY_SECS)
+             task = getattr(self, "_reconnect_watcher_task", None)
+             if (
+-                not getattr(self, "_running", False)
++                not self._adapter_work_allowed()
+                 or not getattr(self, "_failed_platforms", None)  # queue drained while waiting
+                 or (task is not None and not task.done())  # a watcher came back; stand down
+             ):
+@@ -688,8 +744,9 @@
+         self._retain_background_task(asyncio.create_task(_slow_respawn()))
+ 
+     def _spawn_reconnect_watcher(self, *, on_give_up=None):
+-        """Launch the reconnect watcher. ``on_spawn`` is load-bearing: without it a supervised
+-        respawn leaves ``_reconnect_watcher_task`` dead and ``_ensure_...`` spawns a second one."""
++        """Launch the reconnect watcher unless this lifecycle has already started stopping."""
++        if self._adapter_stop_requested():
++            return getattr(self, "_reconnect_watcher_task", None)
+         self._reconnect_watcher_task = self._spawn_supervised(
+             self._platform_reconnect_watcher, "platform_reconnect_watcher",
+             on_spawn=lambda t: setattr(self, "_reconnect_watcher_task", t),
+@@ -709,8 +766,8 @@
+         its supervised restart budget.
+         """
+         task = getattr(self, "_reconnect_watcher_task", None)
+-        if not getattr(self, "_running", False) or (task is not None and not task.done()):
+-            return  # not running, or already alive
++        if not self._adapter_work_allowed() or (task is not None and not task.done()):
++            return  # stopping, or already alive
+         logger.warning(
+             "Reconnect watcher task is dead (done=%s) — respawning",
+             task.done() if task is not None else "N/A",
+@@ -731,7 +788,9 @@
+             return True
+ 
+         await asyncio.sleep(10)  # initial delay — let startup finish
+-        while self._running:
++        if self._adapter_stop_requested():
++            return
++        while self._adapter_work_allowed():
+             if not self._failed_platforms:
+                 if not await _idle(30, until_queued=True):
+                     return
+@@ -806,7 +865,7 @@
+         from gateway.run import _dispose_unused_adapter, _platform_has_bot_credential
+         info = self._failed_platforms.get(platform)
+         # None: removed concurrently since the caller's snapshot. Paused needs /platform resume.
+-        if info is None or info.get("paused"):
++        if info is None or info.get("paused") or not self._adapter_work_allowed():
+             return
+         self._flag_reconnect_needs_attention(platform, info, now)
+         if now < info["next_retry"]:
+@@ -852,8 +911,12 @@
+             self._wire_adapter_handlers(adapter)
+             # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
+             success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
+-            if success:
++            if success and self._adapter_work_allowed():
+                 await self._install_reconnected_adapter(platform, adapter)
++            elif not self._adapter_work_allowed():
++                await _dispose_unused_adapter(adapter)
++                hand_over_held_inbound(adapter, info.get("predecessor"))
++                return
+             elif adapter.has_fatal_error and not adapter.fatal_error_retryable:
+                 self._mark_platform_fatal(platform.value, adapter)
+                 logger.warning(
+@@ -977,7 +1040,16 @@
+                 logger.warning(
+                     "Timed out waiting for %d secondary profile reconnect task(s) during shutdown", len(unfinished),
+                 )
+-        pending.clear()
++        for profile_pending in list(pending.values()):
++            if not isinstance(profile_pending, dict):
++                continue
++            for platform, task in list(profile_pending.items()):
++                if task.done():
++                    profile_pending.pop(platform, None)
++        for profile_name in list(pending):
++            if not pending[profile_name]:
++                pending.pop(profile_name, None)
++        return not any(isinstance(value, dict) and value for value in pending.values())
+ 
+     async def _start_secondary_profile_adapters(self) -> int:
+         """Bring up adapters for every non-active profile (multiplex only); returns connected count.
+@@ -1490,7 +1562,7 @@
+         queue_info = {"queued_at": time.monotonic(), "attempts": 0}
+         current_task = asyncio.current_task()
+         try:
+-            while self._running:
++            while self._adapter_work_allowed():
+                 adapter = None
+                 try:
+                     adapter, success = await self._secondary_reconnect_attempt(
+@@ -1498,7 +1570,7 @@
+                     )
+                     if adapter is None:
+                         return
+-                    if success and self._running:
++                    if success and self._adapter_work_allowed():
+                         profile_map = self._profile_adapters.setdefault(profile_name, {})
+                         if platform not in profile_map:
+                             profile_map[platform] = adapter
+@@ -1595,7 +1667,7 @@
+                 )
+ 
+         async def _await_running_then_schedule() -> None:
+-            if self._running:  # fast path (also the only path for bare runners without _shutdown_event)
++            if self._adapter_work_allowed():
+                 _handoff()
+                 return
+             # Poll (startup completion has no event); bounded so a wedged startup cannot spin.
+@@ -1613,7 +1685,7 @@
+         self, profile_name: str, platform: Platform, adapter: BasePlatformAdapter
+     ) -> None:
+         """Schedule one runner-owned reconnect without sharing primary secrets."""
+-        if not self._running or not adapter.fatal_error_retryable:
++        if not self._adapter_work_allowed() or not adapter.fatal_error_retryable:
+             return
+         pending = self._profile_failed_platforms
+         if not isinstance(pending, dict):
+@@ -1648,8 +1720,8 @@
+         if (profile_home := self._routed_profile_home(profile_name)) is not UNRESOLVED_PROFILE_HOME:
+             record_platform_disconnect(adapter, hermes_home=profile_home)
+         await self._safe_adapter_disconnect(adapter, platform)
+-        if not self._running:
+-            if platform.value == "trueconf":
++        if not self._adapter_work_allowed():
++            if platform.value == "trueconf" and not self._adapter_stop_requested():
+                 self._schedule_secondary_profile_startup_reconnect(profile_name, platform, adapter)
+             return
+         self._schedule_secondary_profile_reconnect(profile_name, platform, adapter)
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_profile_reconcile.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/run_profile_reconcile.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/gateway/run_profile_reconcile.py	2026-12-02 03:19:19.733862798 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/gateway/run_profile_reconcile.py	2026-12-04 14:55:48.595439572 +0300
+@@ -18,6 +18,7 @@
+ import asyncio
+ import logging
+ import os
++import time
+ from pathlib import Path
+ from typing import Any, Dict, Optional
+ 
+@@ -62,6 +63,28 @@
+             self._profile_reconcile_lock = asyncio.Lock()
+         return self._profile_reconcile_lock
+ 
++    def _track_profile_control_job(self, future):
++        jobs = getattr(self, "_profile_control_jobs", None)
++        if not isinstance(jobs, set):
++            jobs = self._profile_control_jobs = set()
++        jobs.add(future)
++        future.add_done_callback(jobs.discard)
++        return future
++
++    async def join_profile_control_jobs(self, *, deadline: float) -> bool:
++        """Join loop tasks whose socket reply may already have timed out."""
++        jobs = {
++            job for job in (getattr(self, "_profile_control_jobs", None) or set())
++            if not job.done()
++        }
++        if not jobs:
++            return True
++        _done, pending = await asyncio.wait(
++            {asyncio.wrap_future(job) for job in jobs},
++            timeout=max(0.0, deadline - time.monotonic()),
++        )
++        return not pending and all(job.done() for job in jobs)
++
+     def served_profile_names(self) -> list:
+         """Profiles this multiplexer currently serves (active first), from the live bookkeeping."""
+         homes = self._served_profile_homes or {}
+@@ -83,9 +106,9 @@
+         control socket for an immediate rescan). Returns at once, never respawned, when multiplexing is off."""
+         if not self._multiplex_on():
+             return
+-        while self._running:
++        while self._running and getattr(self, "_stop_task", None) is None:
+             await asyncio.sleep(interval)
+-            if not self._running:
++            if not self._running or getattr(self, "_stop_task", None) is not None:
+                 return
+             try:
+                 await self.reconcile_served_profiles(reason="watcher")
+@@ -104,8 +127,9 @@
+         result: Dict[str, Any] = {"added": [], "removed": [], "rescanned": [], "reason": reason}
+         if not self._multiplex_on():
+             return {**result, "multiplex": False, "served_profiles": self.served_profile_names()}
+-        if not self._running or self._served_profile_homes is None:
+-            # Startup enumerates profiles/ itself; a rescan before it finishes has nothing to diff against.
++        if (not self._running or self._served_profile_homes is None
++                or getattr(self, "_stop_task", None) is not None):
++            # Startup enumerates profiles/ itself; a stopping host admits no new profile work.
+             return {**result, "pending": True, "served_profiles": self.served_profile_names()}
+         async with self._reconcile_lock():
+             active = getattr(self, "_primary_profile_name", None) or "default"
+@@ -230,12 +254,13 @@
+         with _log_suppressed(logging.DEBUG, "log routing refresh failed", exc_info=True):
+             _enable_multiplex_log_routing(self.config)
+         from tools.mcp_oauth import suppress_interactive_oauth
+-        loop = asyncio.get_running_loop()
+         for profile_name, profile_home in profile_homes:
++            if getattr(self, "_stop_task", None) is not None:
++                return
+             try:
+                 from tools.mcp_tool_discovery import discover_mcp_tools
+                 with _profile_runtime_scope(Path(profile_home)), suppress_interactive_oauth():
+-                    await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
++                    await self._run_housekeeping_in_executor(copy_context().run, discover_mcp_tools)
+             except Exception:
+                 logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
+ 
+@@ -254,12 +279,19 @@
+         profile's). Secrets are not re-hydrated: teardown must not block the loop on a source fetch.
+         """
+         from gateway.run import _profile_runtime_scope, _write_runtime_status_quiet
+-        pending = (getattr(self, "_profile_failed_platforms", None) or {}).pop(name, None) or {}
++        registry = getattr(self, "_profile_failed_platforms", None) or {}
++        pending = registry.get(name, {})
+         tasks = [t for t in pending.values() if isinstance(t, asyncio.Task) and not t.done()]
+         for task in tasks:
+             task.cancel()
+         if tasks:
+-            await asyncio.wait(tasks, timeout=self._adapter_disconnect_timeout_secs())
++            _done, unfinished = await asyncio.wait(
++                tasks, timeout=self._adapter_disconnect_timeout_secs()
++            )
++            if unfinished:
++                raise RuntimeError(f"profile '{name}' reconnect tasks have not physically stopped")
++        if pending:
++            registry.pop(name, None)
+         with _profile_runtime_scope(Path(home), hydrate_secrets=False):
+             adapters = (getattr(self, "_profile_adapters", None) or {}).pop(name, None) or {}
+             for platform, adapter in list(adapters.items()):
+@@ -297,10 +329,13 @@
+             # worker thread — otherwise every other served profile's events stall behind them.
+             # ``asyncio.to_thread`` copies the context, so the surrounding
+             # ``_profile_runtime_scope`` home/secret override stays visible in the worker.
++            settled = False
+             with _log_suppressed(logging.DEBUG, "scoped MCP shutdown failed", exc_info=True):
+                 from hermes_constants import hermes_home_key
+                 from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+-                await asyncio.to_thread(shutdown_mcp_servers, scope=hermes_home_key(home))
++                settled = await asyncio.to_thread(shutdown_mcp_servers, scope=hermes_home_key(home))
++            if settled is False:
++                raise RuntimeError(f"profile '{name}' MCP workers have not physically stopped")
+             with _log_suppressed(logging.DEBUG, "profile log handler release failed", exc_info=True):
+                 from hermes_logging import release_profile_log_handlers
+                 await asyncio.to_thread(release_profile_log_handlers, home)
+@@ -342,7 +377,9 @@
+             return {"served": name, "served_profiles": result["served_profiles"]}
+ 
+     def handler(params):
+-        future = asyncio.run_coroutine_threadsafe(apply(params.get("name")), loop)
++        future = runner._track_profile_control_job(
++            asyncio.run_coroutine_threadsafe(apply(params.get("name")), loop)
++        )
+         try:
+             return future.result(timeout=5.0)
+         except TimeoutError:
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/hermes_cli/nous_auth_keepalive.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/hermes_cli/nous_auth_keepalive.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/hermes_cli/nous_auth_keepalive.py	2026-12-02 03:19:19.904157174 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/hermes_cli/nous_auth_keepalive.py	2026-12-04 15:11:42.322989750 +0300
+@@ -36,6 +36,7 @@
+ _keepalive_lock = threading.Lock()
+ _keepalive_stop = threading.Event()
+ _keepalive_thread: Optional[threading.Thread] = None
++_keepalive_accepting = True
+ 
+ 
+ def _timeout_seconds(value: Optional[float]) -> float:
+@@ -213,6 +214,8 @@
+         pass
+     global _keepalive_thread
+     with _keepalive_lock:
++        if not _keepalive_accepting:
++            return None
+         if _keepalive_thread is not None and _keepalive_thread.is_alive():
+             return _keepalive_thread
+         _keepalive_stop.clear()
+@@ -230,14 +233,17 @@
+         return _keepalive_thread
+ 
+ 
+-def stop_nous_auth_keepalive(timeout: float = 5.0) -> None:
+-    """Stop the keepalive thread. Intended for graceful shutdown/tests."""
+-    global _keepalive_thread
++def stop_nous_auth_keepalive(timeout: float = 5.0) -> bool:
++    """Fence new keepalive starts and report physical thread completion."""
++    global _keepalive_thread, _keepalive_accepting
+     with _keepalive_lock:
++        _keepalive_accepting = False
+         thread = _keepalive_thread
+         _keepalive_stop.set()
+     if thread is not None and thread.is_alive():
+-        thread.join(timeout=timeout)
++        thread.join(timeout=max(0.0, timeout))
++    settled = thread is None or not thread.is_alive()
+     with _keepalive_lock:
+-        if _keepalive_thread is thread:
++        if settled and _keepalive_thread is thread:
+             _keepalive_thread = None
++    return settled
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/cron/test_restart_safe_worker.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/cron/test_restart_safe_worker.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/cron/test_restart_safe_worker.py	2026-12-02 03:19:20.907285751 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/cron/test_restart_safe_worker.py	2026-12-04 15:46:36.606965683 +0300
+@@ -257,6 +257,7 @@
+ 
+     spawned = []
+     payloads = []
++    processes = []
+ 
+     def popen(command, **kwargs):
+         spawned.append((command, kwargs))
+@@ -267,7 +268,9 @@
+             json.dumps({"pid": 4321, "execution_id": "exec-1"}),
+             encoding="utf-8",
+         )
+-        return FakeProcess()
++        process = FakeProcess()
++        processes.append(process)
++        return process
+ 
+     handoff = Mock(return_value={"id": "exec-1", "handoff_pending": 1})
+     monkeypatch.setattr(scheduler, "mark_execution_handoff_pending", handoff)
+@@ -276,9 +279,18 @@
+         [
+             {"id": "exec-1", "status": "running"},
+             {"id": "exec-1", "status": "completed"},
++            {"id": "exec-1", "status": "completed"},
+         ]
+     )
+-    get = Mock(side_effect=lambda _execution_id: next(observed_statuses))
++
++    def get_execution(_execution_id):
++        status = next(observed_statuses)
++        if status["status"] == "completed":
++            for process in processes:
++                process.returncode = 0
++        return status
++
++    get = Mock(side_effect=get_execution)
+     monkeypatch.setattr(scheduler, "get_execution", get)
+     return spawned, payloads, handoff, get
+ 
+@@ -401,7 +413,7 @@
+     assert "ANTHROPIC_API_KEY" not in spawned[0][1]["env"]
+     assert spawned[0][1]["env"]["SERVICE_TOKEN"] == "target-profile-token"
+     handoff.assert_called_once_with("exec-1")
+-    assert get.call_count == 2
++    assert get.call_count == 3
+     assert payloads[0]["multiplex_active"] is True
+     # Once the attempt is terminal the parent reaps its own handoff artifacts.
+     assert not (tmp_path / "cron/external-workers/exec-1.json").exists()
+@@ -544,11 +556,8 @@
+ 
+ 
+ 
+-def test_terminal_early_return_reaps_a_real_worker_process(monkeypatch):
+-    """End-to-end zombie guard: after the early return the real worker process
+-    must be reaped without the test itself calling wait()/poll() — reading
+-    ``Popen.returncode`` reaps nothing, so only the background thread can set
+-    it (#114509)."""
++def test_terminal_wait_reaps_real_worker_before_return(monkeypatch):
++    """A terminal row never substitutes for the worker's actual process exit."""
+     import cron.scheduler as scheduler
+ 
+     monkeypatch.setattr(
+@@ -558,7 +567,7 @@
+         raising=False,
+     )
+     process = subprocess.Popen(
+-        [sys.executable, "-c", "import time; time.sleep(1.3)"],
++        [sys.executable, "-c", "import time; time.sleep(2.1)"],
+         stdout=subprocess.DEVNULL,
+         stderr=subprocess.DEVNULL,
+     )
+@@ -566,9 +575,6 @@
+     assert scheduler._wait_for_external_cron_worker_body(
+         process, execution_id="exec-1"
+     ) is True
+-    deadline = time.monotonic() + 8.0
+-    while process.returncode is None and time.monotonic() < deadline:
+-        time.sleep(0.05)
+     assert process.returncode == 0
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/cron/test_retirement_dispatch.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/cron/test_retirement_dispatch.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/cron/test_retirement_dispatch.py	2026-12-02 03:19:20.907687853 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/cron/test_retirement_dispatch.py	2026-12-04 15:16:43.916112407 +0300
+@@ -88,3 +88,82 @@
+     bot_chat_delivery.drain(root)
+     assert not entered.is_set()
+     assert fence.cancel(token) == {"ok": True}
++
++
++def test_detached_cron_delivery_has_a_bounded_physical_join(tmp_path, monkeypatch):
++    from cron import bot_chat_delivery
++    from hermes_constants import get_hermes_home
++
++    root = get_hermes_home() / "cron" / "bot_chat_pending"
++    root.mkdir(parents=True)
++    entered, release = threading.Event(), threading.Event()
++
++    def drain(_root):
++        entered.set()
++        assert release.wait(10)
++
++    monkeypatch.setattr(bot_chat_delivery, "_drain", drain)
++    monkeypatch.setattr(bot_chat_delivery, "_accepting", True)
++    bot_chat_delivery.drain_in_background()
++    assert entered.wait(1)
++    assert bot_chat_delivery.stop_and_join(timeout=0.01) is False
++    bot_chat_delivery.drain_in_background()
++    release.set()
++    assert bot_chat_delivery.stop_and_join(timeout=1) is True
++
++
++def test_cron_join_sees_worker_after_job_ledger_becomes_empty(tmp_path, monkeypatch):
++    from cron import scheduler
++    from hermes_constants import get_hermes_home
++
++    monkeypatch.setattr(scheduler, "_accepting", True)
++    pools = {}
++    monkeypatch.setattr(scheduler, "_parallel_pools", pools)
++    monkeypatch.setattr(scheduler, "_parallel_pool_max_workers", {})
++    entered, release = threading.Event(), threading.Event()
++    pool = ThreadPoolExecutor(max_workers=1)
++    home = get_hermes_home().resolve()
++    pools[scheduler.hermes_home_key(home)] = pool
++    assert scheduler.try_register_running_job("physical-worker")
++    key = scheduler._inflight_key("physical-worker")
++
++    def work():
++        entered.set()
++        assert release.wait(10)
++
++    future = pool.submit(work)
++    scheduler._track_physical_future(key, future)
++    scheduler.release_running_job("physical-worker")
++    assert not scheduler.get_running_job_ids()
++    assert entered.wait(1)
++    assert scheduler.join_cron_producers(timeout=0.01) is False
++    release.set()
++    assert scheduler.join_cron_producers(timeout=1) is True
++    assert future.done()
++    assert all(not thread.is_alive() for thread in pool._threads)
++
++
++def test_cron_join_waits_for_real_external_process(tmp_path, monkeypatch):
++    import subprocess
++    import sys
++
++    from cron import scheduler
++
++    monkeypatch.setattr(scheduler, "_accepting", True)
++    monkeypatch.setattr(scheduler, "_parallel_pools", {})
++    monkeypatch.setattr(scheduler, "_parallel_pool_max_workers", {})
++    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
++    try:
++        assert scheduler.try_register_running_job("external-physical-worker")
++        scheduler._record_external_cron_worker(
++            "external-physical-worker", process.pid, scope_isolated=False, process=process
++        )
++        scheduler.release_running_job("external-physical-worker")
++        assert scheduler.join_cron_producers(timeout=0.01) is False
++        process.kill()
++        process.wait(timeout=2)
++        assert scheduler.join_cron_producers(timeout=1) is True
++    finally:
++        if process.poll() is None:
++            process.kill()
++            process.wait(timeout=2)
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/cron/test_ticker_startup_survival.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/cron/test_ticker_startup_survival.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/cron/test_ticker_startup_survival.py	2026-12-02 03:19:20.912891177 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/cron/test_ticker_startup_survival.py	2026-12-04 15:16:01.982956314 +0300
+@@ -119,3 +119,23 @@
+     ticker.start()
+     _wait_until(lambda: not ticker.is_alive())
+     assert ticker.restart_if_dead() is False and starts == [1] and ticker.restarts == 0
++
++
++def test_stop_fences_restart_and_joins_the_exact_ticker():
++    from cron.scheduler_thread import SupervisedTickerThread
++
++    started, release = threading.Event(), threading.Event()
++    stop = threading.Event()
++
++    def stuck_ticker(_stop_event):
++        started.set()
++        release.wait(2)
++
++    ticker = SupervisedTickerThread(stuck_ticker, args=(stop,), stop_event=stop)
++    ticker.start()
++    assert started.wait(1)
++    assert ticker.stop_and_join(timeout=0.01) is False
++    assert ticker.restart_if_dead() is False
++    release.set()
++    assert ticker.stop_and_join(timeout=1) is True
++    assert ticker.restarts == 0
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_control_socket.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_control_socket.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_control_socket.py	2026-12-02 03:19:21.037235044 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_control_socket.py	2026-12-04 15:13:59.173499166 +0300
+@@ -4,6 +4,8 @@
+ import json
+ import socket
+ import sys
++import threading
++import time
+ from pathlib import Path
+ 
+ import pytest
+@@ -209,6 +211,66 @@
+     assert query_gateway_control(home, "identify") is None
+ 
+ 
++def test_stop_retains_blocked_handler_until_physical_completion(home: Path):
++    entered, release = threading.Event(), threading.Event()
++
++    def blocked():
++        entered.set()
++        release.wait(2)
++        return {"pid": 1}
++
++    async def scenario():
++        server = GatewayControlServer(home, verb_handlers={"blocked": blocked})
++        assert await server.start()
++        client = asyncio.create_task(asyncio.to_thread(
++            query_gateway_control, home, "blocked", timeout=2
++        ))
++        while not entered.is_set():
++            await asyncio.sleep(0.005)
++        assert await server.stop(deadline=time.monotonic() + 0.05) is False
++        assert entered.is_set()
++        release.set()
++        try:
++            assert await server.stop(deadline=time.monotonic() + 2) is True
++            await client
++        finally:
++            release.set()
++            if not server._accepting and server._executor is not None:
++                await server.stop(deadline=time.monotonic() + 2)
++
++    _run(scenario())
++
++
++def test_d02_private_child_outlives_reply_timeout_until_joined(tmp_path: Path):
++    from gateway.d02_receiver_control import ReceiverControl
++
++    entered, release = threading.Event(), threading.Event()
++
++    def blocked():
++        entered.set()
++        release.wait(2)
++        return "done"
++
++    async def scenario():
++        controller = ReceiverControl(
++            home=tmp_path, slot=tmp_path / "slot", store=tmp_path,
++            read_owned=lambda *_args: None, select_route=lambda *_args: None,
++            check_rights=blocked,
++        )
++        task = asyncio.create_task(controller._run_private(
++            time.monotonic() + 0.02, blocked
++        ))
++        while not entered.is_set():
++            await asyncio.sleep(0.005)
++        with pytest.raises(TimeoutError):
++            await task
++        assert await controller.join_physical(deadline=time.monotonic() + 0.01) is False
++        release.set()
++        assert await controller.join_physical(deadline=time.monotonic() + 2) is True
++
++    _run(scenario())
++
++
+ def test_stale_socket_file_is_replaced_on_bind(home: Path):
+     # Plant the stale file at wherever the server will actually bind
+     # (in-home OR the temp-dir fallback, depending on path length).
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_hosted_room_gateway_lifecycle.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_hosted_room_gateway_lifecycle.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_hosted_room_gateway_lifecycle.py	2026-12-02 03:19:21.078989335 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_hosted_room_gateway_lifecycle.py	2026-12-04 15:15:24.926818376 +0300
+@@ -232,3 +232,31 @@
+     assert len(gateway_rpc.submits) + len(dashboard_rpc.submits) == 1
+     events = hosted_rooms.read_events(db, room_id="room-1", since_seq=0)["events"]
+     assert sum(event["kind"] == "message.member" for event in events) == 1
++
++
++def test_stopped_room_service_instance_cannot_start_again(tmp_path):
++    service, _rpc = _service(tmp_path / "state.db")
++    service.start()
++    thread = service.runtime._thread
++    assert service.stop(timeout=5.0)
++
++    service.start()
++
++    assert service.runtime._thread is thread
++    assert not thread.is_alive()
++
++
++def test_native_room_stop_fences_later_admission(tmp_path, monkeypatch):
++    from gateway.hosted_room_consent import RoomConsentDenied
++    from gateway.hosted_room_native import get_native_room_service, stop_native_room_service
++
++    service, _rpc = _service(tmp_path / "state.db")
++    monkeypatch.setattr(
++        "tui_gateway.hosted_room_service.HostedRoomService", lambda _server: service
++    )
++    runner = SimpleNamespace()
++    assert get_native_room_service(runner) is service
++    assert stop_native_room_service(runner, timeout=5.0)
++
++    with pytest.raises(RoomConsentDenied):
++        get_native_room_service(runner)
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_multiplex_hot_serve.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_multiplex_hot_serve.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_multiplex_hot_serve.py	2026-12-02 03:19:21.111024981 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_multiplex_hot_serve.py	2026-12-04 15:19:59.675314164 +0300
+@@ -217,6 +217,29 @@
+         assert runner._profile_adapters["worker"][Platform.DISCORD].token.endswith("new-worker-token\n")
+ 
+ 
++@pytest.mark.asyncio
++async def test_profile_control_loop_task_survives_reply_timeout(tmp_path, monkeypatch):
++    import time
++
++    runner, _home = _runner(tmp_path, monkeypatch)
++    entered, release = asyncio.Event(), asyncio.Event()
++
++    async def blocked():
++        entered.set()
++        await release.wait()
++
++    loop = asyncio.get_running_loop()
++    future = runner._track_profile_control_job(
++        asyncio.run_coroutine_threadsafe(blocked(), loop)
++    )
++    await entered.wait()
++    assert await runner.join_profile_control_jobs(deadline=time.monotonic() + 0.01) is False
++    assert not future.done()
++    release.set()
++    assert await runner.join_profile_control_jobs(deadline=time.monotonic() + 1) is True
++    assert future.done()
++
++
+ @pytest.mark.platforms("linux")
+ @pytest.mark.asyncio
+ async def test_profile_lifecycle_over_real_control_socket(tmp_path, monkeypatch):
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_platform_reconnect.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_platform_reconnect.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/gateway/test_platform_reconnect.py	2026-12-02 03:19:21.126672052 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/gateway/test_platform_reconnect.py	2026-12-04 15:12:59.901278529 +0300
+@@ -709,12 +709,12 @@
+         instead of running indefinitely with a dead platform while healthy
+         peers mask the loss (#68693)."""
+         runner = _make_runner()
+-
+-        async def _stop():
+-            runner._shutdown_event.set()
+-
+-        runner.stop = AsyncMock(side_effect=_stop)
+         runner.config = GatewayConfig(platforms={})  # queueing impossible
++        stop_started, release_stop = asyncio.Event(), asyncio.Event()
++
++        async def _stop_impl(_self):
++            stop_started.set()
++            await release_stop.wait()
+ 
+         adapter = StubAdapter(succeed=True)
+         adapter._set_fatal_error("network_error", "DNS failure", retryable=True)
+@@ -723,10 +723,15 @@
+         # "no platforms remain" shutdown branches do not fire.
+         runner.adapters[Platform.FEISHU] = StubAdapter(platform=Platform.FEISHU)
+ 
+-        await runner._handle_adapter_fatal_error(adapter)
+-
+-        assert runner._exit_with_failure is True
+-        assert runner.stop.await_count == 1
++        with patch.object(GatewayRunner, "_stop_impl", _stop_impl):
++            await asyncio.wait_for(runner._handle_adapter_fatal_error(adapter), timeout=0.2)
++            assert stop_started.is_set()
++            owner = runner._stop_task
++            assert owner is not None and not owner.done()
++            assert runner._exit_with_failure is True
++            assert runner._exit_reason == "telegram adapter lost without reconnection queue"
++            release_stop.set()
++            await asyncio.wait_for(owner, timeout=1)
+ 
+ 
+ # ── _ensure_reconnect_watcher_running ──────────────────────────────────
+@@ -789,6 +794,14 @@
+         assert Platform.TELEGRAM not in runner._failed_platforms
+         assert not ensure_called
+ 
++    def test_reconnect_watcher_cannot_start_after_stop_request(self):
++        runner = _make_runner()
++        runner._stop_task = MagicMock()
++        runner._spawn_supervised = MagicMock()
++
++        assert runner._spawn_reconnect_watcher() is None
++        runner._spawn_supervised.assert_not_called()
++
+ 
+ # ── _connect_adapter_with_timeout detach-on-timeout ────────────────────
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/hermes_cli/test_nous_auth_keepalive.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/hermes_cli/test_nous_auth_keepalive.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/hermes_cli/test_nous_auth_keepalive.py	2026-12-02 03:19:21.392342764 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/hermes_cli/test_nous_auth_keepalive.py	2026-12-04 15:19:00.712950743 +0300
+@@ -203,3 +203,32 @@
+         set_multiplex_active(previous_multiplex)
+ 
+     assert seen == ["https://inference.example/v1"]
++
++
++def test_keepalive_stop_is_physical_and_fences_late_start(monkeypatch):
++    import threading
++
++    entered, release = threading.Event(), threading.Event()
++
++    def blocked_refresh(**_kwargs):
++        entered.set()
++        release.wait(2)
++        return True
++
++    monkeypatch.setattr(keepalive, "_keepalive_accepting", True)
++    monkeypatch.setattr(keepalive, "_keepalive_thread", None)
++    monkeypatch.setattr(keepalive, "refresh_nous_auth_keepalive_once", blocked_refresh)
++    monkeypatch.setattr(keepalive, "get_provider_auth_state", lambda _provider: {"account": True})
++    monkeypatch.setattr("hermes_cli.anon_auth.is_guest_state", lambda _state: False)
++    thread = keepalive.start_nous_auth_keepalive(
++        interval_seconds=60, initial_delay_seconds=0
++    )
++    assert thread is not None and entered.wait(1)
++
++    assert keepalive.stop_nous_auth_keepalive(timeout=0.01) is False
++    assert keepalive._keepalive_thread is thread
++    assert keepalive.start_nous_auth_keepalive(interval_seconds=60) is None
++    release.set()
++    assert keepalive.stop_nous_auth_keepalive(timeout=1) is True
++    assert keepalive._keepalive_thread is None
++    assert keepalive.start_nous_auth_keepalive(interval_seconds=60) is None
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/tools/test_mcp_initial_connect_shutdown.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/tools/test_mcp_initial_connect_shutdown.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/tools/test_mcp_initial_connect_shutdown.py	2026-12-02 03:19:21.870872148 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/tools/test_mcp_initial_connect_shutdown.py	2026-12-04 15:44:13.988503446 +0300
+@@ -70,11 +70,11 @@
+             if task is not current and not task.done()
+         )
+ 
+-    def _observed_stop(*, only_if_idle=False):
++    def _observed_stop(*, only_if_idle=False, deadline=None):
+         pending_at_stop.extend(
+             _mcp_loop._run_on_mcp_loop(_pending_tasks, timeout=5)
+         )
+-        return real_stop(only_if_idle=only_if_idle)
++        return real_stop(only_if_idle=only_if_idle, deadline=deadline)
+ 
+     monkeypatch.setattr(_mcp_loop, "_stop_mcp_loop", _observed_stop)
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/tools/test_mcp_stability.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/tools/test_mcp_stability.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tests/tools/test_mcp_stability.py	2026-12-02 03:19:21.879862089 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tests/tools/test_mcp_stability.py	2026-12-04 15:27:01.745915641 +0300
+@@ -296,7 +296,9 @@
+ 
+     def test_killpg_used_when_pgid_tracked(self, monkeypatch):
+         """SIGTERM and SIGKILL route through killpg when pgid is known."""
+-        from tools.mcp_tool_lifecycle import _kill_orphaned_mcp_children, _orphan_stdio_pids, _stdio_pgids
++        from tools.mcp_tool_lifecycle import (
++            _kill_orphaned_mcp_children, _orphan_stdio_pids, _stdio_pgids, _stdio_pids
++        )
+         from tools.mcp_tool import _lock
+ 
+         self._reset_state()
+@@ -328,7 +330,8 @@
+ 
+         with _lock:
+             assert fake_pid not in _orphan_stdio_pids
+-            assert fake_pid not in _stdio_pgids
++            assert fake_pid in _stdio_pids
++            assert fake_pid in _stdio_pgids
+ 
+     def test_killpg_skipped_when_pgid_matches_gateway_own_pgroup(self, monkeypatch):
+         """#47134: when a tracked MCP child shares the gateway's OWN process
+@@ -749,3 +752,66 @@
+             "Timed out waiting for MCP loop drain" in record.getMessage()
+             for record in caplog.records
+         )
++
++    def test_stop_is_not_clean_while_a_task_resists_cancellation(self):
++        import threading
++        import tools.mcp_tool as mcp_mod
++
++        started = threading.Event()
++
++        async def resistant():
++            started.set()
++            try:
++                await asyncio.Event().wait()
++            except asyncio.CancelledError:
++                await release.wait()
++
++        with mcp_mod._lock:
++            mcp_mod._servers.clear()
++            mcp_mod._server_connecting.clear()
++        _mcp_loop._ensure_mcp_loop()
++        with mcp_mod._lock:
++            loop = mcp_mod._mcp_loop
++            thread = mcp_mod._mcp_thread
++        release = asyncio.Event()
++        future = asyncio.run_coroutine_threadsafe(resistant(), loop)
++        assert started.wait(1)
++        import time
++        assert _mcp_loop._stop_mcp_loop(deadline=time.monotonic() + 0.05) is False
++        with mcp_mod._lock:
++            assert mcp_mod._mcp_loop is loop
++            assert mcp_mod._mcp_thread is thread
++        assert loop.is_running()
++        loop.call_soon_threadsafe(release.set)
++        assert _mcp_loop._stop_mcp_loop(deadline=time.monotonic() + 2) is True
++        assert future.done()
++
++    def test_failed_server_close_retains_client_and_loop_for_retry(self):
++        import time
++        import tools.mcp_tool as mcp_mod
++
++        async def fail_close():
++            raise RuntimeError("close failed")
++
++        async def close():
++            return None
++
++        server = MagicMock(name="broken-client")
++        server.name = "broken"
++        server.shutdown = MagicMock(side_effect=fail_close)
++        with mcp_mod._lock:
++            mcp_mod._servers.clear()
++            mcp_mod._server_connecting.clear()
++            mcp_mod._servers["broken"] = server
++        _mcp_loop._ensure_mcp_loop()
++        try:
++            assert _mcp_lifecycle.shutdown_mcp_servers(timeout=1) is False
++            with mcp_mod._lock:
++                assert mcp_mod._servers["broken"] is server
++                assert mcp_mod._mcp_loop.is_running()
++            server.shutdown = MagicMock(side_effect=close)
++            assert _mcp_lifecycle.shutdown_mcp_servers(timeout=2) is True
++            assert not mcp_mod._servers
++        finally:
++            server.shutdown = MagicMock(side_effect=close)
++            _mcp_lifecycle.shutdown_mcp_servers(timeout=2)
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tools/mcp_tool_lifecycle.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tools/mcp_tool_lifecycle.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tools/mcp_tool_lifecycle.py	2026-12-02 03:19:22.075877283 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tools/mcp_tool_lifecycle.py	2026-12-04 15:43:50.977428865 +0300
+@@ -153,7 +153,7 @@
+ 
+ 
+ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = None,
+-                         timeout: float = 15.0):
++                         timeout: float = 15.0) -> bool:
+     """Close MCP server connections (in parallel) and stop the background loop. Each server
+     Task is signalled to exit its own ``async with`` so the anyio cancel-scope cleanup runs in
+     the Task that opened it. ``scope`` restricts teardown to one multiplexed profile's servers
+@@ -167,6 +167,8 @@
+     profile under a total budget divides it, or N profiles × 15s starve the wildcard pass that
+     actually stops the loop."""
+     from tools.mcp_tool_scope import _key_name
++    deadline = time.monotonic() + max(0.0, timeout)
++    close_settled = True
+     wildcard = scope is None and names is None
+     with _core._lock:
+         selected = [key for key in _core._servers if wildcard or _core._server_scope_keys.get(key) == scope]
+@@ -191,9 +193,10 @@
+                     if adopter != scope:
+                         _core._orphaned_adopters.setdefault(adopter, set()).add(_key_name(key))
+ 
+-    def clear_selected_status():
+-        _core._server_connecting.difference_update(selected_status)
+-        for key in selected_status:
++    def clear_selected_status(keys=None):
++        keys = selected_status if keys is None else keys
++        _core._server_connecting.difference_update(keys)
++        for key in keys:
+             _core._server_connect_errors.pop(key, None)
+             _core._server_scope_keys.pop(key, None)
+             _core._server_tool_scopes.pop(key, None)
+@@ -205,40 +208,55 @@
+     if servers_snapshot:
+         async def _shutdown():
+             results = await asyncio.gather(*(server.shutdown() for server in servers_snapshot), return_exceptions=True)
+-            for server, result in zip(servers_snapshot, results):
+-                if isinstance(result, Exception):
++            successful = set()
++            for key, server, result in zip(selected, servers_snapshot, results):
++                if isinstance(result, BaseException):
+                     logger.debug("Error closing MCP server '%s': %s", server.name, result)
++                else:
++                    successful.add(key)
+             with _core._lock:
+-                for key in selected:
++                for key in successful:
+                     _core._servers.pop(key, None)
+                     _core._server_scope_keys.pop(key, None)
+-                clear_selected_status()
+-                _clear_connect_cooldowns(None if wildcard else selected_status)
++                clear_selected_status(successful)
++                _clear_connect_cooldowns(
++                    None if wildcard and len(successful) == len(selected) else successful
++                )
++            return len(successful) == len(selected)
+ 
+         with _core._lock:
+             loop = _core._mcp_loop
+         if loop is not None and loop.is_running():
+             from agent.async_utils import safe_schedule_threadsafe
+             future = safe_schedule_threadsafe(_shutdown(), loop, logger=logger, log_message="MCP shutdown: failed to schedule")
+-            if future is not None:
++            if future is None:
++                close_settled = False
++            else:
+                 try:
+-                    future.result(timeout=timeout)
++                    close_settled = future.result(
++                        timeout=max(0.0, deadline - time.monotonic())
++                    ) is True
+                 except BaseException as exc:
++                    close_settled = False
+                     logger.debug("Error during MCP shutdown: %s", exc)
++        else:
++            close_settled = False
+ 
+-    # Unconditional final sweep: whether ``_shutdown`` ran, timed out, or was never scheduled
+-    # (a server that failed to connect is never in ``_servers`` — the most likely state for
+-    # stale backoff entries), no connect-cooldown state may survive shutdown.
+     with _core._lock:
+         if not servers_snapshot:
+             clear_selected_status()
+-        _clear_connect_cooldowns(None if wildcard else selected_status)
+-    _loop._stop_mcp_loop(only_if_idle=not wildcard)
+-    # A removed subset still shares its profile's log with the remaining servers.
+-    # Full/profile shutdown must also release handles left by completed CLI/UI probes.
+-    if names is None:
++            _clear_connect_cooldowns(None if wildcard else selected_status)
++        others_remain = any(key not in selected for key in _core._servers)
++    loop_settled = False
++    if close_settled:
++        loop_settled = _loop._stop_mcp_loop(only_if_idle=not wildcard, deadline=deadline)
++    if not wildcard and others_remain:
++        loop_settled = True
++    settled = close_settled and loop_settled
++    if settled and names is None:
+         from tools.mcp_tool_config import _close_mcp_stderr_logs
+         _close_mcp_stderr_logs(scope=scope)
++    return settled
+ 
+ 
+ def _take_reapable_pids(include_active: bool, server_name: Optional[str]) -> tuple[Dict[int, str], Dict[int, int], Dict[int, int]]:
+@@ -351,13 +369,31 @@
+     if pgid is None or pgid == my_pgid or not hasattr(os, "killpg"):
+         return False
+     try:
++        import psutil
++        for process in psutil.process_iter(("pid", "status")):
++            try:
++                if os.getpgid(process.pid) != pgid:
++                    continue
++                if process.status() != psutil.STATUS_ZOMBIE:
++                    return True
++            except psutil.NoSuchProcess:
++                continue
++            except (OSError, psutil.Error):
++                return True
++        return False
++    except ImportError:
++        pass
++    try:
+         os.killpg(pgid, 0)  # windows-footgun: ok — POSIX-only, guarded by hasattr
+         return True
+     except OSError:
+         return False
+ 
+ 
+-def _kill_orphaned_mcp_children(include_active: bool = False, server_name: Optional[str] = None) -> None:
++def _kill_orphaned_mcp_children(
++    include_active: bool = False, server_name: Optional[str] = None,
++    deadline: Optional[float] = None,
++) -> bool:
+     """Best-effort reap of stdio MCP subprocesses: SIGTERM, wait 2s, SIGKILL survivors. By
+     default only ``_orphan_stdio_pids`` are reaped so concurrent cron jobs / live sessions are
+     untouched; ``include_active=True`` also kills every ``_stdio_pids`` entry and is only for
+@@ -366,7 +402,7 @@
+     import signal as _signal
+     pids, pgids, starts = _take_reapable_pids(include_active, server_name)
+     if not pids:  # skip the 2s sleep every MCP-free shutdown would otherwise pay
+-        return
++        return True
+ 
+     try:  # our own pgid, so we never killpg() the gateway itself
+         my_pgid = os.getpgrp()
+@@ -376,16 +412,37 @@
+     for pid, owner in pids.items():
+         _signal_mcp_process(pid, _signal.SIGTERM, owner, pgids.get(pid), my_pgid, starts.get(pid))
+         logger.debug("Sent SIGTERM to orphaned MCP process %d (%s)", pid, owner)
+-    time.sleep(2)
++    grace_deadline = time.monotonic() + 2
++    if deadline is not None:
++        grace_deadline = min(grace_deadline, deadline)
++    time.sleep(max(0.0, grace_deadline - time.monotonic()))
+     sigkill = getattr(_signal, "SIGKILL", _signal.SIGTERM)
+     from gateway.status import _pid_exists  # ``os.kill(pid, 0)`` is NOT a no-op on Windows
+     for pid, owner in pids.items():
+         if _pid_exists(pid) or _group_alive(pgids.get(pid), my_pgid):  # leader or descendants survived SIGTERM
+             _signal_mcp_process(pid, sigkill, owner, pgids.get(pid), my_pgid, starts.get(pid))
+             logger.warning("Force-killed MCP process %d (%s) after SIGTERM timeout", pid, owner)
+-    # These groups are reaped. Release them last, so a crash partway through the SIGTERM/SIGKILL
+-    # dance still leaves the supervisor holding them.
+-    _core._update_death_supervisor("unregister", pgids.values())
++    survivors = set()
++    while True:
++        survivors = {
++            pid for pid in pids
++            if _pid_exists(pid) or _group_alive(pgids.get(pid), my_pgid)
++        }
++        if not survivors or time.monotonic() >= grace_deadline:
++            break
++        time.sleep(min(0.01, grace_deadline - time.monotonic()))
++    if survivors:
++        with _core._lock:
++            for pid in survivors:
++                _stdio_pids[pid] = pids[pid]
++                if pid in pgids:
++                    _stdio_pgids[pid] = pgids[pid]
++                if pid in starts:
++                    _stdio_starttimes[pid] = starts[pid]
++    _core._update_death_supervisor(
++        "unregister", [pgid for pid, pgid in pgids.items() if pid not in survivors]
++    )
++    return not survivors
+ 
+ 
+ def _stop_mcp_loop_if_idle() -> bool:
+@@ -395,7 +452,7 @@
+     return _loop._stop_mcp_loop(only_if_idle=True)
+ 
+ 
+-async def _drain_mcp_loop_tasks(*, timeout: Optional[float] = None) -> None:
++async def _drain_mcp_loop_tasks(*, timeout: Optional[float] = None) -> bool:
+     """Cancel every task still pending on the MCP loop and reap it. ``Task.cancel()`` only
+     schedules the throw, so tasks need a cancellation cycle before the loop goes away; wait
+     for them here, on their owning loop, bounded so a task that suppresses cancellation
+@@ -405,7 +462,7 @@
+     current = asyncio.current_task()
+     pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+     if not pending:
+-        return
++        return True
+     logger.debug("Draining %d pending task(s) from the MCP loop", len(pending))
+     for task in pending:
+         task.cancel()
+@@ -415,14 +472,14 @@
+             task.exception()  # mark retrieved so asyncio doesn't warn "exception was never retrieved"
+     if still_pending:
+         logger.warning("%d MCP loop task(s) still pending after %.1fs drain", len(still_pending), timeout)
++        return False
++    return True
+ 
+ 
+-async def _drain_and_stop_mcp_loop() -> None:
+-    """Drain pending tasks, then stop the loop from its owning thread. Both must run as one
+-    loop-owned sequence: a ``loop.stop`` queued separately by a timed-out caller can overtake
+-    the scheduled drain, leaving the drain coroutine itself pending when the loop is closed."""
++async def _drain_and_stop_mcp_loop() -> bool:
++    """Drain pending tasks, then stop only after their physical completion on the owning loop."""
+     loop = asyncio.get_running_loop()
+-    try:
+-        await _drain_mcp_loop_tasks(timeout=_core._MCP_LOOP_DRAIN_TIMEOUT)
+-    finally:
++    settled = await _drain_mcp_loop_tasks(timeout=_core._MCP_LOOP_DRAIN_TIMEOUT)
++    if settled:
+         loop.call_soon(loop.stop)
++    return settled
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tools/mcp_tool_loop.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tools/mcp_tool_loop.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tools/mcp_tool_loop.py	2026-12-02 03:19:22.076105684 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tools/mcp_tool_loop.py	2026-12-04 15:31:49.714690568 +0300
+@@ -18,6 +18,8 @@
+ from tools import mcp_tool_lifecycle as _lifecycle
+ 
+ logger = logging.getLogger("tools.mcp_tool")
++_mcp_stopping = False
++_mcp_drain_future = None
+ 
+ 
+ class _LockCookie:
+@@ -141,7 +143,7 @@
+ def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
+     """The MCP loop when it is up, else None (read under ``_lock``)."""
+     with _core._lock:
+-        loop = _core._mcp_loop
++        loop = None if _mcp_stopping else _core._mcp_loop
+     return loop if loop is not None and loop.is_running() else None
+ 
+ 
+@@ -184,9 +186,9 @@
+ 
+ 
+ def _signal_reconnect(server: Any) -> bool:
+-    """Ask a server task to rebuild its transport, thread-safely: the event lives on the MCP loop,
+-    so set via ``call_soon_threadsafe`` when it runs (direct ``.set()`` otherwise). False when the
+-    server has no reconnect machinery."""
++    """Ask a live server task to rebuild unless the loop is stopping."""
++    if _mcp_stopping:
++        return False
+     event = getattr(server, "_reconnect_event", None)
+     if event is None:
+         return False
+@@ -228,7 +230,7 @@
+ def _signal_reconnect_and_wait(server_name: str, srv: Any, *, op_description: str, timeout: float = 15.0) -> bool:
+     """Request a transport rebuild and wait for the fresh session. ``_ready`` is cleared on the loop
+     BEFORE ``_reconnect_event`` is set, else the readiness poll returns at once on the dead session."""
+-    loop = _core._mcp_loop
++    loop = None if _mcp_stopping else _core._mcp_loop
+     if loop is None or not loop.is_running():
+         return False
+ 
+@@ -246,10 +248,11 @@
+ 
+ 
+ def _ensure_mcp_loop():
+-    """Start the background loop thread if not running. The loop/thread handles live on the ORIGIN
+-    module (tests read and reset ``tools.mcp_tool._mcp_loop``), so they are written there."""
++    """Start the background loop thread if not running and no stop is in flight."""
+     from tools import mcp_tool as _origin
+     with _core._lock:
++        if _mcp_stopping:
++            raise RuntimeError("MCP event loop is stopping")
+         if _origin._mcp_loop is not None and _origin._mcp_loop.is_running():
+             return
+         loop = _origin._mcp_loop = asyncio.new_event_loop()
+@@ -258,51 +261,92 @@
+         _origin._mcp_thread.start()
+ 
+ 
+-def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
+-    """Stop the background event loop and join its thread."""
++def _stop_mcp_loop(*, only_if_idle: bool = False, deadline: Optional[float] = None) -> bool:
++    """Drain and close the owned loop, join its thread, and retain every unsettled handle."""
++    global _mcp_stopping, _mcp_drain_future
+     from tools import mcp_tool as _origin
++    if deadline is None:
++        deadline = time.monotonic() + _core._MCP_LOOP_DRAIN_TIMEOUT + 6
+     with _core._lock:
+         if only_if_idle and (_core._servers or _core._server_connecting):
+             logger.debug("Leaving MCP event loop running; active servers are registered or connecting")
+             return False
++        if not only_if_idle:
++            _mcp_stopping = True
+         loop, thread = _origin._mcp_loop, _origin._mcp_thread
+-        _origin._mcp_loop = _origin._mcp_thread = None
+     if loop is None:
++        if thread is not None and thread.is_alive():
++            thread.join(max(0.0, deadline - time.monotonic()))
++            if thread.is_alive():
++                return False
++        with _core._lock:
++            if _origin._mcp_loop is loop and _origin._mcp_thread is thread:
++                _origin._mcp_loop = _origin._mcp_thread = None
++        if not only_if_idle:
++            _mcp_stopping = False
+         return True
+-    # Drain before stopping: tasks still suspended when the loop closes get resumed by the GC
+-    # against a closed loop. shutdown_mcp_servers only reaps _servers; everything else ends here.
+-    future = None
+-    # Drain before stopping: closing the loop with tasks still suspended leaves their coroutines for the GC,
+-    # whose finalizer then resumes them to run cleanup against a loop that is already closed -> "Event loop
+-    # is closed" (#60197).
++
++    settled = loop.is_closed()
+     if loop.is_running():
+-        from agent.async_utils import safe_schedule_threadsafe
++        if thread is threading.current_thread():
++            logger.warning("MCP loop cannot join itself")
++            return False
++        if _mcp_drain_future is None or _mcp_drain_future[0] is not loop:
++            from agent.async_utils import safe_schedule_threadsafe
+ 
+-        future = safe_schedule_threadsafe(
+-            _lifecycle._drain_and_stop_mcp_loop(), loop, logger=logger,
+-            log_message="MCP loop drain: failed to schedule", log_level=logging.WARNING)
++            future = safe_schedule_threadsafe(
++                _lifecycle._drain_and_stop_mcp_loop(), loop, logger=logger,
++                log_message="MCP loop drain: failed to schedule", log_level=logging.WARNING)
++            _mcp_drain_future = None if future is None else (loop, future)
++        future = _mcp_drain_future[1] if _mcp_drain_future is not None else None
+         if future is not None:
+             try:
+-                future.result(timeout=_core._MCP_LOOP_DRAIN_TIMEOUT + 1)
++                wait_for_drain = min(
++                    max(0.0, deadline - time.monotonic()),
++                    _core._MCP_LOOP_DRAIN_TIMEOUT + 1,
++                )
++                settled = future.result(timeout=wait_for_drain) is True
+             except TimeoutError:
+-                logger.warning("Timed out waiting for MCP loop drain after %.1fs", _core._MCP_LOOP_DRAIN_TIMEOUT + 1)
++                logger.warning("Timed out waiting for MCP loop drain")
++                while not future.done() and time.monotonic() < deadline:
++                    time.sleep(min(0.01, deadline - time.monotonic()))
++                if future.done():
++                    try:
++                        settled = future.result() is True
++                    except BaseException as exc:
++                        logger.warning("Error draining MCP loop tasks: %s", exc)
+             except BaseException as exc:
+                 logger.warning("Error draining MCP loop tasks: %s", exc)
+     elif not loop.is_closed():
+         try:
+-            loop.run_until_complete(_lifecycle._drain_mcp_loop_tasks(timeout=_core._MCP_LOOP_DRAIN_TIMEOUT))
++            settled = loop.run_until_complete(
++                _lifecycle._drain_mcp_loop_tasks(
++                    timeout=max(0.0, deadline - time.monotonic())
++                )
++            ) is True
+         except BaseException as exc:
+             logger.warning("Error draining stopped MCP loop tasks: %s", exc)
+-    if future is None and loop.is_running():  # drain-and-stop wasn't scheduled: stop it ourselves
+-        loop.call_soon_threadsafe(loop.stop)
++    if not settled:
++        return False
+     if thread is not None:
+-        thread.join(timeout=5)
++        thread.join(max(0.0, deadline - time.monotonic()))
+         if thread.is_alive():
+-            logger.warning("MCP event loop thread did not stop within 5.0s")
+-    try:
+-        loop.close()
+-    except Exception as exc:
+-        logger.warning("Unable to close MCP event loop cleanly: %s", exc)
+-    # The loop is gone, so no session can be in flight: reap active too.
+-    _lifecycle._kill_orphaned_mcp_children(include_active=True)
++            logger.warning("MCP event loop thread did not stop before its deadline")
++            return False
++    if not loop.is_closed():
++        try:
++            loop.close()
++        except Exception as exc:
++            logger.warning("Unable to close MCP event loop cleanly: %s", exc)
++            return False
++    if not _lifecycle._kill_orphaned_mcp_children(include_active=True, deadline=deadline):
++        return False
++    with _core._lock:
++        if _origin._mcp_loop is loop:
++            _origin._mcp_loop = None
++        if _origin._mcp_thread is thread:
++            _origin._mcp_thread = None
++    _mcp_drain_future = None
++    if not only_if_idle:
++        _mcp_stopping = False
+     return True
+diff -ruN '--exclude=__pycache__' '--exclude=.pytest_cache' '--exclude=.pytest-cache' '--exclude=test_durations.json' '--exclude=*.pyc' /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tui_gateway/hosted_room_driver.py /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tui_gateway/hosted_room_driver.py
+--- /home/jericho/.cache/FRW-RELEASE-NATIVE-CANDIDATE-1204.BlAT53/parent/hermes-agent/tui_gateway/hosted_room_driver.py	2026-12-02 03:19:22.145826902 +0300
++++ /home/jericho/.cache/FRW-RELEASE-IMPLEMENTATION-1204.B55K4bH2/C/hermes-agent/tui_gateway/hosted_room_driver.py	2026-12-04 14:44:02.095809681 +0300
+@@ -151,11 +151,10 @@
+ 
+     # ------------------------------------------------------------------ lifecycle
+     def start(self) -> None:
+-        """Start the bounded room-worker supervisor idempotently."""
++        """Start the supervisor idempotently, never after this instance began stopping."""
+         with self._status_lock:
+-            if self._thread is not None and self._thread.is_alive():
++            if self._stop.is_set() or (self._thread is not None and self._thread.is_alive()):
+                 return
+-            self._stop.clear()
+             self._wake.set()
+             self._thread = threading.Thread(
+                 target=self._worker_loop, name="hosted-room-driver-supervisor", daemon=True)
+@@ -163,9 +162,9 @@
+ 
+     def stop(self, *, timeout: float = 5.0) -> bool:
+         """Request a bounded clean stop without interrupting accepted turns."""
+-        self._stop.set()
+-        self._wake.set()
+         with self._status_lock:
++            self._stop.set()
++            self._wake.set()
+             thread = self._thread
+         if thread is None:
+             return True
+@@ -472,9 +471,13 @@
+                 name=f"hosted-room-{binding.room_id[:24]}", daemon=True)
+             with self._status_lock:
+                 self._room_threads[binding.room_id] = room_thread
++                try:
++                    room_thread.start()
++                except BaseException:
++                    self._room_threads.pop(binding.room_id, None)
++                    raise
+             active_rooms.add(binding.room_id)
+             available -= 1
+-            room_thread.start()
+ 
+     def _run_room_once(self, binding: HostedRoomBinding) -> None:
+         try:

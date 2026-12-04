@@ -1,0 +1,3124 @@
+--- a/gateway/host_rendezvous.py
++++ b/gateway/host_rendezvous.py
+@@ -548,6 +548,10 @@
+ 
+ def release_host_lock(role: str) -> None:
+     """Release the host lock for ``role`` when this process holds it."""
++    from gateway.status import _friday_runtime_lock_adopted
++
++    if role == ROLE_GATEWAY and _friday_runtime_lock_adopted:
++        return  # the managed runtime holding this file description has not exited
+     handle = _lock_handles.pop(_lock_key(_validated_role(role)), None)
+     if handle is None:
+         return
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -3913,6 +3913,15 @@
+     def _session_db(self, value) -> None:
+         self._session_db_pinned = value
+ 
++    @staticmethod
++    async def _friday_await_worker(thread, deadline_ns: int) -> bool:
++        while thread.is_alive():
++            remaining = max(0, deadline_ns - time.monotonic_ns()) / 1e9
++            if remaining <= 0:
++                return False
++            await asyncio.sleep(min(remaining, 0.02))
++        return time.monotonic_ns() < deadline_ns
++
+     def close_all_session_db_handles(self) -> None:
+         """Close every per-profile AsyncSessionDB this runner opened.
+ 
+@@ -5324,6 +5333,11 @@
+ 
+ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdown: list):
+     """Build the SIGINT/SIGTERM handler; ``_signal_initiated_shutdown[0]`` records an unplanned signal."""
++    if getattr(runner, "_friday_preclaim", None) is not None:
++        def scoped_signal(received_signal=None):
++            # Neither a signal number nor a PID marker is an authority/result.
++            runner._request_friday_scoped_stop(from_signal=received_signal == signal.SIGTERM)
++        return scoped_signal
+     planned_stop_seen = [False]
+ 
+     def shutdown_signal_handler(received_signal=None):
+@@ -5882,6 +5896,83 @@
+     return True
+ 
+ 
++def _friday_observe_stop_job(claim, deadline_ns: int) -> bool:
++    """Ordinary kernel signal plus stock exact stop job, not a protected cut receipt."""
++    import shlex
++    import subprocess
++
++    from hermes_bootstrap import _scoped_open
++    bus_socket = Path("/run/dbus/system_bus_socket")
++    os.close(_scoped_open(bus_socket.parent, directory=True))
++    import stat
++    bus_info = bus_socket.lstat()
++    if not stat.S_ISSOCK(bus_info.st_mode) or bus_info.st_uid != 0:
++        return False
++    env = {"HOME": "/", "LANG": "C", "PATH": "/usr/bin:/bin",
++           "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/run/dbus/system_bus_socket"}
++    unit = "friday-qualified-gateway.service"
++    if claim.scope["unit"] != unit:
++        return False
++
++    def query(exe, *args):
++        os.close(_scoped_open(Path(exe)))
++        remaining = max(0, deadline_ns - time.monotonic_ns()) / 1e9
++        if remaining <= 0:
++            raise TimeoutError("FRIDAY ordinary stop observation expired")
++        return subprocess.run([exe, "--system", "--no-pager", *args], env=env, cwd="/",
++                              stdin=subprocess.DEVNULL, capture_output=True, check=True,
++                              timeout=min(remaining, 3), encoding="utf-8").stdout.strip()
++
++    bus = ("org.freedesktop.systemd1",)
++    unit_path = "/org/freedesktop/systemd1/unit/friday_2dqualified_2dgateway_2eservice"
++    if query("/usr/bin/busctl", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
++             "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", *bus) != "u 1":
++        return False
++    job = shlex.split(query("/usr/bin/busctl", "get-property", *bus, unit_path,
++                           "org.freedesktop.systemd1.Unit", "Job"))
++    if (len(job) != 3 or job[0] != "(uo)" or not job[1].isdigit() or int(job[1]) <= 0
++            or job[2] != "/org/freedesktop/systemd1/job/" + job[1]):
++        return False
++    if (query("/usr/bin/busctl", "get-property", *bus, job[2], "org.freedesktop.systemd1.Job", "JobType") != 's "stop"'
++            or shlex.split(query("/usr/bin/busctl", "get-property", *bus, job[2],
++                                  "org.freedesktop.systemd1.Job", "Unit")) != ["(so)", unit, unit_path]):
++        return False
++    result = query("/usr/bin/systemctl", "--no-ask-password", "show",
++                   "--property=MainPID,InvocationID,Result,ActiveState,SubState",
++                   "--", unit)
++    pairs = [line.partition("=") for line in result.splitlines()]
++    if len(pairs) != 5 or not all(sep for _, sep, _ in pairs):
++        return False
++    if dict((key, value) for key, _, value in pairs) != {
++        "MainPID": str(os.getpid()), "InvocationID": claim.scope["invocation_id"],
++        "Result": "success", "ActiveState": "deactivating", "SubState": "stop-sigterm",
++    }:
++        return False
++    return shlex.split(query("/usr/bin/busctl", "get-property", *bus, unit_path,
++                             "org.freedesktop.systemd1.Unit", "Job")) == job
++
++
++def _friday_close_owned_session_handles(runner, deadline_ns: int) -> bool:
++    from hermes_state_registry import close_friday_scoped_generations
++    from gateway.session_persistence import _DB_UNPINNED
++
++    store = runner.session_store
++    if (runner._session_db_pinned is not _SESSION_DB_UNPINNED
++            or store._pinned_db() is not _DB_UNPINNED):
++        return False
++    direct = []
++    def collect(handle):
++        inner = getattr(handle, "_db", handle)
++        if inner is not None:
++            direct.append(inner)
++
++    # These are actual owned caches. Do not access lazy _session_db/store._db.
++    runner._session_db_handle_cache.close_all(collect)
++    store._db_handle_cache.close_all(collect)
++    return close_friday_scoped_generations(Path(runner._friday_preclaim.scope["home"]),
++                                           deadline_ns, direct)
++
++
+ async def _start_gateway_shutdown_tail(
+     runner, _control_server, cron_stop: threading.Event, cron_provider,
+     cron_thread: Any, housekeeping_thread: threading.Thread,
+@@ -5936,10 +6027,27 @@
+ 
+ 
+ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False,
+-                        verbosity: Optional[int] = 0, force: bool = False) -> bool:
++                        verbosity: Optional[int] = 0, force: bool = False, *, friday_preclaim=None) -> bool:
+     """Start the gateway and run until interrupted; False if it failed to start (non-zero exit so
+     systemd can auto-restart). ``replace`` kills any existing instance first (avoids restart-loop
+     deadlocks); ``force`` starts without consulting the host owner at all."""
++    from hermes_startup_watchdog import _friday_scoped_runtime_claim
++    scoped = friday_preclaim is not None
++    if scoped:
++        claim = _friday_scoped_runtime_claim(friday_preclaim)
++        if (replace or force or config is not None or str(_hermes_home) != claim.scope["home"]
++                or claim.claimed_by_runner):
++            return False
++        claim.claimed_by_runner = True
++        from gateway.status import _adopt_friday_scoped_locks
++        _adopt_friday_scoped_locks(claim)
++        # The scoped outer wrapper owns this event loop. Never borrow or shut
++        # down an embedding caller's default executor.
++        loop = asyncio.get_running_loop()
++        if getattr(loop, "_default_executor", None) is not None:
++            return False
++        default_pool = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="friday-scoped-gateway")
++        loop.set_default_executor(default_pool)
+     # Set here (not at import) so incidental gateway.run imports from CLI code don't poison it.
+     os.environ["HERMES_EXEC_ASK"] = "1"
+ 
+@@ -5968,23 +6076,30 @@
+ 
+     # Multiplex-only: the ONE host gateway decides first. Attach to it, make it serve this profile,
+     # replace it (--replace) or refuse — before anything below binds a port or claims a PID file.
+-    _host_decision = await _host_attach_or_none(replace, force)
+-    if _host_decision is not None:
+-        return _host_decision
+-
+-    # Duplicate-instance guard scoped to HERMES_HOME (the host record is absent or unusable here).
+-    from gateway.status import get_running_pid
+-    existing_pid = get_running_pid()
+-    if (existing_pid is not None and existing_pid != os.getpid()
+-            and not await _start_gateway_replace_existing_instance(existing_pid, replace)):
+-        return False
++    if not scoped:
++        _host_decision = await _host_attach_or_none(replace, force)
++        if _host_decision is not None:
++            return _host_decision
++
++        # Existing callers keep the historic attach and replacement policy.
++        from gateway.status import get_running_pid
++        existing_pid = get_running_pid()
++        if (existing_pid is not None and existing_pid != os.getpid()
++                and not await _start_gateway_replace_existing_instance(existing_pid, replace)):
++            return False
+ 
+     _start_gateway_configure_logging(verbosity)
+ 
+     from gateway.run_startup import recover_left_core_at_gateway_start
+-    await asyncio.to_thread(recover_left_core_at_gateway_start)  # before the runner loads platform config
++    if not scoped:
++        await asyncio.to_thread(recover_left_core_at_gateway_start)  # before the runner loads platform config
+ 
+     runner = GatewayRunner(config)
++    if scoped:
++        runner._friday_preclaim = claim
++        runner._friday_default_pool = default_pool
++        runner._friday_control = None
++        runner._friday_cron = None
+     # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
+     # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
+     # See #82936.
+@@ -5999,7 +6114,7 @@
+     shutdown_signal_handler = _start_gateway_make_shutdown_signal_handler(
+         runner, _signal_initiated_shutdown)
+ 
+-    restart_signal_handler = _start_gateway_make_restart_signal_handler(runner)
++    restart_signal_handler = (lambda: None) if scoped else _start_gateway_make_restart_signal_handler(runner)
+ 
+     loop = asyncio.get_running_loop()
+ 
+@@ -6038,7 +6153,8 @@
+         target=_run_planned_stop_watcher,
+         args=(_planned_stop_watcher_stop, runner, loop, shutdown_signal_handler), daemon=True,
+         name="planned-stop-watcher")
+-    _planned_stop_watcher_thread.start()
++    if not scoped:
++        _planned_stop_watcher_thread.start()
+ 
+     # PID file BEFORE adapters: of two concurrent `run --replace`, only the O_EXCL winner opens sockets.
+     # Only --force skips the host-lock refusal. Every generated unit carries --replace, so reading it as
+@@ -6046,11 +6162,17 @@
+     # owner over already freed the lock with that process. Consequence: a live holder this process
+     # cannot interrogate (its record never published, or it speaks another HOST_PROTOCOL_VERSION
+     # mid-upgrade) blocks every other unit with exit 75 until it exits; only --force gets past it.
+-    if not _start_gateway_claim_pid_file(force=force):
++    if not scoped and not _start_gateway_claim_pid_file(force=force):
+         return False
+ 
+     # Right after the PID claim (which makes us authoritative); non-fatal — consumers fall back to scan.
+     _control_server = await _start_gateway_start_control_socket(runner)
++    if scoped:
++        runner._friday_control = _control_server
++        if _control_server is None:
++            runner._request_friday_scoped_stop()
++            await _join_gateway_stop_for_exit(runner)
++            return False
+     # Now the attach channel answers: republish the host record with the settled served set.
+     _refresh_host_gateway_record(runner)
+     _log_standalone_profiles_at_boot(runner)
+@@ -6065,7 +6187,8 @@
+         from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive
+         start_nous_auth_keepalive()
+ 
+-    _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
++    if not scoped:
++        _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
+     _best_effort(_start_keepalive, "Nous auth keepalive did not start: %s")
+     _ensure_windows_gateway_venv_imports()
+ 
+@@ -6082,10 +6205,18 @@
+     try:
+         success = await runner.start()
+     except BaseException:
+-        _shutdown_gateway_health_export(runner)
++        if scoped:
++            runner._request_friday_scoped_stop()
++            await _join_gateway_stop_for_exit(runner)
++        else:
++            _shutdown_gateway_health_export(runner)
+         raise
+     if not success:
+-        _shutdown_gateway_health_export(runner)
++        if scoped:
++            runner._request_friday_scoped_stop()
++            await _join_gateway_stop_for_exit(runner)
++        else:
++            _shutdown_gateway_health_export(runner)
+         return False
+ 
+     def _recover_pending() -> None:
+@@ -6095,7 +6226,7 @@
+ 
+     # Startup may have returned through its graceful-abort path after stop()
+     # closed the session stores. Leave pending spools for a future live boot.
+-    if runner._running and not runner._startup_should_abort():
++    if not scoped and runner._running and not runner._startup_should_abort():
+         try:
+             logger.warning(
+                 "FRW_STARTUP_SUFFIX_V1 event=ENTER boundary=RECOVER_PENDING_BEST_EFFORT mono_ns=%d",
+@@ -6111,6 +6242,10 @@
+             )
+         except Exception:
+             pass
++    if scoped and (runner.should_exit_cleanly or not runner._running or runner._startup_should_abort()):
++        runner._request_friday_scoped_stop()
++        await _join_gateway_stop_for_exit(runner)
++        return False
+     if runner.should_exit_cleanly:
+         from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
+         startup_exit_code = runner.exit_code
+@@ -6154,6 +6289,8 @@
+         pass
+     cron_stop, cron_provider, cron_thread, housekeeping_thread = (
+         _start_gateway_start_cron_and_housekeeping(runner))
++    if scoped:
++        runner._friday_cron = (cron_stop, cron_provider, cron_thread, housekeeping_thread)
+     try:
+         logger.warning(
+             "FRW_STARTUP_SUFFIX_V1 event=RETURNED boundary=CRON_HOUSEKEEPING mono_ns=%d",
+@@ -6165,6 +6302,9 @@
+     from gateway.ordinary_f06_https import https_close_confirmed, start_owned_https
+ 
+     async def serving_shutdown_tail():
++        if scoped:
++            return (await _join_gateway_stop_for_exit(runner)
++                    and getattr(runner, "_friday_writers_settled", False) is True)
+         return await _start_gateway_shutdown_tail(
+             runner, _control_server, cron_stop, cron_provider, cron_thread, housekeeping_thread,
+             _planned_stop_watcher_stop, _planned_stop_watcher_thread, _signal_initiated_shutdown)
+@@ -6180,7 +6320,22 @@
+                 )
+             except Exception:
+                 pass
+-            runner._start_systemd_watchdog()
++            if scoped and (any(not callable(getattr(runner, name, None)) for name in
++                               ("_friday_seal_accepted_work", "_friday_drain_accepted_work",
++                                "_friday_fence_producers", "_friday_settle_producers"))
++                           or runner.config.systemd_watchdog_seconds != 30):
++                # Await contracted B/C seams instead of announcing a false READY
++                # from an A-only tree. This path is not a successful service stop.
++                runner._request_friday_scoped_stop()
++                await _join_gateway_stop_for_exit(runner)
++                return False
++            watchdog_ready = runner._start_systemd_watchdog()
++            if scoped:
++                if watchdog_ready is not True:
++                    runner._request_friday_scoped_stop()
++                    await _join_gateway_stop_for_exit(runner)
++                    return False
++                claim.startup_done.set()
+             try:
+                 logger.warning(
+                     "FRW_STARTUP_SUFFIX_V1 event=RETURNED boundary=SYSTEMD_WATCHDOG mono_ns=%d",
+@@ -6322,7 +6477,7 @@
+     _exit_after_graceful_shutdown(exit_code)
+ 
+ 
+-def _exit_after_graceful_shutdown(exit_code: int) -> None:
++def _exit_after_graceful_shutdown(exit_code: int, *, friday_preclaim=None) -> None:
+     """Flush stdio and hard-exit after resolving runtime ownership.
+     ``os._exit`` (not ``sys.exit``): SystemExit runs ``Py_FinalizeEx``, which joins every non-daemon
+     thread — exactly the hang a wedged worker causes. It bypasses ``atexit``, so PID/lock release and the
+@@ -6342,6 +6497,25 @@
+     Unconfirmed writer or protected ODT custody keeps the runtime lock until the kernel ends
+     the process and suppresses the graceful exit record.
+     """
++    if friday_preclaim is not None:
++        from hermes_startup_watchdog import _friday_scoped_runtime_claim, _friday_write_scoped_terminal
++        claim = _friday_scoped_runtime_claim(friday_preclaim)
++        status = 1
++        if exit_code == 0 and claim.writers_settled and not claim.fatal:
++            try:
++                from hermes_logging import close_friday_scoped_logs
++                if close_friday_scoped_logs(claim.stop_deadline_ns) and _friday_write_scoped_terminal(claim):
++                    status = 0
++            except Exception:
++                # A partially visible preparation never gives a clean outcome.
++                pass
++        # Keep locks until kernel exit and the watchdog armed through the last
++        # blocking operation. The manager must still observe old actual exit.
++        with suppress(Exception):
++            if status == 0 and time.monotonic_ns() >= claim.stop_deadline_ns:
++                status = 1
++        os._exit(status)
++        return
+     from gateway.shutdown_watchdog import _runtime_shutdown_ownership_unconfirmed
+ 
+     for stream in (sys.stdout, sys.stderr):
+--- a/gateway/run_shutdown.py
++++ b/gateway/run_shutdown.py
+@@ -1749,6 +1749,8 @@
+         return True
+ 
+     def request_restart(self, *, detached: bool = False, via_service: bool = False) -> bool:
++        if getattr(self, "_friday_preclaim", None) is not None:
++            return False  # Restart is not part of this one-shot unit's authority.
+         if self._restart_task_started:
+             return False
+         self._restart_requested = True
+@@ -1790,7 +1792,9 @@
+         if not watchdog.start():
+             return False
+         self._systemd_watchdog = watchdog
+-        watchdog.ready("Hermes Gateway running")
++        result = watchdog.ready("Hermes Gateway running")
++        if getattr(self, "_friday_preclaim", None) is not None:
++            return result is True
+         return True
+ 
+     async def _stop_systemd_watchdog(self) -> None:
+@@ -2526,11 +2530,91 @@
+                 # confirmed ownership decision disarms the hard backstop.
+                 _watchdog_done.set()
+ 
++    def _request_friday_scoped_stop(self, *, from_signal: bool = False) -> None:
++        """Callbacks request and return; only the outer owner waits for the task."""
++        receipt = self._friday_preclaim
++        if getattr(self, "_exit_with_failure", False):
++            receipt.fatal = True
++        if self._stop_task is not None:
++            return
++        from hermes_startup_watchdog import _friday_begin_scoped_stop
++        deadline = _friday_begin_scoped_stop(receipt, from_signal=from_signal)
++        self._stop_requested_by_signal = from_signal
++        self._draining = True
++        self._stop_task = asyncio.create_task(self._friday_scoped_shutdown(deadline))
++        self._stop_task.add_done_callback(self._wake_for_terminal_stop)
++
++    async def _friday_scoped_shutdown(self, deadline_ns: int) -> None:
++        """One absolute budget, verified owners only. Never promote legacy best effort."""
++        from gateway.run import GatewayRunner, _friday_observe_stop_job
++        from gateway.status import seal_friday_runtime_status
++
++        self._friday_writers_settled = False
++        hooks = tuple(getattr(self, name, None) for name in (
++            "_friday_seal_accepted_work", "_friday_fence_producers",
++            "_friday_drain_accepted_work", "_friday_settle_producers",
++        ))
++        if not all(map(callable, hooks)):
++            # An A-only installation cannot prove a clean stop. Do not clear any
++            # pending accepted work or claim a clean terminal from fallback teardown.
++            return
++        remaining = max(0, deadline_ns - time.monotonic_ns()) / 1e9
++        if remaining <= 0:
++            return
++        async with asyncio.timeout(remaining):
++            for hook in hooks[:2]:
++                if await hook(deadline_ns) is not True:
++                    return
++            await self._stop_systemd_watchdog()
++            heartbeat = getattr(self, "_loop_heartbeat_task", None)
++            if heartbeat is not None:
++                heartbeat.cancel()
++                result = await asyncio.gather(heartbeat, return_exceptions=True)
++                if isinstance(result[0], BaseException) and not isinstance(result[0], asyncio.CancelledError):
++                    return
++            for hook in hooks[2:]:
++                if await hook(deadline_ns) is not True:
++                    return
++            self._running = False
++            if (self._running_agent_count() or self._active_cron_job_count()
++                    or self._active_api_run_count() or self._active_api_worker_count()
++                    or self._active_deferred_agent_worker_count()):
++                return
++            # C's settlement includes actual control/cron/MCP/Room/adapters,
++            # protected holders and startup children. Only then seal the pools.
++            default_pool = self._friday_default_pool
++            default_pool.shutdown(wait=False, cancel_futures=False)
++            pool_threads = tuple(default_pool._threads)  # process-owned CPython ThreadPoolExecutor
++            for thread in pool_threads:
++                if not await GatewayRunner._friday_await_worker(thread, deadline_ns):
++                    return
++            remaining = max(0, deadline_ns - time.monotonic_ns()) / 1e9
++            if self._shutdown_executor(drain_timeout=remaining) != 0:
++                return
++            if self._friday_close_session_handles(deadline_ns) is not True:
++                return
++            if not seal_friday_runtime_status(deadline_ns, final=True):
++                return
++            self._friday_writers_settled = (
++                self._stop_requested_by_signal and not getattr(self, "_exit_with_failure", False)
++                and time.monotonic_ns() < deadline_ns
++                and _friday_observe_stop_job(self._friday_preclaim, deadline_ns)
++            )
++            self._friday_preclaim.writers_settled = self._friday_writers_settled
++
++    def _friday_close_session_handles(self, deadline_ns):
++        from gateway.run import _friday_close_owned_session_handles
++        return _friday_close_owned_session_handles(self, deadline_ns)
++
+     async def stop(
+         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False
+     ) -> None:
+         """Stop the gateway and disconnect all adapters."""
+         from gateway.run import GatewayRunner
++        if getattr(self, "_friday_preclaim", None) is not None:
++            if not restart:
++                self._request_friday_scoped_stop()
++            return
+         # getattr-guard: shutdown-path tests build bare runners via object.__new__ that lack the
+         # liveness-guard machinery.
+         _stop_guards = getattr(self, "_stop_loop_liveness_guards", None)
+--- a/gateway/run_startup.py
++++ b/gateway/run_startup.py
+@@ -959,6 +959,10 @@
+ 
+         See #69089.
+         """
++        if getattr(self, "_friday_preclaim", None) is not None:
++            # This route owns the scoped startup hard guard and stock PID1 watchdog.
++            # The legacy liveness watcher can write diagnostics and exit with 75.
++            return
+         from gateway.shutdown_watchdog import _arm_loop_floor_timer, start_loop_liveness_watchdog
+         config = getattr(self, "config", None)
+         if config is not None and not getattr(config, "loop_watchdog", True):
+@@ -1447,16 +1451,20 @@
+         # Recover background processes from checkpoint (crash recovery). ``_checkpoint_path`` is
+         # scope-relative, so a served secondary's turn wrote ITS home's processes.json; recover each
+         # served profile's file under its scope or those processes are never re-adopted.
+-        with _log_suppressed(logging.WARNING, "Process checkpoint recovery: %s"):
+-            from tools.process_registry import process_registry
+-            recovered = process_registry.recover_from_checkpoint()
+-            recovered += self._recover_secondary_process_checkpoints(process_registry)
+-            if recovered:
+-                logger.info("Recovered %s background process(es) from previous run", recovered)
++        if getattr(self, "_friday_preclaim", None) is None:
++            with _log_suppressed(logging.WARNING, "Process checkpoint recovery: %s"):
++                from tools.process_registry import process_registry
++                recovered = process_registry.recover_from_checkpoint()
++                recovered += self._recover_secondary_process_checkpoints(process_registry)
++                if recovered:
++                    logger.info("Recovered %s background process(es) from previous run", recovered)
+         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
+         # SKIP after a clean exit — the previous process already drained.
+         _clean_marker = _hermes_home / ".clean_shutdown"
+-        if _clean_marker.exists():
++        if getattr(self, "_friday_preclaim", None) is not None:
++            if _clean_marker.exists():
++                raise RuntimeError("FRIDAY scoped startup cannot reuse a predecessor")
++        elif _clean_marker.exists():
+             logger.info("Previous gateway exited cleanly — skipping session suspension")
+             try:
+                 discarded = await self._consume_clean_shutdown_marker(_clean_marker)
+@@ -1893,6 +1901,9 @@
+             await asyncio.sleep(1.0)
+         if self._startup_should_abort():
+             return
++        if getattr(self, "_friday_preclaim", None) is not None:
++            await self._finish_startup_restore()
++            return  # no inherited recovery replay or restart notifications on fresh one-shot
+         # Before _send_restart_notification() unlinks the marker: did we boot from a chat /restart?
+         # One-shot signal for _is_stale_restart_redelivery.
+         if _restart_notification_pending():
+--- a/gateway/status.py
++++ b/gateway/status.py
+@@ -12,6 +12,7 @@
+ import re
+ import shlex
+ import signal
++import stat
+ import subprocess
+ import sys
+ import threading
+@@ -67,9 +68,12 @@
+         self._last_error: Optional[BaseException] = None
+         self._failure_logged = False
+         self._thread: Optional[threading.Thread] = None
++        self._sealed = False
+ 
+     def submit(self, path: Path, payload: dict[str, Any]) -> int:
+         with self._condition:
++            if self._sealed:
++                raise RuntimeError("runtime status writer is sealed")
+             self._submitted_generation += 1
+             generation = self._submitted_generation
+             self._pending = (generation, path, copy.deepcopy(payload))
+@@ -117,6 +121,8 @@
+         while True:
+             with self._condition:
+                 while self._pending is None:
++                    if self._sealed:
++                        return
+                     self._condition.wait()
+                 generation, path, payload = self._pending
+                 self._pending = None
+@@ -161,12 +167,47 @@
+ 
+ 
+ _runtime_status_writer: Optional[_RuntimeStatusWriter] = None
++_friday_runtime_status_sealed = False
++
++
++def seal_friday_runtime_status(deadline_ns: int, *, final: bool = False) -> bool:
++    """Retire the actual writer and, for terminal state, read back its exact last generation."""
++    global _friday_runtime_status_sealed
++    expected = None
++    with _runtime_status_state_lock:
++        if final:
++            if _friday_runtime_status_sealed:
++                return False
++            path, expected, _previous = _prepare_runtime_status_update(gateway_state="stopped")
++            _get_runtime_status_writer().submit(path, expected)
++        _friday_runtime_status_sealed = True
++        writer = _runtime_status_writer
++        if writer is None:
++            return not final and time.monotonic_ns() < deadline_ns
++        with writer._condition:
++            writer._sealed = True
++            writer._condition.notify_all()
++            thread = writer._thread
++            generation = writer._submitted_generation
++    if thread is not None:
++        thread.join(max(0, deadline_ns - time.monotonic_ns()) / 1e9)
++        if thread.is_alive():
++            return False
++    if generation and writer.settled(generation) is not True:
++        return False
++    if expected is not None:
++        observed = _read_json_file(path)
++        if not isinstance(observed, dict) or any(observed.get(key) != value for key, value in expected.items()):
++            return False
++    return time.monotonic_ns() < deadline_ns
+ 
+ 
+ def _get_runtime_status_writer() -> _RuntimeStatusWriter:
+     """Lazily create the single writer; callers serialise on ``_runtime_status_state_lock``."""
+     global _runtime_status_writer
+     with _runtime_status_state_lock:
++        if _friday_runtime_status_sealed:
++            raise RuntimeError("runtime status is sealed")
+         if _runtime_status_writer is None:
+             _runtime_status_writer = _RuntimeStatusWriter()
+         return _runtime_status_writer
+@@ -1017,12 +1058,22 @@
+     return (True, st.st_mtime_ns, st.st_size)
+ 
+ 
++def _provisioned_empty_root_lock(path: Path) -> bool:
++    """A fixed empty root lock is not a stale record the run UID may unlink."""
++    try:
++        info = path.lstat()
++    except OSError:
++        return False
++    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
++            and info.st_size == 0 and stat.S_IMODE(info.st_mode) in (0o444, 0o644))
++
++
+ def _cleanup_invalid_pid_path(
+     pid_path: Path, *, cleanup_stale: bool, unlink_lock: bool = True
+ ) -> None:
+     """Force-unlink a stale PID file + sibling lock (lock confirmed inactive, so no pid check).
+     ``unlink_lock=False`` drops only the PID file: the caller saw the lock HELD."""
+-    if not cleanup_stale:
++    if not cleanup_stale or _provisioned_empty_root_lock(_get_gateway_lock_path(pid_path)):
+         return
+     _clear_running_pid_cache()
+     for path in (pid_path, _get_gateway_lock_path(pid_path)) if unlink_lock else (pid_path,):
+@@ -1099,6 +1150,8 @@
+     try:
+         handle = open(path, "a+", encoding="utf-8")
+     except PermissionError:
++        if _provisioned_empty_root_lock(path):
++            return False
+         # Stale root-owned lock (launchd session that ran as root): the directory owner can
+         # unlink it; retry once with a fresh file.
+         try:
+@@ -1120,9 +1173,33 @@
+     return True
+ 
+ 
++_friday_runtime_lock_adopted = False
++
++
++def _adopt_friday_scoped_locks(receipt) -> None:
++    from hermes_startup_watchdog import _friday_scoped_runtime_claim
++    from gateway import host_rendezvous
++
++    global _gateway_lock_handle, _friday_runtime_lock_adopted
++    claim = _friday_scoped_runtime_claim(receipt)
++    home = Path(claim.scope["home"])
++    expected = home / "state" / "locks"
++    if (_gateway_lock_handle is not None or _get_pid_path() != home / "gateway.pid"
++            or _get_lock_dir() != expected):
++        raise ValueError("FRIDAY runtime-lock path drift")
++    key = host_rendezvous._lock_key(host_rendezvous.ROLE_GATEWAY)
++    if key in host_rendezvous._lock_handles:
++        raise ValueError("FRIDAY runtime-lock double adoption")
++    _gateway_lock_handle = os.fdopen(os.dup(claim.profile_fd), "r")
++    host_rendezvous._lock_handles[key] = os.fdopen(os.dup(claim.host_fd), "r")
++    _friday_runtime_lock_adopted = True
++
++
+ def release_gateway_runtime_lock() -> None:
+     """Release the gateway runtime lock when owned by this process."""
+     global _gateway_lock_handle
++    if _friday_runtime_lock_adopted:
++        return  # the adopted file description is released only by the kernel on exit
+     handle, _gateway_lock_handle = _gateway_lock_handle, None
+     if handle is None:
+         return
+@@ -1158,9 +1235,17 @@
+     if not resolved_lock_path.exists():
+         return False
+     try:
++        if (_provisioned_empty_root_lock(resolved_lock_path)
++                or (hasattr(os, "statvfs") and os.statvfs(resolved_lock_path).f_flag & os.ST_RDONLY)):
++            handle = open(resolved_lock_path, "r", encoding="utf-8")
++            return _probe_lock_file(handle)
+         handle = open(resolved_lock_path, "a+", encoding="utf-8")
++    except FileNotFoundError:
++        return False
+     except PermissionError:
+-        # Stale root-owned lock (see acquire_gateway_runtime_lock): report inactive.
++        # An inaccessible provisioned inode is not authority to replace it.
++        if _provisioned_empty_root_lock(resolved_lock_path):
++            return True
+         _unlink_quietly(resolved_lock_path)
+         return False
+     return _probe_lock_file(handle)
+--- a/hermes_bootstrap.py
++++ b/hermes_bootstrap.py
+@@ -15,6 +15,7 @@
+ 
+ from __future__ import annotations
+ 
++from _thread import allocate_lock
+ import errno
+ import importlib.abc
+ import importlib.util
+@@ -23,6 +24,7 @@
+ import socket
+ import sys
+ import time
++from pathlib import Path
+ 
+ _IS_WINDOWS = sys.platform == "win32"
+ _bootstrap_applied = False
+@@ -468,105 +470,566 @@
+         pass  # a missing/unwritable home just leaves the system temp dir in place
+ 
+ 
+-# Apply on import — entry points just need ``import hermes_bootstrap``
+-# (or ``from hermes_bootstrap import apply_windows_utf8_bootstrap``) at
+-# the very top of their module, before importing anything else.  The
+-# import side effect does the right thing.
+-apply_windows_utf8_bootstrap()
+-enable_windows_vt()
+-suppress_platform_ver_console()
+-install_never_free_environ()
+-
+-# Every entry point imports this module before its dependency graph.
+-from pathlib import Path
+-
+-_root = Path(__file__).resolve().parent
+-try:
+-    os.getcwd()
+-except FileNotFoundError:
+-    # Reaped workspaces leave children in a deleted cwd. PM resolves relative
+-    # import paths before the CLI's guards, so recover before any PM work.
+-    os.chdir(_root)
+-
+-
+-def _legacy_post_swap_invocation(argv: list[str]) -> tuple[Path, list[str]] | None:
+-    """Recognize the exact fresh-checkout command emitted by shipped updaters."""
+-    if not argv or argv[0] != "update":
+-        return None
++
++FRIDAY_SCOPED_ARG = "--friday-scoped-system"
++_FRIDAY_SCOPED_ARGS = ["gateway", "run", FRIDAY_SCOPED_ARG]
++_FRIDAY_SCOPED_UNIT = "friday-qualified-gateway.service"
++_FRIDAY_SCOPED_FRAGMENT = f"/etc/systemd/system/{_FRIDAY_SCOPED_UNIT}"
++_FRIDAY_SCOPED_CGROUP = f"/system.slice/{_FRIDAY_SCOPED_UNIT}"
++_FRIDAY_SCOPED_KEYS = frozenset({
++    "schema", "op", "uid", "gid", "home", "unit", "fragment_path", "fragment_sha256",
++    "cgroup", "boot_id", "deadline_mono_ns", "early_stop_deadline_mono_ns",
++    "early_stop_grant_sha256", "predecessor", "fresh", "host_lock", "profile_lock",
++    "launcher", "launcher_sha256", "source", "bootstrap_sha256", "python",
++    "python_sha256", "facts", "facts_sha256", "environment",
++})
++_FRIDAY_SCOPED_EFFECTIVE = {
++    "Id": _FRIDAY_SCOPED_UNIT, "FragmentPath": _FRIDAY_SCOPED_FRAGMENT,
++    "ControlGroup": _FRIDAY_SCOPED_CGROUP, "LoadState": "loaded",
++    "ActiveState": "activating", "SubState": "start",
++    "NeedDaemonReload": "no", "DropInPaths": "", "Type": "notify",
++    "NotifyAccess": "main", "Restart": "no", "KillMode": "mixed",
++    "NoNewPrivileges": "yes", "Delegate": "no", "EnvironmentFiles": "",
++    "WatchdogUSec": "30s", "TimeoutStartUSec": "2min 25s", "TimeoutStopUSec": "1min 30s",
++    "WorkingDirectory": "/",
++}
++_FRIDAY_SCOPED_MANAGER_KEYS = (*_FRIDAY_SCOPED_EFFECTIVE, "MainPID", "InvocationID",
++                               "User", "Group", "Environment", "ExecStart", "ExecStartPre")
++_friday_verification = None
++_friday_verification_lock = allocate_lock()
++
++
++def _scoped_json(raw: bytes) -> dict:
++    import json
++
++    def unique(pairs):
++        row = {}
++        for key, value in pairs:
++            if key in row:
++                raise ValueError("duplicate key")
++            row[key] = value
++        return row
++
++    row = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
++    if not isinstance(row, dict):
++        raise ValueError("object required")
++    return row
++
++
++def _scoped_path(value: str) -> Path:
++    import re
++
++    if (not isinstance(value, str) or not re.fullmatch(r"/[A-Za-z0-9._/-]+", value)
++            or any(part in {"", ".", ".."} for part in value.split("/")[1:])):
++        raise ValueError("noncanonical scoped path")
++    return Path(value)
++
++
++def _scoped_digest(value: str, length: int) -> bool:
++    import re
++
++    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
++
++
++def _scoped_remaining(scope: dict) -> float:
++    return (min(scope["deadline_mono_ns"], scope["early_stop_deadline_mono_ns"])
++            - time.monotonic_ns()) / 1e9
++
++
++def _scoped_open(path: Path, *, directory: bool = False, end_owner: int | tuple[int, ...] = 0,
++                 read_only_end: bool = False) -> int:
++    """Open exact names through a protected chain, avoiding symlink/rename aliases."""
++    import stat
++
++    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
++    dir_flags = flags | os.O_DIRECTORY
++    owners = end_owner if isinstance(end_owner, tuple) else (end_owner,)
++    fd = os.open("/", dir_flags)
+     try:
+-        marker = argv.index("--post-swap", 1)
+-    except ValueError:
+-        return None
+-    if marker + 2 != len(argv):
+-        return None
+-    return Path(argv[marker + 1]), argv[1:marker]
+-
+-
+-# Everything below imports Hermes packages, so the root goes on sys.path first. A venv
+-# editable-installed from a pre-PM tree maps only the top-level packages it knew then:
+-# without this, ``pm`` is unimportable and the launch silently skips PM adoption.
+-harden_import_path(str(_root))
+-
+-_legacy_post_swap = _legacy_post_swap_invocation(sys.argv[1:])
+-if _legacy_post_swap is not None:
+-    # This continuation exists precisely because the replacement tree may not
+-    # run under the old release's dependency graph. Take it over before PM
+-    # activation, launch preparation, or argparse imports any of that graph.
+-    from hermes_cli.update_handoff import _continue_legacy_post_swap
+-
+-    _handoff_path, _argv_tail = _legacy_post_swap
+-    raise SystemExit(_continue_legacy_post_swap(_handoff_path, argv_tail=_argv_tail))
++        for index, name in enumerate(path.parts):
++            final = index == len(path.parts) - 1
++            if index:
++                next_fd = os.open(name, dir_fd=fd,
++                                  flags=dir_flags if not final or directory else flags | os.O_NONBLOCK)
++                os.close(fd)
++                fd = next_fd
++            st = os.fstat(fd)
++            if final and read_only_end and not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
++                raise ValueError("scoped object is not in a read-only mount")
++            kind = stat.S_ISDIR if not final or directory else stat.S_ISREG
++            if (not kind(st.st_mode) or st.st_uid not in (owners if final else (0,))
++                    or st.st_mode & 0o022 or (final and not directory and st.st_nlink != 1)):
++                raise ValueError("unprotected scoped object")
++        result = fd
++        fd = None
++        return result
++    finally:
++        if fd is not None:
++            os.close(fd)
++
++
++def _scoped_read(fd: int, limit: int) -> bytes:
++    with os.fdopen(fd, "rb") as stream:
++        raw = stream.read(limit + 1)
++    if len(raw) > limit:
++        raise ValueError("oversized scoped input")
++    return raw
++
++
++def _scoped_pin(path: Path, expected: str) -> None:
++    import hashlib
++
++    with os.fdopen(_scoped_open(path), "rb") as stream:
++        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
++            raise ValueError("scoped file digest mismatch")
++
++
++def _scoped_tree(path: Path, scope: dict) -> None:
++    """Check all imported static descendants, not just root mode."""
++    import stat
++
++    os.close(_scoped_open(path, directory=True))
++
++    def fail(error):
++        raise error
++
++    for _, dirs, files, parent_fd in os.fwalk(path, follow_symlinks=False, onerror=fail):
++        if _scoped_remaining(scope) <= 0:
++            raise ValueError("scoped deadline elapsed")
++        for name in (*dirs, *files):
++            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
++            if (st.st_uid != 0 or st.st_mode & 0o022
++                    or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode))):
++                raise ValueError("scoped import tree is mutable or indirect")
++
++
++def _scoped_projection() -> dict:
++    import stat
++
++    uid = os.geteuid()
++    folder = Path("/run/credentials") / _FRIDAY_SCOPED_UNIT
++    if uid == 0 or os.environ.get("CREDENTIALS_DIRECTORY") != str(folder):
++        raise ValueError("missing scoped credential context")
++    # systemd's service credential directory belongs to G, but only in a
++    # read-only mount. Its parent and the ancestors of the mount are root-held.
++    parent = _scoped_open(folder, directory=True, end_owner=(0, uid), read_only_end=True)
++    fd = -1
++    try:
++        fd = os.open("friday-start", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
++                     dir_fd=parent)
++        st = os.fstat(fd)
++        # Stock systemd may use a read-only ACL on a root-owned credential
++        # instead of chowning it. Group ACL read is valid only on that form.
++        modes = (0o400, 0o440) if st.st_uid == 0 else (0o400,)
++        if (st.st_uid not in (0, uid) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
++                or stat.S_IMODE(st.st_mode) not in modes
++                or not os.fstatvfs(fd).f_flag & os.ST_RDONLY):
++            raise ValueError("unprotected scoped credential")
++        reader, fd = fd, -1
++        scope = _scoped_json(_scoped_read(reader, 16384))
++    finally:
++        if fd >= 0:
++            os.close(fd)
++        os.close(parent)
++    return _scoped_validate_projection(scope)
++
++
++def _scoped_validate_projection(scope: dict) -> dict:
++    import re
++
++    if (scope.keys() != _FRIDAY_SCOPED_KEYS or type(scope["schema"]) is not int
++            or scope["schema"] != 1 or scope["fresh"] is not True or scope["predecessor"] is not None
++            or (scope["unit"], scope["fragment_path"], scope["cgroup"]) != (
++                _FRIDAY_SCOPED_UNIT, _FRIDAY_SCOPED_FRAGMENT, _FRIDAY_SCOPED_CGROUP)):
++        raise ValueError("wrong scoped projection schema or subject")
++    if not isinstance(scope["op"], str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", scope["op"]):
++        raise ValueError("wrong scoped operation")
++    for key in ("uid", "gid", "deadline_mono_ns", "early_stop_deadline_mono_ns"):
++        if type(scope[key]) is not int or scope[key] <= 0:
++            raise ValueError("invalid scoped integer")
++    for key in ("host_lock", "profile_lock"):
++        pin = scope[key]
++        if (not isinstance(pin, dict) or pin.keys() != {"dev", "ino"} or type(pin["dev"]) is not int
++                or pin["dev"] < 0 or type(pin["ino"]) is not int or pin["ino"] <= 0):
++            raise ValueError("invalid scoped lock identity")
++    for key in ("fragment_sha256", "launcher_sha256", "bootstrap_sha256", "python_sha256",
++                "facts_sha256", "early_stop_grant_sha256"):
++        if not _scoped_digest(scope[key], 64):
++            raise ValueError("invalid scoped digest")
++    if not _scoped_digest(scope["boot_id"], 32):
++        raise ValueError("invalid scoped boot")
++    for key in ("home", "launcher", "source", "python", "facts", "environment"):
++        _scoped_path(scope[key])
++    return scope
++
++
++def _scoped_kernel(scope: dict) -> tuple[int, int]:
++    uid, gid = scope["uid"], scope["gid"]
++    if ((os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid)
++            or set(os.getgroups()) - {gid} or os.getpid() <= 1):
++        raise ValueError("wrong scoped process owner")
++    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip().replace("-", "")
++    cgroups = Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
++    proc_stat = Path("/proc/self/stat").read_text(encoding="ascii")
++    pid = os.getpid()
++    stat_pid, mark, fields = proc_stat.rpartition(")")
++    if (boot_id != scope["boot_id"] or cgroups != [f"0::{scope['cgroup']}"] or not mark
++            or stat_pid.split(" ", 1)[0] != str(pid)):
++        raise ValueError("wrong scoped kernel identity")
++    start_ticks = int(fields.split()[19])
++    if start_ticks <= 0 or _scoped_remaining(scope) <= 0:
++        raise ValueError("wrong scoped birth or deadline")
++    return pid, start_ticks
++
++
++def _scoped_manager(scope: dict) -> dict:
++    # Ignore ambient manager host/bus, PAGER, PATH and inherited locale.
++    # Prove the well-known owner on the local, protected system bus is PID 1.
++    import stat
++    import subprocess
++
++    bus_socket = Path("/run/dbus/system_bus_socket")
++    os.close(_scoped_open(bus_socket.parent, directory=True))
++    socket_stat = bus_socket.lstat()
++    if not stat.S_ISSOCK(socket_stat.st_mode) or socket_stat.st_uid != 0:
++        raise ValueError("unprotected system bus")
++    if (Path("/proc/1").stat().st_uid != 0
++            or Path("/proc/1/comm").read_text(encoding="ascii").strip() != "systemd"):
++        raise ValueError("wrong system manager")
++    env = {"HOME": "/", "PATH": "/usr/bin:/bin", "LC_ALL": "C",
++           "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/run/dbus/system_bus_socket"}
++
++    def query(exe, *argv):
++        os.close(_scoped_open(Path(exe)))
++        remaining = _scoped_remaining(scope)
++        if remaining <= 0:
++            raise ValueError("scoped deadline elapsed")
++        result = subprocess.run([exe, "--system", "--no-pager", *argv], env=env, cwd="/",
++                                stdin=subprocess.DEVNULL, capture_output=True,
++                                timeout=min(remaining, 5), check=True)
++        return result.stdout.decode("utf-8", errors="strict")
++
++    if query("/usr/bin/busctl", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
++             "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s",
++             "org.freedesktop.systemd1").strip() != "u 1":
++        raise ValueError("untrusted owner of systemd manager")
++    result = query("/usr/bin/systemctl", "--no-ask-password", "show", "--all",
++                   "--property=" + ",".join(_FRIDAY_SCOPED_MANAGER_KEYS), "--", scope["unit"])
++    properties = {}
++    for line in result.splitlines():
++        key, sep, value = line.partition("=")
++        if not sep or key not in _FRIDAY_SCOPED_MANAGER_KEYS or key in properties:
++            raise ValueError("invalid system manager observation")
++        properties[key] = value
++    if properties.keys() != frozenset(_FRIDAY_SCOPED_MANAGER_KEYS):
++        raise ValueError("incomplete system manager observation")
++    return properties
++
++
++def _scoped_record_list(value: str) -> list[dict]:
++    import re
++
++    records = re.findall(r"\{ ([^{}]*) \}", value)
++    if not records or " ".join(f"{{ {body} }}" for body in records) != value:
++        raise ValueError("ambiguous loaded command list")
++    result = []
++    for body in records:
++        row = {}
++        for part in body.split(" ; "):
++            key, sep, item = part.partition("=")
++            if not sep or key in row:
++                raise ValueError("ambiguous loaded command")
++            row[key] = item
++        result.append(row)
++    return result
++
++
++def _scoped_verify_manager(scope: dict, properties: dict, pid: int) -> tuple[str, Path]:
++    import grp
++    import pwd
++    import shlex
++
++    if any(properties.get(key) != value for key, value in _FRIDAY_SCOPED_EFFECTIVE.items()):
++        raise ValueError("wrong effective scoped unit")
++    expected_env = {
++        "HOME": "/", "PATH": "/usr/bin:/bin", "LC_ALL": "C", "HERMES_HOME": scope["home"],
++        "HERMES_GATEWAY_LOCK_DIR": f"{scope['home']}/state/locks",
++    }
++    if sorted(shlex.split(properties["Environment"])) != sorted(
++            f"{key}={value}" for key, value in expected_env.items()):
++        raise ValueError("wrong loaded scoped environment")
++    user, group = properties["User"], properties["Group"]
++    uid = int(user) if user.isascii() and user.isdecimal() else pwd.getpwnam(user).pw_uid
++    gid = int(group) if group.isascii() and group.isdecimal() else grp.getgrnam(group).gr_gid
++    invocation = properties["InvocationID"]
++    if ((uid, gid) != (scope["uid"], scope["gid"]) or properties["MainPID"] != str(pid)
++            or not _scoped_digest(invocation, 32) or int(invocation, 16) == 0
++            or os.environ.get("INVOCATION_ID") != invocation):
++        raise ValueError("wrong MainPID, invocation or loaded service user")
++    (start,) = _scoped_record_list(properties["ExecStart"])
++    if (start.get("path") != scope["launcher"] or start.get("ignore_errors") != "no"
++            or start.get("argv[]") != " ".join([scope["launcher"], *_FRIDAY_SCOPED_ARGS])):
++        raise ValueError("wrong loaded scoped launcher")
++    pre = _scoped_record_list(properties["ExecStartPre"])
++    if len(pre) != 5:
++        raise ValueError("wrong loaded permit gates")
++    first = pre[0].get("argv[]", "").split()
++    if len(first) != 4:
++        raise ValueError("wrong loaded permit path")
++    permit = _scoped_path(first[-1])
++    folder = permit.parent
++    if (permit.name != "start.permit" or folder.name != scope["op"]
++            or folder.parent.name != scope["boot_id"]):
++        raise ValueError("wrong loaded permit subject")
++    consumed = folder / "start.consumed"
++    commands = [
++        ("/usr/bin/test", f"/usr/bin/test ! -L {permit}"),
++        ("/usr/bin/test", f"/usr/bin/test -f {permit}"),
++        ("/usr/bin/link", f"/usr/bin/link {permit} {consumed}"),
++        ("/usr/bin/unlink", f"/usr/bin/unlink {permit}"),
++        ("/usr/bin/sync", f"/usr/bin/sync -f {folder}"),
++    ]
++    for row, (path, argv) in zip(pre, commands, strict=True):
++        if (row.get("path") != path or row.get("argv[]") != argv or row.get("ignore_errors") != "no"
++                or row.get("code") != "exited" or row.get("status") not in {"0", "0/SUCCESS", "0/0"}
++                or not row.get("pid", "").isdigit() or int(row["pid"]) <= 1):
++            raise ValueError("loaded permit gate did not execute successfully")
++    return invocation, folder
++
++
++def _scoped_static_inputs(scope: dict, launcher: str, attempt: Path) -> None:
++    import hashlib
++
++    source, python = Path(scope["source"]), Path(scope["python"])
++    if (launcher != scope["launcher"] or Path(__file__) != source / "hermes_bootstrap.py"
++            or Path(sys.executable) != python
++            or not os.path.samestat(python.stat(), Path("/proc/self/exe").stat())
++            or os.environ.get("HERMES_HOME") != scope["home"]
++            or os.environ.get("HERMES_GATEWAY_LOCK_DIR") != f"{scope['home']}/state/locks"):
++        raise ValueError("wrong scoped bootstrap selection")
++    _scoped_pin(Path(launcher), scope["launcher_sha256"])
++    fragment = _scoped_read(_scoped_open(Path(scope["fragment_path"])), 64 * 1024)
++    if hashlib.sha256(fragment).hexdigest() != scope["fragment_sha256"]:
++        raise ValueError("scoped unit bytes changed")
++    # Bind the manager-provided credential to the same protected attempt as
++    # every loaded ExecStartPre. Only the boot component may expand.
++    template = attempt.parent.parent / "%b" / attempt.name
++    directives = fragment.decode("utf-8").splitlines()
++    credential = [line for line in directives if line.startswith("LoadCredential")]
++    pre = [line for line in directives if line.startswith("ExecStartPre=")]
++    permit, consumed = template / "start.permit", template / "start.consumed"
++    if (credential != [f"LoadCredential=friday-start:{template}/start.projection"] or pre != [
++            f"ExecStartPre=+/usr/bin/test ! -L {permit}",
++            f"ExecStartPre=+/usr/bin/test -f {permit}",
++            f"ExecStartPre=+/usr/bin/link {permit} {consumed}",
++            f"ExecStartPre=+/usr/bin/unlink {permit}",
++            f"ExecStartPre=+/usr/bin/sync -f {template}",
++    ]):
++        raise ValueError("scoped credential is not linked to the privileged gates")
++    _scoped_pin(source / "hermes_bootstrap.py", scope["bootstrap_sha256"])
++    _scoped_pin(python, scope["python_sha256"])
++    _scoped_tree(source, scope)
++    for entry in sys.path:
++        if entry == str(source):
++            continue
++        path = _scoped_path(entry)
++        if path.is_dir():
++            _scoped_tree(path, scope)
++        elif path.exists():
++            os.close(_scoped_open(path))
++        else:
++            # CPython inserts a candidate stdlib ZIP path even if not installed.
++            os.close(_scoped_open(path.parent, directory=True))
++            if path.is_symlink() or path.suffix != ".zip":
++                raise ValueError("unchecked early import path")
++
++
++def _scoped_verify(scope: dict, launcher: str) -> tuple[dict, Path]:
++    before = _scoped_kernel(scope)
++    invocation, attempt = _scoped_verify_manager(scope, _scoped_manager(scope), before[0])
++    _scoped_static_inputs(scope, launcher, attempt)
++    # This preparatory function reads only the sealed PM record and directory.
++    from pm.environments import verify_friday_scoped_generation
++
++    selected = verify_friday_scoped_generation(scope)
++    if (_scoped_kernel(scope) != before
++            or _scoped_verify_manager(scope, _scoped_manager(scope), before[0]) != (invocation, attempt)
++            or _scoped_remaining(scope) <= 0):
++        raise ValueError("scoped manager or kernel identity changed")
++    return {**scope, "invocation_id": invocation, "process_start_ticks": before[1]}, selected
++
++
++def _consume_friday_scoped_verification(verification: object) -> dict:
++    """Hand verified authority to native claim once, only inside this MainPID."""
++    global _friday_verification
++    with _friday_verification_lock:
++        state = _friday_verification
++        if (not state or state[0] is not verification or state[1] != os.getpid()
++                or _scoped_remaining(state[2]) <= 0):
++            raise ValueError("scoped kernel/manager verification required")
++        # None means not registered. False means spent, so a failed claim
++        # cannot register a second attempt in the same interpreter.
++        _friday_verification = False
++        return state[2]
++
++
++def friday_scoped_start(launcher: str) -> int:
++    """Protected POSIX launcher bridge. No ordinary CLI or PM route on rejection."""
++    import subprocess
++    import threading
++
++    global _friday_verification
++    timer = None
++    try:
++        if (sys.platform != "linux" or sys.argv[1:] != _FRIDAY_SCOPED_ARGS
++                or not sys.flags.isolated or not sys.flags.no_site or not sys.flags.dont_write_bytecode):
++            raise ValueError("wrong scoped interpreter invocation")
++        scope = _scoped_projection()
++        remaining = _scoped_remaining(scope)
++        if remaining <= 0:
++            raise ValueError("scoped deadline elapsed")
++
++        def preclaim_deadline():
++            try:
++                os.write(2, b"hermes: scoped system start deadline elapsed\n")
++            finally:
++                os._exit(1)
++
++        timer = threading.Timer(remaining, preclaim_deadline)
++        timer.daemon = True
++        timer.start()
++        scope, selected = _scoped_verify(scope, launcher)
++        verification = object()
++        with _friday_verification_lock:
++            if _friday_verification is not None:
++                raise ValueError("scoped kernel/manager verification already registered")
++            _friday_verification = (verification, os.getpid(), scope)
++        from hermes_startup_watchdog import claim_friday_scoped_runtime
++
++        proof = claim_friday_scoped_runtime(verification)
++        timer.cancel()
++        from pm.environments import activate_friday_scoped_generation
++
++        activate_friday_scoped_generation(scope, selected, proof)
++        os.environ["HERMES_HOME"] = scope["home"]
++        os.environ["HOME"] = scope["home"]
++        os.environ["HERMES_GATEWAY_LOCK_DIR"] = str(Path(scope["home"]) / "state" / "locks")
++    except (OSError, ValueError, RuntimeError, KeyError, IndexError, subprocess.SubprocessError):
++        # No path, credential, or app log on the early failure path.
++        print("hermes: scoped system start refused", file=sys.stderr)
++        return 1
++    finally:
++        if timer is not None:
++            timer.cancel()
++    from hermes_cli.gateway import run_gateway
++
++    return run_gateway(friday_preclaim=proof)
++
++
++# No legacy imports or recovery on the reserved route. An older/nonlocked
++# interpreter cannot turn selector recognition into ordinary boot.
++_friday_scoped_route = FRIDAY_SCOPED_ARG in sys.argv[1:]
++if _friday_scoped_route and not (sys.platform == "linux" and sys.flags.isolated
++                                 and sys.flags.no_site and sys.flags.dont_write_bytecode):
++    raise SystemExit("hermes: scoped system start needs the protected launcher")
+ 
+ 
+ class RelaunchExit(SystemExit):
+-    """Exit carrying a relaunched child's status: that child already produced this run's output,
+-    so callers that report their own boot failures (the Bot Chat delivery runner) must not."""
++    """Exit carrying a relaunched child's already reported status."""
+     relaunched = True
+ 
+ 
+-from pm.environments import activate_dependencies, install_state_permission_message
+-from hermes_cli._early_recovery import recover_if_needed
+-
+-from hermes_cli._parser import command_argv
+-
+-# Repair needs only stdlib. Do not activate the damaged tree to reach it.
+-_pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
+-if not _pm_repair:
+-    from hermes_cli.venv_sync import prepare_launch, relaunch_command
+-
++if not _friday_scoped_route:
++    # Apply on import — entry points just need ``import hermes_bootstrap``
++    # (or ``from hermes_bootstrap import apply_windows_utf8_bootstrap``) at
++    # the very top of their module, before importing anything else.  The
++    # import side effect does the right thing.
++    apply_windows_utf8_bootstrap()
++    enable_windows_vt()
++    suppress_platform_ver_console()
++    install_never_free_environ()
++
++    _root = Path(__file__).resolve().parent
+     try:
+-        _launch_python = prepare_launch(_root, sys.argv[1:])
+-        if _launch_python is not None:
+-            _main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+-            _command = relaunch_command(
+-                _launch_python, _root, sys.argv, sys.orig_argv,
+-                getattr(_main_spec, "name", None),
+-            )
+-            if os.name == "nt":
+-                import subprocess
+-
+-                raise RelaunchExit(subprocess.call(_command))
+-            os.execv(str(_launch_python), _command)
+-    except Exception as exc:
+-        if isinstance(exc, PermissionError) and (message := install_state_permission_message(_root, exc)):
+-            print(f"hermes: {message}", file=sys.stderr)
+-            raise SystemExit(1) from None
+-        # Degrade, never brick the CLI: the previous dependency generation is still selected
+-        # (a failed sync commits nothing), so an offline or half-finished update leaves a
+-        # usable Hermes plus a warning. Activation below is the real gate — a tree whose
+-        # dependencies cannot load still exits with the repair remedy.
+-        print(f"hermes: source-update completion failed: {exc}; "
+-              "running with the previous dependencies — run `hermes update` to finish it",
+-              file=sys.stderr)
+-    try:
+-        recover_if_needed(_root)
+-        activate_dependencies(_root)
+-    except (RuntimeError, OSError) as exc:
+-        if isinstance(exc, PermissionError) and (message := install_state_permission_message(_root, exc)):
+-            print(f"hermes: {message}", file=sys.stderr)
+-            raise SystemExit(1) from None
+-        if command_argv(sys.argv[1:])[:1] != ["pm"]:
+-            print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
+-            raise SystemExit(1) from None
+-install_happy_eyeballs_socket_connect()
+-export_scratch_tmp_env()
++        os.getcwd()
++    except FileNotFoundError:
++        # Reaped workspaces leave children in a deleted cwd. PM resolves relative
++        # import paths before the CLI's guards, so recover before any PM work.
++        os.chdir(_root)
++
++
++    def _legacy_post_swap_invocation(argv: list[str]) -> tuple[Path, list[str]] | None:
++        """Recognize the exact fresh-checkout command emitted by shipped updaters."""
++        if not argv or argv[0] != "update":
++            return None
++        try:
++            marker = argv.index("--post-swap", 1)
++        except ValueError:
++            return None
++        if marker + 2 != len(argv):
++            return None
++        return Path(argv[marker + 1]), argv[1:marker]
++
++
++    # Everything below imports Hermes packages, so the root goes on sys.path first. A venv
++    # editable-installed from a pre-PM tree maps only the top-level packages it knew then:
++    # without this, ``pm`` is unimportable and the launch silently skips PM adoption.
++    harden_import_path(str(_root))
++
++    _legacy_post_swap = _legacy_post_swap_invocation(sys.argv[1:])
++    if _legacy_post_swap is not None:
++        # This continuation exists precisely because the replacement tree may not
++        # run under the old release's dependency graph. Take it over before PM
++        # activation, launch preparation, or argparse imports any of that graph.
++        from hermes_cli.update_handoff import _continue_legacy_post_swap
++
++        _handoff_path, _argv_tail = _legacy_post_swap
++        raise SystemExit(_continue_legacy_post_swap(_handoff_path, argv_tail=_argv_tail))
++
++
++    from pm.environments import activate_dependencies, install_state_permission_message
++    from hermes_cli._early_recovery import recover_if_needed
++
++    from hermes_cli._parser import command_argv
++
++    # Repair needs only stdlib. Do not activate the damaged tree to reach it.
++    _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
++    if not _pm_repair:
++        from hermes_cli.venv_sync import prepare_launch, relaunch_command
++
++        try:
++            _launch_python = prepare_launch(_root, sys.argv[1:])
++            if _launch_python is not None:
++                _main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
++                _command = relaunch_command(
++                    _launch_python, _root, sys.argv, sys.orig_argv,
++                    getattr(_main_spec, "name", None),
++                )
++                if os.name == "nt":
++                    import subprocess
++
++                    raise RelaunchExit(subprocess.call(_command))
++                os.execv(str(_launch_python), _command)
++        except Exception as exc:
++            if isinstance(exc, PermissionError) and (message := install_state_permission_message(_root, exc)):
++                print(f"hermes: {message}", file=sys.stderr)
++                raise SystemExit(1) from None
++            # Degrade, never brick the CLI: the previous dependency generation is still selected
++            # (a failed sync commits nothing), so an offline or half-finished update leaves a
++            # usable Hermes plus a warning. Activation below is the real gate — a tree whose
++            # dependencies cannot load still exits with the repair remedy.
++            print(f"hermes: source-update completion failed: {exc}; "
++                  "running with the previous dependencies — run `hermes update` to finish it",
++                  file=sys.stderr)
++        try:
++            recover_if_needed(_root)
++            activate_dependencies(_root)
++        except (RuntimeError, OSError) as exc:
++            if isinstance(exc, PermissionError) and (message := install_state_permission_message(_root, exc)):
++                print(f"hermes: {message}", file=sys.stderr)
++                raise SystemExit(1) from None
++            if command_argv(sys.argv[1:])[:1] != ["pm"]:
++                print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
++                raise SystemExit(1) from None
++    install_happy_eyeballs_socket_connect()
++    export_scratch_tmp_env()
+--- a/hermes_cli/_launchers.py
++++ b/hermes_cli/_launchers.py
+@@ -40,6 +40,9 @@
+     child start. Nix and developer interpreters retain their external owner.
+     No selected generation or ambient PYTHONPATH is captured in the command.
+     """
++    args = tuple(args)
++    if "--friday-scoped-system" in args:
++        raise ValueError("the scoped system route requires its protected installed launcher")
+     root = Path(repo_root).resolve()
+     python = python or resolve_store_python(root) or Path(sys.executable)
+     entry = f"exec({_inline_string_literal(code)})" if code is not None else (
+@@ -211,7 +214,10 @@
+     script = _launcher_script(name, Path(repo_root), site_packages)
+ 
+     if not _is_windows():
+-        return _mint_shell_launcher(name, out_dir, python_exe, script)
++        return _mint_shell_launcher(
++            name, out_dir, python_exe, script,
++            scoped_root=Path(repo_root) if name == "hermes" and sys.platform == "linux" else None,
++        )
+ 
+     script_maker_cls = _load_script_maker()
+     if script_maker_cls is not None:
+@@ -323,8 +329,27 @@
+     )
+ 
+ 
+-def _write_shell(target: Path, command: list[str]) -> Path | None:
+-    body = f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n'
++def _write_shell(target: Path, command: list[str], *, scoped_root: Path | None = None) -> Path | None:
++    body = "#!/bin/sh\n"
++    if scoped_root is not None:
++        # The reserved route is selected from argv, never from readable
++        # credentials. Even malformed reserved argv must not enter normal PM.
++        source = str(scoped_root.resolve())
++        shim = (
++            "import sys; "
++            f"sys.path.insert(0, {source!r}); "
++            "from hermes_bootstrap import friday_scoped_start; "
++            "raise SystemExit(friday_scoped_start(sys.argv.pop(1)))"
++        )
++        locked_python = str(Path(command[0]).resolve())
++        body += (
++            'for hermes_arg do\n'
++            '    if [ "$hermes_arg" = --friday-scoped-system ]; then\n'
++            f'        exec {shlex.join([locked_python, "-I", "-S", "-B", "-c", shim])} "$0" "$@"\n'
++            '    fi\n'
++            'done\n'
++        )
++    body += f'exec {shlex.join(command)} "$@"\n'
+     try:
+         if not target.is_symlink() and target.read_bytes() == body.encode("utf-8"):
+             if os.access(target, os.X_OK):
+@@ -339,8 +364,10 @@
+     return _write_atomic(target, write)
+ 
+ 
+-def _mint_shell_launcher(name: str, out_dir: Path, python_exe: Path, script: str) -> Path | None:
+-    return _write_shell(out_dir / name, [str(python_exe), "-I", "-c", script])
++def _mint_shell_launcher(name: str, out_dir: Path, python_exe: Path, script: str, *,
++                         scoped_root: Path | None = None) -> Path | None:
++    return _write_shell(out_dir / name, [str(python_exe), "-I", "-c", script],
++                        scoped_root=scoped_root)
+ 
+ 
+ def _owns_launcher(target: Path, root: Path) -> bool:
+--- a/hermes_cli/friday_gateway_owner.py
++++ b/hermes_cli/friday_gateway_owner.py
+@@ -42,6 +42,21 @@
+ 
+ 
+ def bind_identify(home, handler):
++    from hermes_startup_watchdog import _friday_claim, _friday_scoped_runtime_claim
++    if _friday_claim is not None:
++        claim = _friday_scoped_runtime_claim(_friday_claim)
++        owner.require(str(home) == claim.scope["home"])
++
++        def identify_friday_scoped():
++            _friday_scoped_runtime_claim(claim)
++            return {**handler(), "friday_scoped_owner": {
++                key: claim.scope[key] for key in ("home", "op", "uid", "gid", "boot_id",
++                                                 "process_start_ticks", "invocation_id")
++            }}
++
++        # This is the existing local identify verb, not user admission or
++        # a fabricated Friday dashboard identity. O must check its transport.
++        return identify_friday_scoped
+     if not owner.enabled():
+         return handler
+     boot = expected(home)
+--- a/hermes_cli/gateway.py
++++ b/hermes_cli/gateway.py
+@@ -9,6 +9,7 @@
+ import json
+ import logging
+ import os
++import re
+ import shutil
+ import signal
+ import socket
+@@ -71,6 +72,10 @@
+ 
+ # Shared ``subprocess.run`` kwargs for text-mode probes (stdout/stderr captured, decode-tolerant).
+ _CAPTURE_TEXT = dict(capture_output=True, text=True, encoding="utf-8", errors="replace")
++
++FRIDAY_SCOPED_SYSTEM_UNIT = "friday-qualified-gateway.service"
++_FRIDAY_SCOPED_UNIT_MARKER = "# Friday scoped system unit v1"
++_FRIDAY_SCOPED_RUN_SELECTOR = "--friday-scoped-system"
+ 
+ # =============================================================================
+ # Process Management (for manual gateway runs)
+@@ -2336,6 +2341,50 @@
+     return user_systemd_unit_dir() / f"{name}.service"
+ 
+ 
++def _is_friday_scoped_definition(path: Path) -> bool:
++    try:
++        with path.open("rb") as unit:
++            return unit.readline(len(_FRIDAY_SCOPED_UNIT_MARKER) + 2) == (
++                _FRIDAY_SCOPED_UNIT_MARKER + "\n"
++            ).encode("ascii")
++    except OSError:
++        return False
++
++
++def _friday_scoped_legacy_target(*, system: bool = False, all_profiles: bool = False) -> bool:
++    """A refusal-only lookup, never evidence of authority or a loaded unit."""
++    if not is_linux():
++        return False
++    unit = _SYSTEM_UNIT_DIR / FRIDAY_SCOPED_SYSTEM_UNIT
++    if not unit.exists():
++        return False
++    if all_profiles:
++        return True
++    # The qualified name is never offered by the ordinary service selector. Also refuse
++    # same-home and ambiguous explicit system requests before process-discovery fallbacks.
++    if system and not get_systemd_unit_path(system=True).exists():
++        return True
++    try:
++        home = _hermes_home_pinned_by_unit(unit)
++    except UnicodeError:
++        return False
++    return home is not None and Path(home).resolve() == get_hermes_home().resolve()
++
++
++class _FridayScopedSystemUnitActionError(RuntimeError):
++    pass
++
++
++def _refuse_friday_scoped_legacy_action(action: str, *, system: bool = False,
++                                         all_profiles: bool = False) -> None:
++    if (_friday_scoped_legacy_target(system=system, all_profiles=all_profiles)
++            or (system and _is_friday_scoped_definition(get_systemd_unit_path(system=True)))):
++        raise _FridayScopedSystemUnitActionError(
++            f"The Friday scoped gateway does not support legacy {action}. "
++            "Use the admitted Friday product operation for this unit."
++        )
++
++
+ class UserSystemdUnavailableError(RuntimeError):
+     """``systemctl --user`` cannot reach the user D-Bus session (fresh SSH sessions with linger off,
+     so ``/run/user/$UID/bus`` never exists). ``args[0]`` is a user-facing remediation message."""
+@@ -3264,8 +3313,98 @@
+     return 180
+ 
+ 
++@dataclass(frozen=True)
++class FridayScopedSystemUnit:
++    """Closed deployment inputs to the offline renderer, not START authority."""
++
++    group: str
++    home: str
++    journal: str
++    attempt: str
++    launcher: str
++
++
++def _friday_systemd_path(value: str) -> str:
++    # Restricted syntax leaves no shell, systemd dollar/specifier, quoting or path-alias syntax.
++    if (not isinstance(value, str) or re.fullmatch(r"(?:/[A-Za-z0-9._-]+)+", value) is None
++            or any(part in (".", "..") for part in value.split("/"))):
++        raise ValueError("Friday scoped system unit requires a canonical absolute path")
++    return value
++
++
++def _render_friday_scoped_system_unit(user: str, scope: FridayScopedSystemUnit) -> str:
++    for identity in (user, scope.group):
++        if (not isinstance(identity, str) or identity == "root"
++                or re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", identity) is None):
++            raise ValueError("Friday scoped system unit requires a dedicated user and group")
++    if not isinstance(scope.attempt, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", scope.attempt) is None:
++        raise ValueError("Friday scoped system unit requires a fixed attempt identifier")
++    home, journal, launcher = map(_friday_systemd_path, (scope.home, scope.journal, scope.launcher))
++    # The protected copy of the existing launcher must resolve before G preclaim runs.
++    # This lexical separation is not a substitute for provisioning/manager path custody.
++    if (Path(home).is_relative_to(journal) or Path(journal).is_relative_to(home)
++            or Path(launcher).is_relative_to(home) or Path(launcher).is_relative_to(journal)
++            or Path(launcher).name != "hermes"):
++        raise ValueError("Friday scoped system unit requires separate home, journal and protected launcher")
++    # This is the one intentional specifier. User input never reaches this site unvalidated.
++    attempt_dir = f"{journal}/%b/{scope.attempt}"
++    permit, consumed = f"{attempt_dir}/start.permit", f"{attempt_dir}/start.consumed"
++    start = _systemd_command([launcher, "gateway", "run", _FRIDAY_SCOPED_RUN_SELECTOR])
++    return f"""{_FRIDAY_SCOPED_UNIT_MARKER}
++[Unit]
++Description=Friday qualified gateway
++
++[Service]
++Type=notify
++NotifyAccess=main
++WatchdogSec=30s
++TimeoutStartSec=145s
++TimeoutStopSec=90s
++User={user}
++Group={scope.group}
++Restart=no
++KillMode=mixed
++KillSignal=SIGTERM
++WatchdogSignal=SIGTERM
++SendSIGKILL=yes
++FinalKillSignal=SIGKILL
++NoNewPrivileges=yes
++Delegate=no
++UMask=0077
++CapabilityBoundingSet=
++AmbientCapabilities=
++WorkingDirectory=/
++SetLoginEnvironment=no
++PassEnvironment=
++UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_PROFILE LD_DEBUG LD_DEBUG_OUTPUT GLIBC_TUNABLES GCONV_PATH LOCPATH NLSPATH TZDIR PYTHONPATH PYTHONHOME PYTHONSTARTUP DBUS_SYSTEM_BUS_ADDRESS DBUS_SESSION_BUS_ADDRESS ENV BASH_ENV
++Environment="HOME=/"
++Environment="PATH=/usr/bin:/bin"
++Environment="LC_ALL=C"
++Environment="HERMES_HOME={home}"
++Environment="HERMES_GATEWAY_LOCK_DIR={home}/state/locks"
++ReadOnlyPaths={home}/gateway.lock {home}/state/locks/host-gateway.lock
++StandardInput=null
++StandardOutput=journal
++StandardError=journal
++LoadCredential=friday-start:{attempt_dir}/start.projection
++ExecStartPre=+/usr/bin/test ! -L {permit}
++ExecStartPre=+/usr/bin/test -f {permit}
++ExecStartPre=+/usr/bin/link {permit} {consumed}
++ExecStartPre=+/usr/bin/unlink {permit}
++ExecStartPre=+/usr/bin/sync -f {attempt_dir}
++ExecStart={start}
++"""
++
++
+ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None,
+-                          *, watchdog_seconds: int | None = None) -> str:
++                          *, watchdog_seconds: int | None = None,
++                          friday_scope: FridayScopedSystemUnit | None = None) -> str:
++    if friday_scope is not None:
++        if (system is not True or run_as_user is None or watchdog_seconds not in (None, 30)
++                or not isinstance(friday_scope, FridayScopedSystemUnit)):
++            raise ValueError("Friday scoped system unit requires system scope, a user and the paired watchdog")
++        return _render_friday_scoped_system_unit(run_as_user, friday_scope)
++
+     from hermes_cli._launchers import installation_command
+ 
+     startup_seconds = friday_startup_test_seconds()
+@@ -3403,6 +3542,8 @@
+ 
+ 
+ def systemd_unit_is_current(system: bool = False) -> bool:
++    if system and _is_friday_scoped_definition(get_systemd_unit_path(system=True)):
++        return False  # Only the product subject can check a qualified deployment.
+     # HERMES_HOME sync chokepoint for every compare/regenerate path: under `sudo … --system` it is often
+     # stripped to /root/.hermes, so refresh would rewrite a correct unit and status warn forever.
+     # Idempotent; the os.environ mutation persists for later runtime reads (restart's PID/drain).
+@@ -3473,6 +3614,8 @@
+     unit_path = get_systemd_unit_path(system=system)
+     if not unit_path.exists():
+         return False
++    if _friday_scoped_legacy_target(system=system) or (system and _is_friday_scoped_definition(unit_path)):
++        return False
+ 
+     # systemd_unit_is_current is the HERMES_HOME-sync chokepoint; its env mutation persists for the regenerate below.
+     current = systemd_unit_is_current(system=system)
+@@ -3663,6 +3806,7 @@
+     enable_on_startup: bool = True,
+     non_interactive: bool = False,
+ ):
++    _refuse_friday_scoped_legacy_action("install", system=system)
+     if system:
+         _require_root_for_system_service("install")
+ 
+@@ -3750,6 +3894,7 @@
+     """Resolve the effective scope, then enforce root (system) / user D-Bus reachability (user, when
+     ``preflight_user``) and — when ``require_installed`` — that the unit exists. Returns the scope."""
+     system = _select_systemd_scope(system)
++    _refuse_friday_scoped_legacy_action(action, system=system)
+     if system:
+         _require_root_for_system_service(action)
+     elif preflight_user:
+@@ -4643,9 +4788,47 @@
+         logger.debug("respawn-storm breaker check failed (non-fatal): %s", _be)
+ 
+ 
+-def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, force: bool = False):
++def _run_friday_scoped_gateway(friday_preclaim: object, *, verbose: int, quiet: bool,
++                               replace: bool, force: bool) -> None:
++    # Validate the in-process handoff before loading the ordinary runner or touching profile state.
++    from hermes_startup_watchdog import _friday_scoped_runtime_claim
++
++    _friday_scoped_runtime_claim(friday_preclaim)
++    if replace or force:
++        raise _FridayScopedSystemUnitActionError("The Friday scoped gateway cannot replace or force.")
++    try:
++        from gateway.run import _exit_after_graceful_shutdown, start_gateway
++    except BaseException:
++        # A failed runner import cannot report a clean exit and has no terminal helper to call.
++        raise SystemExit(1) from None
++
++    code = 1
++    try:
++        success = asyncio.run(start_gateway(
++            verbosity=None if quiet else verbose, friday_preclaim=friday_preclaim,
++        ))
++        if success is True:
++            code = 0
++    except BaseException:
++        # No foreground recovery/diagnostic writes or interpretation of 0/75 as clean.
++        pass
++    _exit_after_graceful_shutdown(code, friday_preclaim=friday_preclaim)
++
++
++def _refuse_unclaimed_friday_run() -> None:
++    if _FRIDAY_SCOPED_RUN_SELECTOR in sys.argv[1:]:
++        raise _FridayScopedSystemUnitActionError("The Friday scoped gateway requires a held native preclaim.")
++    _refuse_friday_scoped_legacy_action("run")
++
++
++def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, force: bool = False,
++                *, friday_preclaim: object | None = None):
+     """Run the gateway in foreground. verbose 1=INFO/2+=DEBUG on stderr; quiet: no stderr logs; replace:
+     kill an existing instance first (avoids systemd restart loops); force: skip the supervised guard."""
++    if friday_preclaim is not None:
++        return _run_friday_scoped_gateway(friday_preclaim, verbose=verbose, quiet=quiet,
++                                          replace=replace, force=force)
++    _refuse_unclaimed_friday_run()
+     _guard_official_docker_root_gateway()
+     _attach_to_host_gateway_or_guard(force=force, replace=replace)
+     _guard_supervised_gateway_conflict(force=force)
+@@ -4983,8 +5166,8 @@
+         print_error("User systemd not reachable:")
+         _print_indented(str(e))
+         sys.exit(1)
+-    except SystemScopeRequiresRootError as e:
+-        # System-scope action typed without sudo; the wizard intercepts this earlier with guidance.
++    except (SystemScopeRequiresRootError, _FridayScopedSystemUnitActionError) as e:
++        # Scope refusals are actionable user errors, not subprocess failures.
+         print(str(e))
+         sys.exit(1)
+     except (subprocess.CalledProcessError, RuntimeError) as e:
+@@ -5129,6 +5312,7 @@
+ 
+ 
+ def _cmd_run(args):
++    _refuse_unclaimed_friday_run()
+     if _maybe_redirect_run_to_s6_supervision(args):
+         return  # unreachable; execvp doesn't return
+     if getattr(args, "external_supervisor", False):
+@@ -5277,6 +5461,7 @@
+ 
+ 
+ def _cmd_install(args):
++    _refuse_friday_scoped_legacy_action("install", system=getattr(args, "system", False))
+     if is_managed():
+         managed_error("install gateway service")
+         return
+@@ -5309,6 +5494,7 @@
+ 
+ 
+ def _cmd_uninstall(args):
++    _refuse_friday_scoped_legacy_action("uninstall", system=getattr(args, "system", False))
+     _refuse_from_inside_gateway("uninstall", "the gateway from terminating itself")
+     if is_managed():
+         managed_error("uninstall gateway service")
+@@ -5360,6 +5546,8 @@
+ 
+ 
+ def _cmd_start(args):
++    _refuse_friday_scoped_legacy_action("start", system=getattr(args, "system", False),
++                                         all_profiles=getattr(args, "all", False))
+     from hermes_cli.gateway_profile_lifecycle import host_scope_for_all_verb, profile_lifecycle
+     if profile_lifecycle("start", args):
+         return
+@@ -5402,6 +5590,8 @@
+ 
+ 
+ def _cmd_stop(args):
++    _refuse_friday_scoped_legacy_action("stop", system=getattr(args, "system", False),
++                                         all_profiles=getattr(args, "all", False))
+     _refuse_from_inside_gateway("stop", "restart loops")
+     from hermes_cli.gateway_profile_lifecycle import host_scope_for_all_verb, profile_lifecycle
+     if profile_lifecycle("stop", args):
+@@ -5568,6 +5758,8 @@
+ 
+ 
+ def _cmd_restart(args):
++    _refuse_friday_scoped_legacy_action("restart", system=getattr(args, "system", False),
++                                         all_profiles=getattr(args, "all", False))
+     _refuse_from_inside_gateway("restart", "restart loops")
+     from hermes_cli.gateway_profile_lifecycle import profile_lifecycle
+     if profile_lifecycle("restart", args):
+--- a/hermes_cli/main.py
++++ b/hermes_cli/main.py
+@@ -17,6 +17,14 @@
+ except ModuleNotFoundError as exc:
+     if exc.name != "hermes_bootstrap":
+         raise  # the bootstrap exists but cannot load: skipping it would skip PM activation
++
++# The protected launcher dispatches this route directly to the gateway with
++# its held proof. The ordinary CLI must not do recovery or startup maintenance
++# if called with the reserved selector instead.
++import sys as _entry_sys
++
++if "--friday-scoped-system" in _entry_sys.argv[1:]:
++    raise SystemExit("hermes: scoped system start needs the protected launcher")
+ 
+ # A `hermes update` killed while git was writing the new tree leaves a mix of old and new files that
+ # fails at the next import, whichever it is — put the old tree back before importing anything else
+@@ -3519,6 +3527,8 @@
+ 
+ def main():
+     """Main entry point for hermes CLI."""
++    if "--friday-scoped-system" in sys.argv[1:]:
++        raise SystemExit("hermes: scoped system start needs the protected launcher")
+     if os.name == "posix":
+         from hermes_cli.friday_cli_binding import current_binding, BindingUnbound
+         try:
+--- a/hermes_cli/runtime_state.py
++++ b/hermes_cli/runtime_state.py
+@@ -146,6 +146,42 @@
+     return lease_directory(environment.parent)
+ 
+ 
++def lease_friday_scoped_generation(environment: Path, *, uid: int, gid: int) -> None:
++    """Lease the pre-provisioned PM directory, without recovery or pruning peers."""
++    import stat
++
++    from hermes_bootstrap import _scoped_open
++
++    leases = _scoped_open(environment.parent / ".leases", directory=True, end_owner=uid)
++    name = uuid.uuid4().hex
++    fd = None
++    try:
++        st = os.fstat(leases)
++        if st.st_gid != gid or stat.S_IMODE(st.st_mode) != 0o700:
++            raise ValueError("wrong scoped PM lease directory")
++        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
++                     0o600, dir_fd=leases)
++        if not _lock(fd, wait=False) or not os.path.samestat(
++                os.fstat(fd), os.stat(name, dir_fd=leases, follow_symlinks=False)):
++            raise ValueError("scoped PM lease identity lost")
++    except BaseException:
++        if fd is not None:
++            os.close(fd)
++        os.close(leases)
++        raise
++
++    def release() -> None:
++        try:
++            with suppress(OSError):
++                if os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=leases, follow_symlinks=False)):
++                    os.unlink(name, dir_fd=leases)
++        finally:
++            os.close(fd)
++            os.close(leases)
++
++    atexit.register(release)
++
++
+ def lease_directory(generation: Path) -> Callable[[], None]:
+     """Pin a lease-managed generation directory for this process's lifetime."""
+     if not (generation / ".lease-managed").is_file():
+--- a/hermes_logging.py
++++ b/hermes_logging.py
+@@ -532,6 +532,7 @@
+         captures into chat output). Silencing is not silent: warn once through the
+         logging system so a wedged lock is visible in the logs instead of a black hole.
+         """
++        _record_friday_log_failure()
+         exc = sys.exc_info()[1]
+         if _is_windows_concurrent_log_lock_timeout(exc):
+             _warn_windows_lock_timeout_once()
+@@ -697,6 +698,10 @@
+         except Exception:
+             self.handleError(record)
+ 
++    def handleError(self, record):
++        _record_friday_log_failure()
++        super().handleError(record)
++
+     def close(self) -> None:
+         with self._profile_handlers_lock:
+             handlers = list(self._profile_handlers.values())
+@@ -732,6 +737,14 @@
+ # another thread (gateway init vs a plugin/CLI path); without this, two
+ # threads can interleave stop()/reassign/start() and leave two live listeners.
+ _queue_state_lock = threading.Lock()
++_friday_log_admission_lock = threading.Lock()
++_friday_log_sealed = False
++_friday_log_failed = False
++
++
++def _record_friday_log_failure() -> None:
++    global _friday_log_failed
++    _friday_log_failed = True
+ 
+ 
+ class _NonFormattingQueueHandler(QueueHandler):
+@@ -745,6 +758,12 @@
+ 
+     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+         return copy.copy(record)
++
++    def enqueue(self, record):
++        with _friday_log_admission_lock:
++            if not _friday_log_sealed:
++                super().enqueue(record)
++
+ 
+ 
+ def _stop_queue_listener() -> None:
+@@ -777,6 +796,8 @@
+     """
+     global _log_queue, _queue_atexit_registered
+     with _queue_state_lock:
++        if _friday_log_sealed:
++            raise RuntimeError("FRIDAY file logging is sealed")
+         if _log_queue is None:
+             _log_queue = queue.SimpleQueue()
+             qh = _NonFormattingQueueHandler(_log_queue)
+@@ -819,6 +840,41 @@
+     t = threading.Thread(target=lambda: _quietly(listener.stop), name="hermes-log-drain", daemon=True)
+     t.start()
+     t.join(timeout)
++
++
++def close_friday_scoped_logs(deadline_ns: int) -> bool:
++    """Final scoped file writer retirement, with the hard process guard armed."""
++    import time
++
++    global _friday_log_sealed
++    if deadline_ns is None or time.monotonic_ns() >= deadline_ns:
++        return False
++    with _queue_state_lock, _friday_log_admission_lock:
++        _friday_log_sealed = True
++        listener = _queue_listener
++        queued = tuple(_queued_file_handlers)
++        log_queue = _log_queue
++    if listener is not None:
++        # Keep the actual listener thread. An empty queue after stop is
++        # meaningful only after admission to it has been sealed.
++        thread = listener._thread
++        if thread is None or not thread.is_alive():
++            return False
++        listener.stop()
++        if thread.is_alive() or not log_queue.empty():
++            return False
++    for handler in queued:
++        if isinstance(handler, _ProfileRoutingFileHandler):
++            with handler._profile_handlers_lock:
++                sinks = tuple(handler._profile_handlers.values())
++            for sink in sinks:
++                sink.flush()
++                sink.close()
++            with handler._profile_handlers_lock:
++                handler._profile_handlers.clear()
++        handler.flush()
++        handler.close()
++    return not _friday_log_failed and time.monotonic_ns() < deadline_ns
+ 
+ 
+ def release_profile_log_handlers(profile_home: str | Path) -> int:
+--- a/hermes_startup_watchdog.py
++++ b/hermes_startup_watchdog.py
+@@ -511,3 +511,216 @@
+         _handle = None
+     if handle is not None:
+         handle.disarm()
++
++
++# Qualification's existing locks must be claimed before imports, PM activation,
++# and the legacy watchdog. Keep this part stdlib-only like the early watchdog.
++_friday_claim = None
++
++
++class _FridayScopedClaim:
++    __slots__ = ("scope", "home_fd", "state_fd", "host_dir_fd", "host_fd", "profile_fd",
++                 "startup_done", "stop_requested", "stop_deadline_ns", "stop_done", "pid", "claimed_by_runner", "fatal", "writers_settled")
++
++    def __init__(self, scope, fds):
++        from types import MappingProxyType
++        self.scope = MappingProxyType({key: scope[key] for key in (
++            "home", "boot_id", "invocation_id", "process_start_ticks", "uid", "gid", "op", "unit",
++            "deadline_mono_ns", "early_stop_deadline_mono_ns", "early_stop_grant_sha256",
++        )})
++        self.home_fd, self.state_fd, self.host_dir_fd, self.host_fd, self.profile_fd = fds
++        self.startup_done = threading.Event()
++        self.pid = os.getpid()
++        self.claimed_by_runner = False
++        self.fatal = False
++        self.writers_settled = False
++        self.stop_requested = False
++        self.stop_deadline_ns = None
++        self.stop_done = threading.Event()
++
++
++def _friday_scoped_runtime_claim(receipt):
++    if _friday_claim is None or receipt is not _friday_claim or _friday_claim.pid != os.getpid():
++        raise ValueError("FRIDAY managed runtime claim required")
++    return _friday_claim
++
++
++def _friday_open_dir(path):
++    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
++    if not isinstance(path, str) or not path.startswith("/") or os.path.normpath(path) != path:
++        raise ValueError("FRIDAY noncanonical runtime home")
++    fd = os.open("/", flags)
++    try:
++        for part in path.split("/")[1:]:
++            nested = os.open(part, flags, dir_fd=fd)
++            os.close(fd)
++            fd = nested
++        return fd
++    except BaseException:
++        os.close(fd)
++        raise
++
++
++def _friday_lock_at(parent, leaf, proof):
++    import fcntl
++    import stat
++
++    fd = os.open(leaf, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
++    try:
++        st = os.fstat(fd)
++        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
++                or st.st_size != 0 or st.st_mode & 0o022
++                or (st.st_dev, st.st_ino) != (proof["dev"], proof["ino"])
++                or not os.fstatvfs(fd).f_flag & os.ST_RDONLY):
++            raise ValueError("FRIDAY stable lock custody")
++        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        current = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
++        if (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino):
++            raise ValueError("FRIDAY lock name changed")
++        return fd
++    except BaseException:
++        os.close(fd)
++        raise
++
++
++def _friday_require_absent(fd, *names):
++    for name in names:
++        try:
++            os.stat(name, dir_fd=fd, follow_symlinks=False)
++        except FileNotFoundError:
++            continue
++        raise ValueError("FRIDAY fresh instance has preceding state")
++
++
++def _friday_claim_payload(scope, phase):
++    return {
++        "phase": phase, "pid": os.getpid(), "boot_id": scope["boot_id"],
++        "start_time": scope["process_start_ticks"], "invocation_id": scope["invocation_id"],
++        "op": scope["op"], "hermes_home": scope["home"], "kind": "hermes-gateway",
++        "argv": ["hermes", "gateway", "run"],
++    }
++
++
++def _friday_write_owned(parent, name, payload, deadline, *, expected=None):
++    """No create over a predecessor, no success without exact durable readback."""
++    import secrets
++
++    def before_io():
++        if time.monotonic_ns() >= deadline:
++            raise TimeoutError("FRIDAY runtime record deadline")
++
++    def read_at():
++        fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
++        with os.fdopen(fd, "rb") as stream:
++            return stream.read(8193)
++
++    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
++    temporary = "." + name + ".friday-" + secrets.token_hex(12)
++    before_io()
++    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
++                 0o600, dir_fd=parent)
++    try:
++        with os.fdopen(fd, "wb") as stream:
++            stream.write(raw)
++            stream.flush()
++            os.fsync(stream.fileno())
++        before_io()
++        if expected is None:
++            os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
++            os.unlink(temporary, dir_fd=parent)
++        else:
++            if read_at() != json.dumps(expected, sort_keys=True, separators=(",", ":"),
++                                       ensure_ascii=True).encode():
++                raise ValueError("FRIDAY predecessor record changed")
++            os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
++        os.fsync(parent)
++        if read_at() != raw:
++            raise ValueError("FRIDAY runtime record readback")
++        before_io()
++    finally:
++        try:
++            os.unlink(temporary, dir_fd=parent)
++        except FileNotFoundError:
++            pass
++
++
++def _friday_start_hard_deadline(done, deadline):
++    def terminate_if_expired():
++        remaining = max(0, deadline - time.monotonic_ns())
++        if not done.wait(remaining / 1e9):
++            # Neither records nor potentially blocked diagnostics on the forced path.
++            os._exit(1)
++
++    threading.Thread(target=terminate_if_expired, name="friday-scoped-deadline", daemon=True).start()
++
++
++def claim_friday_scoped_runtime(verification):
++    """Fresh one-shot branch, after genuine manager/kernel proof in managed launcher."""
++    import stat
++    from hermes_bootstrap import _consume_friday_scoped_verification
++
++    scope = _consume_friday_scoped_verification(verification)
++    global _friday_claim
++    start_d = scope["deadline_mono_ns"]
++    stop_d = scope["early_stop_deadline_mono_ns"]
++    if (_friday_claim is not None or scope.get("predecessor") is not None or scope.get("fresh") is not True
++            or type(start_d) is not int or type(stop_d) is not int
++            or not time.monotonic_ns() < start_d < stop_d
++            or os.getuid() != scope["uid"] or os.geteuid() != scope["uid"] or scope["uid"] <= 0
++            or os.getgid() != scope["gid"] or os.getegid() != scope["gid"] or scope["gid"] <= 0):
++        raise ValueError("FRIDAY fresh claim subject refused")
++    fds = []
++    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
++    try:
++        fds.append(_friday_open_dir(scope["home"]))
++        fds.append(os.open("state", flags, dir_fd=fds[0]))
++        fds.append(os.open("locks", flags, dir_fd=fds[1]))
++        for fd in fds:
++            st = os.fstat(fd)
++            if (st.st_uid != scope["uid"] or st.st_gid != scope["gid"]
++                    or stat.S_IMODE(st.st_mode) != 0o700):
++                raise ValueError("FRIDAY private runtime state custody")
++        fds.append(_friday_lock_at(fds[2], "host-gateway.lock", scope["host_lock"]))
++        fds.append(_friday_lock_at(fds[0], "gateway.lock", scope["profile_lock"]))
++        _friday_require_absent(fds[0], "gateway.pid", ".clean_shutdown", ".shutdown_pending")
++        _friday_require_absent(fds[1], "gateway.lifecycle.json")
++        _friday_require_absent(fds[2], "host-gateway.json", "host-gateway.token")
++    except BaseException:
++        for fd in reversed(fds):
++            os.close(fd)
++        raise
++    # Keep both locks to kernel exit, even if a publication below becomes uncertain.
++    _friday_claim = _FridayScopedClaim(scope, fds)
++    _friday_start_hard_deadline(_friday_claim.startup_done, start_d)
++    payload = _friday_claim_payload(_friday_claim.scope, "running")
++    _friday_write_owned(fds[1], "gateway.lifecycle.json", payload, start_d)
++    _friday_write_owned(fds[0], "gateway.pid", payload, start_d)
++    return _friday_claim
++
++
++def _friday_begin_scoped_stop(receipt, *, from_signal):
++    claim = _friday_scoped_runtime_claim(receipt)
++    if claim.stop_requested:
++        return claim.stop_deadline_ns
++    claim.stop_requested = True
++    # A signal is not proof of an ordinary manager stop, only a trigger.
++    # Never renew the independently admitted absolute early-STOP cutoff.
++    claim.stop_deadline_ns = min(claim.scope["early_stop_deadline_mono_ns"],
++                                 time.monotonic_ns() + 85_000_000_000)
++    if not from_signal:
++        claim.stop_deadline_ns = min(claim.stop_deadline_ns, claim.scope["deadline_mono_ns"])
++    _friday_start_hard_deadline(claim.stop_done, claim.stop_deadline_ns)
++    return claim.stop_deadline_ns
++
++
++def _friday_write_scoped_terminal(receipt):
++    """Internal preparation only; the stock manager must confirm the OS outcome."""
++    claim = _friday_scoped_runtime_claim(receipt)
++    if (claim.fatal or not claim.writers_settled or claim.stop_deadline_ns is None
++            or time.monotonic_ns() >= claim.stop_deadline_ns):
++        return False
++    expected = _friday_claim_payload(claim.scope, "running")
++    result = dict(expected, phase="shutdown_prepared", cutoff_mono_ns=claim.stop_deadline_ns)
++    _friday_write_owned(claim.state_fd, "gateway.lifecycle.json", result,
++                       claim.stop_deadline_ns, expected=expected)
++    return time.monotonic_ns() < claim.stop_deadline_ns
+--- a/hermes_state.py
++++ b/hermes_state.py
+@@ -1571,6 +1571,50 @@
+                     self._db_sidecar_identity = {}
+         self._read_budget.unregister(self)  # idempotent: a never-registered (failed-init) handle is a no-op
+ 
++    def _friday_close_settled_handle(self, deadline_ns: int) -> bool:
++        """Scoped process only, after all admitted SQLite users have joined."""
++        with self._token_queue_cond:
++            self._token_writer_stop = True
++            self._token_queue_cond.notify_all()
++            writer = self._token_writer_thread
++        if writer is not None:
++            writer.join(max(0, deadline_ns - time.monotonic_ns()) / 1e9)
++        with self._token_queue_cond:
++            if ((writer is not None and writer.is_alive()) or self._token_writer_busy
++                    or self._token_queue or getattr(self, "_token_writer_apply_failed", False)
++                    or time.monotonic_ns() >= deadline_ns):
++                return False
++        with self._read_conns_lock:
++            self._read_conns_closed = True
++        while True:
++            try:
++                reader = self._read_pool.get_nowait()
++            except queue.Empty:
++                break
++            reader.close()
++            self._read_budget.release()
++        with self._lock:
++            if self._connection_pinned or self._db_wal_generation_lost or self._quarantine_reason() is not None:
++                return False
++            if self._conn is not None:
++                if not self.read_only and self._wal_generation_was_lost():
++                    return False
++                # Preserve the existing passive checkpoint policy. Never force
++                # a WAL reset and never swallow close/checkpoint failure.
++                if not self.read_only:
++                    chk = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
++                    if chk is None or chk[0] != 0:
++                        return False
++                _lockguard.release(self._wal_lock_guard)
++                self._conn.close()
++                self._conn = None
++                self._db_sidecar_identity = {}
++        hook, self._token_atexit_hook = self._token_atexit_hook, None
++        if hook is not None:
++            atexit.unregister(hook)
++        self._read_budget.unregister(self)
++        return time.monotonic_ns() < deadline_ns
++
+     def __del__(self) -> None:
+         """Safety net: close() if the caller forgot. Attribute access stays
+         guarded: module teardown order is undefined."""
+--- a/hermes_state_registry.py
++++ b/hermes_state_registry.py
+@@ -81,6 +81,7 @@
+ # path → live generation; retired generations move to _retired (keyed by id(db)) until
+ # their last holder releases.
+ _generations: Dict[Path, _Generation] = {}
++_friday_registry_sealed = False
+ _retired: Dict[int, _Generation] = {}
+ # Paths whose next generation is being constructed. Construction runs outside _lock
+ # (schema reconciliation can take seconds), but peers for the SAME file must wait or
+@@ -209,6 +210,8 @@
+     while True:
+         wait_for: Optional[threading.Event] = None
+         with _lock:
++            if _friday_registry_sealed:
++                raise RuntimeError("FRIDAY SessionDB registry is sealed")
+             generation = _generations.get(path)
+             if generation is not None:
+                 current = _stat_db_file_identity(path)
+@@ -359,6 +362,30 @@
+     return _teardown_swept_generations(generations, teardown_barriers, active_teardowns)
+ 
+ 
++def close_friday_scoped_generations(home: Path, deadline_ns: int, direct) -> bool:
++    """Close the observed scoped registry after actual producers/pools have joined."""
++    global _friday_registry_sealed
++    with _lock:
++        if _friday_registry_sealed:
++            return False
++        _friday_registry_sealed = True
++        if _opening or _tearing_down or _retired:
++            return False
++        instances = tuple(item.db for item in _generations.values()) + tuple(direct)
++        unique = {id(handle): handle for handle in instances}
++        if any(not isinstance(_db_path_of(handle), Path)
++               or not _db_path_of(handle).is_relative_to(home)
++               for handle in unique.values()):
++            return False
++    for handle in unique.values():
++        close = getattr(handle, "_friday_close_settled_handle", None)
++        if close is None or close(deadline_ns) is not True:
++            return False
++    with _lock:
++        _generations.clear()
++    return True
++
++
+ def close_all_under(directory: str | Path) -> int:
+     """Force-close every shared SessionDB whose file lives under *directory*; returns the count.
+ 
+--- a/hermes_state_usage.py
++++ b/hermes_state_usage.py
+@@ -206,7 +206,10 @@
+             try:
+                 self.update_token_counts(session_id, **kwargs)
+             except Exception as exc:
+-                # Accounting loss is logged, never raised into a turn.
++                # Do not raise into a turn, but a strict physical close cannot
++                # attest an applied batch when the actual write failed.
++                with self._token_queue_cond:
++                    self._token_writer_apply_failed = True
+                 logger.warning("async token accounting: apply failed (session=%s): %s", session_id, exc)
+ 
+     def _coalesce_token_deltas(self, batch: List[Tuple[str, Dict[str, Any]]]) -> List[Tuple[str, Dict[str, Any]]]:
+--- a/pm/environments.py
++++ b/pm/environments.py
+@@ -438,6 +438,79 @@
+         os.environ["PATH"] = os.pathsep.join([*prefix, os.environ.get("PATH", "")])
+ 
+ 
++def verify_friday_scoped_generation(scope: dict) -> Path:
++    """Read the exact O-sealed PM commit before the gateway is allowed to write."""
++    import stat
++    import sys
++
++    from hermes_bootstrap import _scoped_json, _scoped_open, _scoped_read, _scoped_tree
++
++    facts, env = Path(scope["facts"]), Path(scope["environment"])
++    if (facts.name != "facts.json" or facts.parent.name != install_key(Path(scope["source"]))
++            or env.name != "venv" or not re.fullmatch(r"gen-[0-9a-f]{32}", env.parent.name)
++            or env.parent.parent != facts.parent / "environments"):
++        raise ValueError("unbound scoped PM generation")
++    raw = _scoped_read(_scoped_open(facts), 1024 * 1024)
++    if hashlib.sha256(raw).hexdigest() != scope["facts_sha256"]:
++        raise ValueError("scoped PM facts changed")
++    row = _scoped_json(raw)
++    packages = row.get("packages")
++    fact = packages.get("venv") if isinstance(packages, dict) else None
++    if not isinstance(fact, dict) or fact.get("environment") != str(env):
++        raise ValueError("scoped PM generation is not the committed selection")
++    cfg = _scoped_read(_scoped_open(env / "pyvenv.cfg"), 16384).decode("utf-8-sig")
++    pairs = [tuple(part.strip() for part in line.split("=", 1)) for line in cfg.splitlines()
++             if "=" in line]
++    fields = dict(pairs)
++    abi = f"{sys.version_info.major}.{sys.version_info.minor}"
++    version = fields.get("version", fields.get("version_info", ""))
++    if (len(pairs) != len(fields) or fields.get("include-system-site-packages") != "false"
++            or not version.startswith(abi + ".")
++            or fields.get("home") != str(Path(scope["python"]).parent)):
++        raise ValueError("wrong scoped PM ABI")
++    selected = env / "lib" / f"python{abi}" / "site-packages"
++    _scoped_tree(selected, scope)
++    os.close(_scoped_open(env.parent / ".lease-managed"))
++    fd = _scoped_open(env.parent / ".leases", directory=True, end_owner=scope["uid"])
++    try:
++        st = os.fstat(fd)
++        if st.st_gid != scope["gid"] or stat.S_IMODE(st.st_mode) != 0o700:
++            raise ValueError("wrong scoped PM lease directory")
++    finally:
++        os.close(fd)
++    return selected
++
++
++_friday_generation_activated = False
++
++
++def activate_friday_scoped_generation(scope: dict, selected: Path, proof) -> None:
++    """Lease the already verified generation without site hooks, repair or selection."""
++    import sys
++
++    from hermes_bootstrap import _scoped_remaining
++    from hermes_cli.runtime_state import lease_friday_scoped_generation
++    from hermes_startup_watchdog import _friday_scoped_runtime_claim
++
++    global _friday_generation_activated
++    claim = _friday_scoped_runtime_claim(proof)
++    if any(scope[key] != value for key, value in claim.scope.items()):
++        raise ValueError("scoped PM activation claim changed")
++    env = Path(scope["environment"])
++    abi = f"{sys.version_info.major}.{sys.version_info.minor}"
++    if (_friday_generation_activated or selected != env / "lib" / f"python{abi}" / "site-packages"
++            or _scoped_remaining(scope) <= 0):
++        raise ValueError("scoped PM activation refused")
++    _friday_generation_activated = True
++    lease_friday_scoped_generation(env, uid=scope["uid"], gid=scope["gid"])
++    if _scoped_remaining(scope) <= 0:
++        raise ValueError("scoped PM activation deadline elapsed")
++    # Do not call site.addsitedir: code in .pth files and their path-additions
++    # would activate inputs beyond the already verified trees.
++    source = scope["source"]
++    sys.path[:] = [source, str(selected), *(p for p in sys.path if p not in (source, str(selected)))]
++
++
+ def activation_environment(project_root: Path) -> dict[str, str]:
+     """Read the installed PM environment; do not provision or switch imports."""
+     from pm.install import env_for
+--- /dev/null
++++ b/tests/gateway/test_friday_scoped_runtime.py
+@@ -0,0 +1,266 @@
++"""Offline behavior checks for A scoped STOP, not proof of guest permissions."""
++import asyncio
++import os
++import threading
++import time
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++
++from gateway import run, status
++from gateway.run_shutdown import GatewayShutdownMixin
++import hermes_startup_watchdog as startup
++
++
++def test_running_record_requires_no_predecessor_and_keeps_existing_bytes(tmp_path):
++    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
++    try:
++        until = time.monotonic_ns() + 5_000_000_000
++        startup._friday_write_owned(fd, "running", {"phase": "running"}, until)
++        record = tmp_path / "running"
++        first = record.read_bytes()
++        with pytest.raises(FileExistsError):
++            startup._friday_write_owned(fd, "running", {"phase": "running", "other": 1}, until)
++        assert record.read_bytes() == first
++        with pytest.raises(ValueError):
++            startup._friday_write_owned(fd, "running", {"phase": "prepared"}, until,
++                                       expected={"phase": "foreign"})
++        assert record.read_bytes() == first
++        startup._friday_write_owned(fd, "running", {"phase": "prepared"}, until,
++                                   expected={"phase": "running"})
++        assert record.read_bytes() == b'{"phase":"prepared"}'
++    finally:
++        os.close(fd)
++
++
++def test_expired_record_never_reaches_disk(tmp_path):
++    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
++    try:
++        with pytest.raises(TimeoutError):
++            startup._friday_write_owned(fd, "running", {"phase": "running"}, 0)
++        assert not (tmp_path / "running").exists()
++        assert not list(tmp_path.glob(".running.friday-*"))
++    finally:
++        os.close(fd)
++
++
++def test_claim_capability_refuses_imitation_and_fork_copy(monkeypatch):
++    cap = SimpleNamespace(pid=os.getpid())
++    monkeypatch.setattr(startup, "_friday_claim", cap)
++    with pytest.raises(ValueError):
++        startup._friday_scoped_runtime_claim(SimpleNamespace(pid=cap.pid))
++    old_pid = cap.pid
++    cap.pid += 1
++    with pytest.raises(ValueError):
++        startup._friday_scoped_runtime_claim(cap)
++    cap.pid = old_pid
++    assert startup._friday_scoped_runtime_claim(cap) is cap
++
++
++def test_scoped_stop_request_is_single_dag_edge(monkeypatch):
++    async def case():
++        seen = []
++        permit_finish = asyncio.Event()
++        requested = 123456789
++        cap = object()
++
++        async def shutdown(deadline):
++            seen.append(deadline)
++            await permit_finish.wait()
++
++        runner = SimpleNamespace(_stop_task=None, _friday_preclaim=cap,
++                                 _friday_scoped_shutdown=shutdown,
++                                 _wake_for_terminal_stop=Mock())
++        begin = Mock(return_value=requested)
++        monkeypatch.setattr(startup, "_friday_begin_scoped_stop", begin)
++        GatewayShutdownMixin._request_friday_scoped_stop(runner, from_signal=True)
++        owner = runner._stop_task
++        GatewayShutdownMixin._request_friday_scoped_stop(runner)
++        assert runner._stop_task is owner
++        assert runner._draining is True
++        begin.assert_called_once_with(cap, from_signal=True)
++        permit_finish.set()
++        await owner
++        assert seen == [requested]
++
++    asyncio.run(case())
++
++
++def test_scoped_owner_awaits_real_four_seams_before_db_and_status(monkeypatch):
++    async def case():
++        sequence = []
++        names = ("_friday_seal_accepted_work", "_friday_fence_producers",
++                 "_friday_drain_accepted_work", "_friday_settle_producers")
++        receipt = SimpleNamespace(writers_settled=False)
++        runner = SimpleNamespace(_running=True, _stop_requested_by_signal=True, _exit_reason=None,
++                                 _friday_preclaim=receipt)
++        monkeypatch.setattr(run, "_friday_observe_stop_job", lambda *a: True)
++        deadline = time.monotonic_ns() + 5_000_000_000
++
++        def hook(name):
++            async def close(got):
++                assert got == deadline
++                sequence.append(name)
++                return True
++            return close
++
++        for name in names:
++            setattr(runner, name, hook(name))
++        runner._stop_systemd_watchdog = AsyncMock()
++        runner._friday_default_pool = SimpleNamespace(
++            shutdown=lambda **kw: sequence.append("default-pool"), _threads=(),
++        )
++        for name in ("_running_agent_count", "_active_cron_job_count", "_active_api_run_count",
++                     "_active_api_worker_count", "_active_deferred_agent_worker_count"):
++            setattr(runner, name, lambda: 0)
++        runner._shutdown_executor = lambda **kw: sequence.append("executor") or 0
++        runner._friday_close_session_handles = lambda d: sequence.append("db") or True
++        def seal(d, *, final):
++            assert final is True
++            sequence.append("final-status")
++            return True
++
++        monkeypatch.setattr(status, "seal_friday_runtime_status", seal)
++        await GatewayShutdownMixin._friday_scoped_shutdown(runner, deadline)
++        assert runner._friday_writers_settled
++        assert sequence == list(names)+["default-pool", "executor", "db", "final-status"]
++
++        sequence.clear()
++        runner._friday_settle_producers = AsyncMock(return_value=False)
++        await GatewayShutdownMixin._friday_scoped_shutdown(runner, deadline)
++        assert runner._friday_writers_settled is False
++        assert sequence == list(names[:-1])
++
++    asyncio.run(case())
++
++
++def test_absent_bc_contract_cannot_emit_clean_result():
++    runner = SimpleNamespace()
++    asyncio.run(GatewayShutdownMixin._friday_scoped_shutdown(runner, time.monotonic_ns() + 5_000_000_000))
++    assert runner._friday_writers_settled is False
++
++
++def test_runtime_writer_seal_joins_actual_worker_and_vetoes_late_submission(monkeypatch, tmp_path):
++    entered = threading.Event()
++    release = threading.Event()
++
++    def persist(path, value):
++        entered.set()
++        assert release.wait(5)
++        path.write_text(str(value["n"]))
++
++    writer = status._RuntimeStatusWriter(persist)
++    monkeypatch.setattr(status, "_runtime_status_writer", writer)
++    monkeypatch.setattr(status, "_friday_runtime_status_sealed", False)
++    out = tmp_path / "runtime"
++    writer.submit(out, {"n": 1})
++    assert entered.wait(5)
++    assert not status.seal_friday_runtime_status(time.monotonic_ns())
++    with pytest.raises(RuntimeError):
++        writer.submit(out, {"n": 2})
++    release.set()
++    assert status.seal_friday_runtime_status(time.monotonic_ns()+5_000_000_000)
++    assert out.read_text() == "1"
++    assert not writer._thread.is_alive()
++
++
++def test_terminal_timeout_or_log_failure_cannot_exit_zero(monkeypatch):
++    import hermes_logging
++    code = []
++    cap = SimpleNamespace(pid=os.getpid(), stop_deadline_ns=time.monotonic_ns()+5_000_000_000,
++                          writers_settled=True, fatal=False)
++    monkeypatch.setattr(startup, "_friday_claim", cap)
++    monotonic_record = Mock(return_value=True)
++    monkeypatch.setattr(startup, "_friday_write_scoped_terminal", monotonic_record)
++    monkeypatch.setattr(hermes_logging, "close_friday_scoped_logs", lambda _: False)
++    monkeypatch.setattr(run.os, "_exit", code.append)
++    run._exit_after_graceful_shutdown(0, friday_preclaim=cap)
++    run._exit_after_graceful_shutdown(75, friday_preclaim=cap)
++    assert code == [1, 1]
++    monotonic_record.assert_not_called()
++
++
++def test_terminal_requires_actual_final_status_readback(monkeypatch, tmp_path):
++    terminal = tmp_path / "gateway_state.json"
++    old = {"gateway_state": "running", "pid": 7}
++    terminal.write_text('{"gateway_state":"running","pid":7}')
++    writer = status._RuntimeStatusWriter(lambda _path, _value: None)
++    monkeypatch.setattr(status, "_runtime_status_writer", writer)
++    monkeypatch.setattr(status, "_friday_runtime_status_sealed", False)
++    monkeypatch.setattr(status, "_prepare_runtime_status_update",
++                        lambda **kw: (terminal, {**old, **kw}, old))
++    assert not status.seal_friday_runtime_status(time.monotonic_ns()+5_000_000_000, final=True)
++    assert '"running"' in terminal.read_text()
++    assert not writer._thread.is_alive()
++
++
++def test_positive_stop_owner_can_be_tainted_by_a_later_fatal_callback():
++    cap = SimpleNamespace(fatal=False)
++    already = Mock()
++    runner = SimpleNamespace(_stop_task=already, _friday_preclaim=cap, _exit_with_failure=True)
++    GatewayShutdownMixin._request_friday_scoped_stop(runner)
++    assert cap.fatal
++    assert runner._stop_task is already
++
++
++def test_scoped_identify_binds_existing_verb_to_process_claim(monkeypatch, tmp_path):
++    from hermes_cli import friday_gateway_owner as owner
++    cap = SimpleNamespace(pid=os.getpid(), scope={
++        "home": str(tmp_path), "op": "synthetic-case", "uid": 1001, "gid": 1001,
++        "boot_id": "boot", "process_start_ticks": 90, "invocation_id": "invocation",
++    })
++    monkeypatch.setattr(startup, "_friday_claim", cap)
++    monkeypatch.setattr(owner, "expected", Mock(side_effect=AssertionError("legacy credentials")))
++    identify = owner.bind_identify(tmp_path, lambda: {"pid": os.getpid()})
++    assert identify()["friday_scoped_owner"]["invocation_id"] == "invocation"
++    cap.pid += 1
++    with pytest.raises(ValueError):
++        identify()
++
++
++@pytest.mark.parametrize(("job_type", "final_job", "matching_birth", "expected"), [
++    ("stop", 7, True, True),
++    ("restart", 7, True, False),
++    ("stop", 9, True, False),
++    ("stop", 7, False, False),
++])
++def test_stop_signal_requires_same_stock_job_and_invocation(
++    monkeypatch, job_type, final_job, matching_birth, expected
++):
++    import stat
++    import subprocess
++    from pathlib import Path
++
++    import hermes_bootstrap as bootstrap
++
++    unit = "friday-qualified-gateway.service"
++    unit_path = "/org/freedesktop/systemd1/unit/friday_2dqualified_2dgateway_2eservice"
++    claim = SimpleNamespace(scope={"unit": unit, "invocation_id": "bound"})
++    monkeypatch.setattr(bootstrap, "_scoped_open",
++                        lambda *_args, **_kw: os.open("/dev/null", os.O_RDONLY))
++    actual_lstat = Path.lstat
++
++    def fake_lstat(p):
++        if str(p) == "/run/dbus/system_bus_socket":
++            return SimpleNamespace(st_mode=stat.S_IFSOCK, st_uid=0)
++        return actual_lstat(p)
++
++    monkeypatch.setattr(Path, "lstat", fake_lstat)
++    observations = iter((
++        "u 1",
++        '(uo) 7 "/org/freedesktop/systemd1/job/7"',
++        f's "{job_type}"',
++        f'(so) "{unit}" "{unit_path}"',
++        f"MainPID={os.getpid()}\nInvocationID={'bound' if matching_birth else 'changed'}\n"
++        "Result=success\nActiveState=deactivating\nSubState=stop-sigterm",
++        f'(uo) {final_job} "/org/freedesktop/systemd1/job/{final_job}"',
++    ))
++    def observe(argv, **kwargs):
++        assert argv[0] in ("/usr/bin/busctl", "/usr/bin/systemctl")
++        assert any(verb in argv for verb in ("get-property", "show", "GetConnectionUnixProcessID"))
++        assert kwargs["env"]["DBUS_SYSTEM_BUS_ADDRESS"] == "unix:path=/run/dbus/system_bus_socket"
++        return SimpleNamespace(stdout=next(observations))
++
++    monkeypatch.setattr(subprocess, "run", observe)
++    assert run._friday_observe_stop_job(claim, time.monotonic_ns() + 3_000_000_000) is expected
+--- /dev/null
++++ b/tests/hermes_cli/test_friday_scoped_bootstrap.py
+@@ -0,0 +1,283 @@
++"""Offline behavior checks for the protected system launcher; no stock manager starts."""
++from pathlib import Path
++import hashlib
++import json
++import os
++import subprocess
++import sys
++import time
++from types import SimpleNamespace
++
++import pytest
++
++import hermes_bootstrap as boot
++from hermes_cli import _launchers
++from pm import environments
++
++pytestmark = pytest.mark.platforms("linux")
++
++
++@pytest.fixture
++def scope():
++    return dict(
++        schema=1, op="A1", uid=1201, gid=1202, home="/protected-data/home",
++        unit=boot._FRIDAY_SCOPED_UNIT, fragment_path=boot._FRIDAY_SCOPED_FRAGMENT,
++        cgroup=boot._FRIDAY_SCOPED_CGROUP, boot_id="1" * 32,
++        deadline_mono_ns=time.monotonic_ns() + 30_000_000_000,
++        early_stop_deadline_mono_ns=time.monotonic_ns() + 45_000_000_000,
++        early_stop_grant_sha256="2" * 64, fragment_sha256="3" * 64,
++        predecessor=None, fresh=True, host_lock={"dev": 1, "ino": 2},
++        profile_lock={"dev": 1, "ino": 3}, launcher="/protected-tools/hermes",
++        launcher_sha256="4" * 64, source="/protected-source/hermes-agent",
++        bootstrap_sha256="5" * 64, python="/protected-tools/python",
++        python_sha256="6" * 64, facts="/protected-pm/facts.json",
++        facts_sha256="7" * 64, environment="/protected-pm/venv",
++    )
++
++
++def _record(path, argv, status="0"):
++    return (f"{{ path={path} ; argv[]={argv} ; ignore_errors=no ; "
++            f"pid=4001 ; code=exited ; status={status} }}")
++
++
++def _properties(scope, pid=123):
++    d = f"/root-state/{scope['boot_id']}/{scope['op']}"
++    return dict(
++        boot._FRIDAY_SCOPED_EFFECTIVE, MainPID=str(pid), InvocationID="a" * 32,
++        User=str(scope["uid"]), Group=str(scope["gid"]),
++        Environment=(f"HOME=/ PATH=/usr/bin:/bin LC_ALL=C HERMES_HOME={scope['home']} "
++                     f"HERMES_GATEWAY_LOCK_DIR={scope['home']}/state/locks"),
++        ExecStart=_record(scope["launcher"], scope["launcher"] + " gateway run --friday-scoped-system"),
++        ExecStartPre=" ".join(_record("/usr/bin/" + parts.split()[0], "/usr/bin/" + parts)
++                         for parts in (f"test ! -L {d}/start.permit", f"test -f {d}/start.permit",
++                                       f"link {d}/start.permit {d}/start.consumed",
++                                       f"unlink {d}/start.permit", f"sync -f {d}")),
++    )
++
++
++@pytest.mark.spawns_gateway_lookalike
++@pytest.mark.parametrize("argv", [
++    ["gateway", "run", "--friday-scoped-system"],
++    ["--friday-scoped-system", "gateway", "run", "--force"],
++])
++def test_installed_launcher_reserved_route_without_credentials_never_imports_legacy(tmp_path, argv):
++    src = tmp_path / "source"
++    src.mkdir()
++    (src / "hermes_bootstrap.py").write_bytes(Path(boot.__file__).read_bytes())
++    # The ordinary launcher imports this before bootstrap. Its absence is
++    # observable independently of the scoped process's stderr/return code.
++    trap = tmp_path / "legacy-touched"
++    (src / "hermes_constants.py").write_text(
++        f"open({str(trap)!r}, 'w').close()\nraise RuntimeError('ordinary launcher ran')\n", encoding="utf-8"
++    )
++    # This isolated lookalike has no application tree or credential, so can
++    # only exit from bootstrap. subprocess.run reaps it in both branches.
++    launcher = _launchers.mint_launcher("hermes", src, tmp_path, Path(sys.executable), None)
++    clean = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(src)}
++    result = subprocess.run([launcher, *argv], env=clean, capture_output=True, timeout=5)
++
++    assert result.returncode == 1
++    assert b"scoped system start refused" in result.stderr
++    assert not trap.exists()
++    assert not (src / "__pycache__").exists()
++    ordinary = subprocess.run([launcher, "gateway", "run"], env=clean, capture_output=True, timeout=5)
++    assert ordinary.returncode != 0 and trap.is_file()
++
++
++def test_projection_is_closed_and_duplicate_rejected(scope):
++    assert boot._scoped_validate_projection(scope) is scope
++    for changes in ({"fresh": 1}, {"uid": True}, {"extra": 1}, {"home": "/protected/../home"},
++                    {"uid": 0}, {"predecessor": {}}, {"early_stop_deadline_mono_ns": False},
++                    {"host_lock": {"dev": 1, "ino": 0}}, {"python_sha256": "Z" * 64}):
++        with pytest.raises(ValueError):
++            boot._scoped_validate_projection({**scope, **changes})
++    with pytest.raises(ValueError, match="duplicate"):
++        boot._scoped_json(b'{"op":"a","op":"b"}')
++
++
++def test_custody_rejects_renameable_ancestor(tmp_path):
++    p = tmp_path / "f"
++    p.write_text("under test user control", encoding="utf-8")
++    p.chmod(0o444)
++    with pytest.raises((OSError, ValueError)):
++        boot._scoped_open(p)
++
++
++def test_missing_store_cannot_fallback_for_reserved_scope(monkeypatch, tmp_path):
++    monkeypatch.setattr(_launchers, "resolve_store_python", lambda *_: None)
++    with pytest.raises(ValueError, match="protected installed launcher"):
++        _launchers.installation_command(tmp_path, boot._FRIDAY_SCOPED_ARGS)
++
++
++@pytest.mark.parametrize("change", ["pid", "exec", "gate", "fragment", "invocation", "dropin", "cwd", "env"])
++def test_scoped_prelude_rejects_wrong_manager_identity(scope, monkeypatch, change):
++    monkeypatch.setenv("INVOCATION_ID", "a" * 32)
++    props = _properties(scope)
++    invocation, attempt = boot._scoped_verify_manager(scope, props, 123)
++    assert invocation == "a" * 32
++    assert attempt == Path("/root-state") / scope["boot_id"] / scope["op"]
++    if change == "pid":
++        props["MainPID"] = "124"
++    elif change == "exec":
++        props["ExecStart"] = props["ExecStart"].replace("gateway run", "gateway start")
++    elif change == "gate":
++        props["ExecStartPre"] = props["ExecStartPre"].replace("status=0", "status=1", 1)
++    elif change == "fragment":
++        props["FragmentPath"] = "/foreign/qualified.service"
++    elif change == "invocation":
++        props["InvocationID"] = "b" * 32
++    elif change == "dropin":
++        props["DropInPaths"] = "/foreign/dropin.conf"
++    elif change == "cwd":
++        props["WorkingDirectory"] = scope["home"]
++    else:
++        props["Environment"] += " LD_PRELOAD=/mutable/lib.so"
++    with pytest.raises(ValueError):
++        boot._scoped_verify_manager(scope, props, 123)
++
++
++def test_manager_and_birth_rechecked_after_read_only_selection(scope, monkeypatch):
++    labels = []
++    kernel = iter([(123, 9123), (123, 9124)])
++    monkeypatch.setenv("INVOCATION_ID", "a" * 32)
++    monkeypatch.setattr(boot, "_scoped_kernel", lambda *_: next(kernel))
++    monkeypatch.setattr(boot, "_scoped_manager", lambda *_: _properties(scope))
++    monkeypatch.setattr(boot, "_scoped_static_inputs", lambda *_: labels.append("static"))
++    monkeypatch.setattr(environments, "verify_friday_scoped_generation",
++                        lambda *_: (labels.append("metadata"), Path("/expected/site-packages"))[1])
++    with pytest.raises(ValueError, match="identity changed"):
++        boot._scoped_verify(scope, scope["launcher"])
++    assert labels == ["static", "metadata"]
++
++
++def test_kernel_identity_rejects_another_boot_cgroup_and_expired_scope(scope, monkeypatch):
++    observations = {
++        "/proc/sys/kernel/random/boot_id": "11111111-1111-1111-1111-111111111111\n",
++        "/proc/self/cgroup": f"0::{scope['cgroup']}\n",
++        "/proc/self/stat": "123 (a process with ) brackets) S " + "0 " * 18 + "9123 0\n",
++    }
++    for fn, key in (("getuid", "uid"), ("geteuid", "uid"), ("getgid", "gid"), ("getegid", "gid")):
++        monkeypatch.setattr(boot.os, fn, lambda key=key: scope[key])
++    monkeypatch.setattr(boot.os, "getgroups", lambda: [scope["gid"]])
++    monkeypatch.setattr(boot.os, "getpid", lambda: 123)
++    monkeypatch.setattr(boot.Path, "read_text", lambda self, **_: observations[str(self)])
++    assert boot._scoped_kernel(scope) == (123, 9123)
++    for changes in ({"boot_id": "2" * 32}, {"cgroup": "/foreign.scope"}, {"deadline_mono_ns": 1},
++                    {"early_stop_deadline_mono_ns": 1}):
++        with pytest.raises(ValueError):
++            boot._scoped_kernel({**scope, **changes})
++
++
++@pytest.mark.parametrize("failure", ["credential", "identity", "claim", None])
++def test_claim_before_activation_and_gateway_no_fallback(scope, monkeypatch, failure):
++    import hermes_startup_watchdog
++    import hermes_cli.gateway
++
++    events = []
++    proof = object()
++    site_path = Path("/exact/site-packages")
++
++    def boundary(label, result):
++        def call(*args, **kwargs):
++            events.append((label, args, kwargs))
++            if failure == label:
++                raise ValueError(label)
++            return result
++        return call
++
++    original = sys.flags
++    monkeypatch.setattr(sys, "flags",
++                        SimpleNamespace(**{key: getattr(original, key) for key in dir(original)
++                                           if not key.startswith("_") and key not in {
++                                               "isolated", "no_site", "dont_write_bytecode"}},
++                                        isolated=1, no_site=1, dont_write_bytecode=1))
++    monkeypatch.setattr(sys, "argv", [sys.argv[0], *boot._FRIDAY_SCOPED_ARGS])
++    monkeypatch.setenv("HOME", "/")
++    monkeypatch.setenv("HERMES_HOME", "/")
++    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", "/")
++    monkeypatch.setattr(boot, "_scoped_projection", boundary("credential", scope))
++    monkeypatch.setattr(boot, "_scoped_verify", boundary("identity", (scope, site_path)))
++    monkeypatch.setattr(boot, "_friday_verification", None)
++
++    def claim(verification):
++        assert verification is not scope
++        with pytest.raises(ValueError, match="required"):
++            boot._consume_friday_scoped_verification(scope)
++        verified = boot._consume_friday_scoped_verification(verification)
++        with pytest.raises(ValueError, match="required"):
++            boot._consume_friday_scoped_verification(verification)
++        return boundary("claim", proof)(verified)
++
++    monkeypatch.setattr(hermes_startup_watchdog, "claim_friday_scoped_runtime", claim)
++    monkeypatch.setattr(environments, "activate_friday_scoped_generation", boundary("activate", None))
++    monkeypatch.setattr(hermes_cli.gateway, "run_gateway", boundary("gateway", 17))
++    assert boot.friday_scoped_start(scope["launcher"]) == (1 if failure else 17)
++    labels = ["credential", "identity", "claim", "activate", "gateway"]
++    assert [label for label, *_ in events] == (labels[:labels.index(failure) + 1] if failure else labels)
++    if not failure:
++        assert events[-2][1] == (scope, site_path, proof)
++        assert events[-1][2] == {"friday_preclaim": proof}
++
++
++def test_opaque_preclaim_may_not_be_consumed_in_another_pid(monkeypatch, scope):
++    verification = object()
++    monkeypatch.setattr(boot, "_friday_verification", (verification, os.getpid() + 1, scope))
++    with pytest.raises(ValueError, match="required"):
++        boot._consume_friday_scoped_verification(verification)
++
++
++def test_committed_facts_refusal_before_reading_any_site_tree(scope, monkeypatch, tmp_path):
++    facts = tmp_path / environments.install_key(Path(scope["source"])) / "facts.json"
++    facts.parent.mkdir()
++    env = facts.parent / "environments" / ("gen-" + "0" * 32) / "venv"
++    facts.write_text(json.dumps({"packages": {"venv": {"environment": str(env) + "-different"}}}),
++                     encoding="utf-8")
++    scope.update(facts=str(facts), environment=str(env),
++                 facts_sha256=hashlib.sha256(facts.read_bytes()).hexdigest())
++
++    def open_facts(path, **kw):
++        assert path == facts and not kw
++        return os.open(path, os.O_RDONLY)
++
++    monkeypatch.setattr(boot, "_scoped_open", open_facts)
++    with pytest.raises(ValueError, match="committed selection"):
++        environments.verify_friday_scoped_generation(scope)
++
++
++def test_scoped_activation_does_not_execute_pth(scope, monkeypatch, tmp_path):
++    import hermes_startup_watchdog
++    from hermes_cli import runtime_state
++
++    marker = tmp_path / "touched"
++    scope["environment"] = str(tmp_path / "venv")
++    abi = f"{sys.version_info.major}.{sys.version_info.minor}"
++    selected = Path(scope["environment"]) / "lib" / f"python{abi}" / "site-packages"
++    selected.mkdir(parents=True)
++    (selected / "side-effect.pth").write_text(
++        f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n", encoding="utf-8"
++    )
++    receipts = []
++    proof = object()
++
++    def authorize(value):
++        if value is not proof:
++            raise ValueError("unbound proof")
++        return SimpleNamespace(scope=scope)
++
++    monkeypatch.setattr(hermes_startup_watchdog, "_friday_scoped_runtime_claim", authorize)
++    monkeypatch.setattr(runtime_state, "lease_friday_scoped_generation",
++                        lambda path, **owner: receipts.append((path, owner)))
++    monkeypatch.setattr(sys, "path", sys.path.copy())
++    monkeypatch.setattr(environments, "_friday_generation_activated", False)
++    with pytest.raises(ValueError, match="unbound"):
++        environments.activate_friday_scoped_generation(scope, selected, object())
++    assert receipts == []
++    with pytest.raises(ValueError, match="refused"):
++        environments.activate_friday_scoped_generation(scope, tmp_path, proof)
++    assert receipts == []
++    environments.activate_friday_scoped_generation(scope, selected, proof)
++    with pytest.raises(ValueError, match="refused"):
++        environments.activate_friday_scoped_generation(scope, selected, proof)
++    assert receipts == [(Path(scope["environment"]), {"uid": scope["uid"], "gid": scope["gid"]})]
++    assert sys.path[:2] == [scope["source"], str(selected)]
++    assert not marker.exists()
+--- /dev/null
++++ b/tests/hermes_cli/test_friday_scoped_system_unit.py
+@@ -0,0 +1,194 @@
++"""Offline contracts for the Friday-qualified system unit and its native CLI boundary."""
++
++from dataclasses import replace
++from pathlib import Path
++import sys
++from types import SimpleNamespace
++
++import pytest
++
++from hermes_cli import gateway as gw
++
++
++_P = "/var/lib/friday/journal/%b/attempt-01"
++_LAUNCHER = "/opt/friday/protected/bin/hermes"
++
++
++def _scope(**changes):
++    scope = gw.FridayScopedSystemUnit(
++        group="friday-g", home="/var/lib/friday/home", journal="/var/lib/friday/journal",
++        attempt="attempt-01", launcher=_LAUNCHER,
++    )
++    return replace(scope, **changes)
++
++
++def _unexpected(*_args, **_kwargs):
++    pytest.fail("entered a legacy effect path")
++
++
++def test_scoped_render_precedes_ordinary_config_and_is_deterministic(monkeypatch):
++    monkeypatch.setattr(gw, "get_python_path", _unexpected)
++    monkeypatch.setattr(gw, "_system_service_identity", _unexpected)
++    monkeypatch.setattr(gw, "_systemd_watchdog_seconds", _unexpected)
++    monkeypatch.setattr(gw, "_build_service_path_dirs", _unexpected)
++    kwargs = dict(system=True, run_as_user="friday-g", friday_scope=_scope())
++    unit = gw.generate_systemd_unit(**kwargs)
++    monkeypatch.setenv("HERMES_FRIDAY_STARTUP_TEST_SECONDS", "not-ordinary-policy")
++    monkeypatch.setenv("PATH", "/mutable")
++    monkeypatch.setenv("LD_LIBRARY_PATH", "/mutable")
++    assert gw.generate_systemd_unit(**kwargs) == unit
++
++    lines = unit.splitlines()
++    assert [line for line in lines if line.startswith("Exec")] == [
++        f"ExecStartPre=+/usr/bin/test ! -L {_P}/start.permit",
++        f"ExecStartPre=+/usr/bin/test -f {_P}/start.permit",
++        f"ExecStartPre=+/usr/bin/link {_P}/start.permit {_P}/start.consumed",
++        f"ExecStartPre=+/usr/bin/unlink {_P}/start.permit",
++        f"ExecStartPre=+/usr/bin/sync -f {_P}",
++        f'ExecStart="{_LAUNCHER}" "gateway" "run" "--friday-scoped-system"',
++    ]
++    assert f"LoadCredential=friday-start:{_P}/start.projection" in lines
++    assert unit.count("%") == unit.count("%b") == 7
++    assert {"[Unit]", "[Service]"} == {line for line in lines if line.startswith("[")}
++    assert not any(line.startswith(("Wants=", "Requires=", "After=", "EnvironmentFile=",
++                                    "SuccessExitStatus=", "RestartForceExitStatus=")) for line in lines)
++    assert {
++        "User=friday-g", "Group=friday-g", "Type=notify", "NotifyAccess=main", "WatchdogSec=30s",
++        "TimeoutStartSec=145s", "TimeoutStopSec=90s", "Restart=no", "KillMode=mixed",
++        "KillSignal=SIGTERM", "WatchdogSignal=SIGTERM", "SendSIGKILL=yes", "FinalKillSignal=SIGKILL",
++        "NoNewPrivileges=yes", "Delegate=no", "WorkingDirectory=/", "SetLoginEnvironment=no",
++        'Environment="HOME=/"', 'Environment="PATH=/usr/bin:/bin"', 'Environment="LC_ALL=C"',
++        'Environment="HERMES_HOME=/var/lib/friday/home"', "PassEnvironment=", "StandardInput=null",
++        "StandardOutput=journal", "StandardError=journal",
++        'Environment="HERMES_GATEWAY_LOCK_DIR=/var/lib/friday/home/state/locks"',
++        "ReadOnlyPaths=/var/lib/friday/home/gateway.lock /var/lib/friday/home/state/locks/host-gateway.lock",
++    } <= set(lines)
++    assert "/mutable" not in unit
++
++
++@pytest.mark.parametrize("changes", [
++    {"group": "root"}, {"group": "0"}, {"group": "g\nDelegate=yes"},
++    {"home": "/var/lib/%H"}, {"home": "relative"}, {"home": "/a/../b"},
++    {"journal": "/var/lib/friday/home/journal"}, {"journal": "/var/lib/%b"},
++    {"journal": "/var/lib/$BAD"}, {"attempt": "../other"}, {"attempt": "a%ba"},
++    {"launcher": "/var/lib/friday/home/hermes"}, {"launcher": "/opt/bad path/hermes"},
++    {"launcher": "/opt/friday/another-launcher"},
++])
++def test_scoped_render_rejects_noncanonical_or_overlapping_inputs(changes):
++    with pytest.raises(ValueError, match="Friday scoped system unit"):
++        gw.generate_systemd_unit(system=True, run_as_user="friday-g", friday_scope=_scope(**changes))
++
++
++@pytest.mark.parametrize("kwargs", [{"system": False}, {"run_as_user": "root"},
++                                    {"run_as_user": None}, {"watchdog_seconds": 0}])
++def test_scoped_render_requires_sealed_scope_and_paired_watchdog(kwargs):
++    arguments = dict(system=True, run_as_user="friday-g", friday_scope=_scope()) | kwargs
++    with pytest.raises(ValueError, match="Friday scoped system unit"):
++        gw.generate_systemd_unit(**arguments)
++
++
++def test_unclaimed_scoped_selector_never_falls_through(monkeypatch):
++    monkeypatch.setattr(sys, "argv", ["hermes", "gateway", "run", "--friday-scoped-system"])
++    monkeypatch.setattr(gw, "_maybe_redirect_run_to_s6_supervision", _unexpected)
++    monkeypatch.setattr(gw, "_guard_official_docker_root_gateway", _unexpected)
++    with pytest.raises(RuntimeError, match="requires a held native preclaim"):
++        gw._cmd_run(SimpleNamespace())
++    with pytest.raises(RuntimeError, match="requires a held native preclaim"):
++        gw.run_gateway()
++
++
++@pytest.fixture
++def qualified_unit(tmp_path, monkeypatch):
++    unit_dir = tmp_path / "units"
++    unit_dir.mkdir()
++    data_home = tmp_path / "home"
++    data_home.mkdir()
++    monkeypatch.setattr(gw, "_SYSTEM_UNIT_DIR", unit_dir)
++    monkeypatch.setattr(gw, "get_hermes_home", lambda: data_home)
++    standard_unit = unit_dir / "hermes-gateway.service"
++    monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: (
++        standard_unit if system else unit_dir / "user-hermes-gateway.service"
++    ))
++    rendered = gw.generate_systemd_unit(system=True, run_as_user="friday-g", friday_scope=_scope(home=str(data_home)))
++    unit = unit_dir / gw.FRIDAY_SCOPED_SYSTEM_UNIT
++    unit.write_text(rendered, encoding="ascii")
++    return SimpleNamespace(unit=unit, standard_unit=standard_unit, rendered=rendered)
++
++
++@pytest.mark.platforms("linux")
++@pytest.mark.parametrize("action", ["start", "stop", "restart", "install", "uninstall"])
++def test_scoped_native_action_refuses_before_mutation(qualified_unit, monkeypatch, action):
++    monkeypatch.setattr(gw, "_run_systemctl", _unexpected)
++    monkeypatch.setattr(gw, "_sync_hermes_home_from_systemd_unit", _unexpected)
++    monkeypatch.setattr(gw, "_mark_planned_stop", _unexpected)
++    monkeypatch.setattr(gw, "_refuse_from_inside_gateway", _unexpected)
++    monkeypatch.setattr(gw, "_guard_named_profile_under_multiplexer", _unexpected)
++    with pytest.raises(RuntimeError, match=f"does not support legacy {action}"):
++        getattr(gw, f"_cmd_{action}")(SimpleNamespace(system=True, force=True, all=True))
++    with pytest.raises(RuntimeError, match=f"does not support legacy {action}"):
++        getattr(gw, f"systemd_{action}")(system=True)
++    assert qualified_unit.unit.read_text(encoding="ascii") == qualified_unit.rendered
++
++
++@pytest.mark.platforms("linux")
++def test_refresh_will_not_rewrite_scoped_unit_placed_at_legacy_name(qualified_unit, monkeypatch):
++    qualified_unit.unit.rename(qualified_unit.standard_unit)
++    monkeypatch.setattr(gw, "_sync_hermes_home_from_systemd_unit", _unexpected)
++    monkeypatch.setattr(gw, "_retire_hermes_replace_dropin", _unexpected)
++    monkeypatch.setattr(gw, "_run_systemctl", _unexpected)
++    assert gw.refresh_systemd_unit_if_needed(system=True) is False
++    assert qualified_unit.standard_unit.read_text(encoding="ascii") == qualified_unit.rendered
++
++
++@pytest.mark.platforms("linux")
++def test_same_home_cannot_bypass_scoped_handoff_via_ordinary_run(qualified_unit, monkeypatch):
++    monkeypatch.setattr(sys, "argv", ["hermes", "gateway", "run"])
++    monkeypatch.setattr(gw, "_maybe_redirect_run_to_s6_supervision", _unexpected)
++    monkeypatch.setattr(gw, "_guard_official_docker_root_gateway", _unexpected)
++    with pytest.raises(RuntimeError, match="does not support legacy run"):
++        gw._cmd_run(SimpleNamespace(force=True))
++    with pytest.raises(RuntimeError, match="does not support legacy run"):
++        gw.run_gateway(force=True)
++
++
++@pytest.mark.platforms("linux")
++def test_scoped_presence_does_not_redirect_a_distinct_ordinary_system_unit(qualified_unit, monkeypatch):
++    qualified_unit.standard_unit.write_text("[Service]\nType=simple\n", encoding="ascii")
++    monkeypatch.setattr(gw, "get_hermes_home", lambda: Path("/var/lib/other-hermes"))
++    monkeypatch.setattr(gw, "_require_root_for_system_service", lambda _action: None)
++    observed = []
++    monkeypatch.setattr(gw, "_sync_hermes_home_from_systemd_unit", lambda **_kwargs: None)
++    monkeypatch.setattr(gw, "_mark_planned_stop", lambda: observed.append("mark"))
++    monkeypatch.setattr(gw, "_run_systemctl", lambda argv, **_kwargs: observed.append(argv[0]))
++    gw.systemd_stop(system=True)
++    assert observed == ["mark", "stop"]
++
++
++def test_scoped_cli_returns_run_result_only_via_terminal_helper(monkeypatch):
++    import hermes_startup_watchdog as watchdog
++
++    proof = object()
++    observed = []
++
++    def validate(candidate):
++        assert candidate is proof
++        observed.append("validate")
++
++    async def start_gateway(**kwargs):
++        assert kwargs == {"verbosity": 0, "friday_preclaim": proof}
++        observed.append("run")
++        raise SystemExit(75)
++
++    def terminate(code, *, friday_preclaim):
++        assert friday_preclaim is proof
++        observed.append(code)
++
++    monkeypatch.setattr(watchdog, "_friday_scoped_runtime_claim", validate, raising=False)
++    monkeypatch.setitem(sys.modules, "gateway.run", SimpleNamespace(
++        start_gateway=start_gateway, _exit_after_graceful_shutdown=terminate,
++    ))
++    monkeypatch.setattr(gw, "_guard_official_docker_root_gateway", _unexpected)
++    monkeypatch.setattr(gw, "refresh_systemd_unit_if_needed", _unexpected)
++    monkeypatch.setattr(gw, "_ensure_user_systemd_env", _unexpected)
++    gw.run_gateway(friday_preclaim=proof)
++    assert observed == ["validate", "run", 1]

@@ -1,0 +1,111 @@
+................................F.F..F.                                  [100%]
+=================================== FAILURES ===================================
+_ test_payload_assembly_final_named_identity_must_match_held_objects[receipt] __
+
+payload_inputs = ({'schema': 'friday.product.payload-assembly-input.v1', 'release': {'release_id': 'fixture-payload-r01', 'allocation':...-IMPLEMENTATION-20261204-C1/.pytest-tmp-re-review-focused-r1/test_payload_assembly_final_na1/payload-fixture/staging'))
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x78db8aa42030>
+target = 'receipt'
+
+    @pytest.mark.parametrize('target', ('payload', 'receipt'))
+    def test_payload_assembly_final_named_identity_must_match_held_objects(payload_inputs, monkeypatch, target):
+        descriptor, output, staging = payload_inputs
+        release_id = descriptor['release']['release_id']
+        receipt_name = release_id + '.build-payload-receipt.json'
+        if target == 'payload':
+            original = release.open_dir_at
+            replaced = []
+    
+            def replace_named_payload(parent, name):
+                if name == release_id and not replaced:
+                    os.rename(output / release_id, output / 'moved-original-payload')
+                    _mkdir(output / release_id)
+                    replaced.append(True)
+                return original(parent, name)
+    
+            monkeypatch.setattr(release, 'open_dir_at', replace_named_payload)
+        else:
+            original = release.open_file_at
+            opens = []
+    
+            def replace_named_receipt(parent, name):
+                if name == receipt_name:
+                    opens.append(name)
+                    if len(opens) == 2:
+                        replacement = _write(output / 'same-bytes-replacement', (output / receipt_name).read_bytes())
+                        os.replace(replacement, output / receipt_name)
+                return original(parent, name)
+    
+            monkeypatch.setattr(release, 'open_file_at', replace_named_receipt)
+>       with pytest.raises(release.ReleaseError, match='payload_final_identity'):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ReleaseError
+
+tests/test_friday_release.py:1954: Failed
+____ test_payload_assembly_validates_complete_receipt_size_before_placement ____
+
+payload_inputs = ({'schema': 'friday.product.payload-assembly-input.v1', 'release': {'release_id': 'fixture-payload-r01', 'allocation':...-IMPLEMENTATION-20261204-C1/.pytest-tmp-re-review-focused-r1/test_payload_assembly_validate0/payload-fixture/staging'))
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x78db8aa96b50>
+
+    def test_payload_assembly_validates_complete_receipt_size_before_placement(payload_inputs, monkeypatch):
+        descriptor, output, staging = payload_inputs
+        original = release.encoded
+        renames = []
+    
+        def oversized_receipt(value):
+            if type(value) is dict and value.get('schema') == release._PAYLOAD_RECEIPT_SCHEMA:
+                return b'x' * (release.MAX_JSON + 1)
+            return original(value)
+    
+        monkeypatch.setattr(release, 'encoded', oversized_receipt)
+        monkeypatch.setattr(release, 'rename_new', lambda *args: renames.append(args))
+        with pytest.raises(release.ReleaseError, match='payload_receipt_size'):
+>           release.assemble_payload(descriptor, output, staging)
+
+tests/test_friday_release.py:1994: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+scripts/friday_release.py:915: in assemble_payload
+    write_once(parent, name, raws[role], mode=pins[role]["mode"], deadline=deadline)
+scripts/friday_release.py:379: in write_once
+    post = _named(parent_fd, name)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+parent_fd = 22, name = 'native-receipt.json'
+
+    def _named(parent_fd, name):
+>       return os.stat(_member(name), dir_fd=parent_fd, follow_symlinks=False)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       FileNotFoundError: [Errno 2] No such file or directory: 'native-receipt.json'
+
+scripts/friday_release.py:191: FileNotFoundError
+__ test_payload_assembly_deadline_after_publication_preserves_partial_effect ___
+
+payload_inputs = ({'schema': 'friday.product.payload-assembly-input.v1', 'release': {'release_id': 'fixture-payload-r01', 'allocation':...-IMPLEMENTATION-20261204-C1/.pytest-tmp-re-review-focused-r1/test_payload_assembly_deadline2/payload-fixture/staging'))
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x78db8aa351d0>
+
+    def test_payload_assembly_deadline_after_publication_preserves_partial_effect(payload_inputs, monkeypatch):
+        descriptor, output, staging = payload_inputs
+        clock = [100.0]
+        monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        original = release.rename_new
+    
+        def expire_after_rename(*args):
+            result = original(*args)
+            clock[0] = 106.0
+            return result
+    
+        monkeypatch.setattr(release, 'rename_new', expire_after_rename)
+        release_id = descriptor['release']['release_id']
+        with pytest.raises(release.ReleaseError, match='file_deadline'):
+            release.assemble_payload(descriptor, output, staging, deadline=105.0)
+>       assert (output / release_id).is_dir() and list(staging.iterdir()) == []
+E       AssertionError: assert (False)
+E        +  where False = is_dir()
+E        +    where is_dir = (PosixPath('/home/jericho/.cache/friday-payload-assembler/KIMI-PAYLOAD-ASSEMBLER-OFFLINE-IMPLEMENTATION-20261204-C1/.pytest-tmp-re-review-focused-r1/test_payload_assembly_deadline2/payload-fixture/output') / 'fixture-payload-r01').is_dir
+
+tests/test_friday_release.py:2049: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_friday_release.py::test_payload_assembly_final_named_identity_must_match_held_objects[receipt]
+FAILED tests/test_friday_release.py::test_payload_assembly_validates_complete_receipt_size_before_placement
+FAILED tests/test_friday_release.py::test_payload_assembly_deadline_after_publication_preserves_partial_effect
+3 failed, 36 passed, 88 deselected in 1.96s

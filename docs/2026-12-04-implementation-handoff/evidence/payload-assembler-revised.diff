@@ -1,0 +1,959 @@
+--- a/scripts/friday_release.py
++++ b/scripts/friday_release.py
+@@ -14,6 +14,7 @@
+ import os
+ import re
+ import stat
++import sys
+ import time
+ import uuid
+ from collections import namedtuple
+@@ -684,6 +685,391 @@
+         os.close(fd)
+ 
+ 
++_PAYLOAD_INPUT_SCHEMA = "friday.product.payload-assembly-input.v1"
++_PAYLOAD_RECEIPT_SCHEMA = "friday.product.build-payload-receipt.v1"
++_PAYLOAD_TREE_DOMAIN = "friday.product.release-payload-tree.v1"
++_PAYLOAD_INPUT_TREE_DOMAIN = "friday.product.payload-input-tree.v1"
++_PAYLOAD_OUTPUT_TREE_DOMAIN = "friday.product.payload-output-tree.v1"
++
++
++def _payload_path(value):
++    _require(type(value) is str and 0 < len(value) <= 4096 and "\x00" not in value,
++             "payload_path")
++    path = Path(value)
++    _require(path.is_absolute() and path != Path("/") and str(path) == value
++             and ".." not in path.parts, "payload_path")
++    return path
++
++
++def _payload_entries(rows):
++    entries = []
++    for path in sorted(rows):
++        row = rows[path]
++        entry = {"path": path, "kind": row["kind"], "mode": row["mode"]}
++        if row["kind"] == "file":
++            entry.update(size=row["size"], sha256=row["sha256"])
++        entries.append(entry)
++    return entries
++
++
++def _payload_inventory_sha256(rows, domain):
++    return sha(encoded({"domain": domain, "entries": _payload_entries(rows)}))
++
++
++def _payload_read_file(value, deadline):
++    _closed(value, ("path", "sha256", "mode", "size"), "payload_file_pin")
++    path = _payload_path(value["path"])
++    mode, size = value["mode"], value["size"]
++    _require(type(mode) is int and mode & 0o400 and not mode & ~0o755
++             and type(size) is int and 0 < size <= MAX_JSON
++             and sha_valid(value["sha256"]), "payload_file_pin")
++    parent = dirfd(path.parent)
++    try:
++        before = _named(parent, path.name)
++        raw = read_at(parent, path.name, deadline=deadline)
++        after = _named(parent, path.name)
++        _require(_version(before) == _version(after), "object_changed")
++        _require(stat.S_IMODE(before.st_mode) == mode and len(raw) == size
++                 and sha(raw) == value["sha256"], "payload_input_mismatch")
++        return raw
++    finally:
++        os.close(parent)
++
++
++def _payload_open_tree(value, deadline):
++    _closed(value, ("path", "mode", "inventory_sha256"), "payload_tree_pin")
++    path = _payload_path(value["path"])
++    mode = value["mode"]
++    _require(type(mode) is int and mode & 0o500 == 0o500 and not mode & ~0o755
++             and sha_valid(value["inventory_sha256"]), "payload_tree_pin")
++    parent = dirfd(path.parent)
++    try:
++        fd = open_dir_at(parent, path.name)
++    except BaseException:
++        os.close(parent)
++        raise
++    try:
++        before = _named(parent, path.name)
++        rows = inventory(fd, deadline=deadline)
++        _same_named(parent, path.name, fd, before)
++        _require(stat.S_IMODE(before.st_mode) == mode
++                 and _payload_inventory_sha256(rows, _PAYLOAD_INPUT_TREE_DOMAIN)
++                 == value["inventory_sha256"], "payload_input_mismatch")
++        return parent, fd, path, before, rows
++    except BaseException:
++        os.close(fd)
++        os.close(parent)
++        raise
++
++
++def _payload_assembler_path_observation(deadline):
++    path = _payload_path(__file__)
++    parent = dirfd(path.parent)
++    try:
++        return str(path), sha(read_at(parent, path.name, deadline=deadline))
++    finally:
++        os.close(parent)
++
++
++def assemble_payload(descriptor, output_root, staging_root, *, deadline=None):
++    """Assemble one unreviewed v1 payload from exact, caller-supplied inputs."""
++    if deadline is None:
++        deadline = time.monotonic() + 120.0
++    _deadline(deadline)
++    spec = strict(encoded(descriptor))
++    _closed(spec, ("schema", "release", "source", "native", "plugin", "members"),
++            "payload_descriptor")
++    _require(spec["schema"] == _PAYLOAD_INPUT_SCHEMA, "payload_descriptor")
++    release = spec["release"]
++    _closed(release, ("release_id", "allocation"), "payload_identity")
++    release_id = release["release_id"]
++    _require(release_id_valid(release_id), "payload_identity")
++    allocation = release["allocation"]
++    _closed(allocation, ("kind", "product", "release_id", "allocator"), "payload_identity")
++    _require(allocation["kind"] == ALLOCATION_KIND and allocation["product"] == PRODUCT
++             and allocation["release_id"] == release_id
++             and release_id_valid(allocation["allocator"]), "payload_identity")
++    source = spec["source"]
++    _closed(source, ("commit", "tree", "variant"), "payload_identity")
++    _require(type(source["commit"]) is str and type(source["tree"]) is str
++             and len(source["commit"]) == len(source["tree"])
++             and _GIT.fullmatch(source["commit"]) and _GIT.fullmatch(source["tree"])
++             and release_id_valid(source["variant"]), "payload_identity")
++    native = spec["native"]
++    _closed(native, ("tree", "parent_receipt", "candidate_receipt"), "payload_descriptor")
++    members = spec["members"]
++    _closed(members, ("project", "runtime_lock", "stamp", "source_receipt", "data_format"),
++            "payload_descriptor")
++
++    output_path = _payload_path(os.fspath(output_root))
++    staging_path = _payload_path(os.fspath(staging_root))
++    with contextlib.ExitStack() as stack:
++        output_fd = dirfd(output_path)
++        stack.callback(os.close, output_fd)
++        staging_fd = dirfd(staging_path)
++        stack.callback(os.close, staging_fd)
++        _require(not _children(output_fd, 2), "output_not_empty")
++        _require(not _children(staging_fd, 1), "stage_not_empty")
++        disjoint_dirs(output_fd, staging_fd)
++        _same_mount(output_fd, staging_fd)
++
++        native_parent, native_fd, native_path, native_before, native_rows = _payload_open_tree(
++            native["tree"], deadline)
++        stack.callback(os.close, native_parent)
++        stack.callback(os.close, native_fd)
++        plugin_parent, plugin_fd, plugin_path, plugin_before, plugin_rows = _payload_open_tree(
++            spec["plugin"], deadline)
++        stack.callback(os.close, plugin_parent)
++        stack.callback(os.close, plugin_fd)
++        for first, second in ((native_fd, output_fd), (native_fd, staging_fd),
++                              (plugin_fd, output_fd), (plugin_fd, staging_fd),
++                              (native_fd, plugin_fd)):
++            disjoint_dirs(first, second)
++        _require(native_rows.get("install-stamp.json", {}).get("kind") == "file",
++                 "payload_missing_stamp")
++
++        pins = {
++            "native_parent_receipt": native["parent_receipt"],
++            "native_receipt": native["candidate_receipt"],
++            "project": members["project"],
++            "runtime_lock": members["runtime_lock"],
++            "stamp": members["stamp"],
++            "source_receipt": members["source_receipt"],
++            "data_format": members["data_format"],
++        }
++        raws = {role: _payload_read_file(pin, deadline) for role, pin in pins.items()}
++        stamp_row = {"kind": "file", "mode": pins["stamp"]["mode"],
++                     "size": pins["stamp"]["size"], "sha256": pins["stamp"]["sha256"]}
++        _require(native_rows["install-stamp.json"] == stamp_row
++                 and read_at(native_fd, "install-stamp.json", deadline=deadline) == raws["stamp"],
++                 "payload_input_mismatch")
++        assembler_path, assembler_sha = _payload_assembler_path_observation(deadline)
++
++        native_mode = stat.S_IMODE(native_before.st_mode)
++        plugin_mode = stat.S_IMODE(plugin_before.st_mode)
++        expected = {
++            "hermes-agent": {"kind": "dir", "mode": native_mode},
++            "plugins": {"kind": "dir", "mode": 0o700},
++            "plugins/friday_rework": {"kind": "dir", "mode": plugin_mode},
++            "metadata": {"kind": "dir", "mode": 0o700},
++        }
++        for path, row in native_rows.items():
++            expected["hermes-agent/" + path] = row
++        for path, row in plugin_rows.items():
++            expected["plugins/friday_rework/" + path] = row
++        output_files = {
++            "native_receipt": "metadata/native-receipt.json",
++            "project": "metadata/project.json",
++            "runtime_lock": "metadata/runtime-lock.json",
++            "data_format": "metadata/data-format.json",
++            "source_receipt": "hermes-agent.source.json",
++        }
++        for role, path in output_files.items():
++            pin = pins[role]
++            expected[path] = {"kind": "file", "mode": pin["mode"],
++                              "size": pin["size"], "sha256": pin["sha256"]}
++
++        stage_name = ".payload-" + release_id
++        _deadline(deadline)
++        os.mkdir(stage_name, 0o700, dir_fd=staging_fd)
++        os.fsync(staging_fd)
++        stage_fd = open_dir_at(staging_fd, stage_name)
++        stack.callback(os.close, stage_fd)
++
++        _deadline(deadline)
++        os.mkdir("hermes-agent", 0o700, dir_fd=stage_fd)
++        native_dst = open_dir_at(stage_fd, "hermes-agent")
++        stack.callback(os.close, native_dst)
++        _require(copy_tree(native_fd, native_dst, deadline=deadline) == native_rows,
++                 "payload_input_changed")
++        _deadline(deadline)
++        os.fchmod(native_dst, native_mode)
++        os.fsync(native_dst)
++        _same_named(native_parent, native_path.name, native_fd, native_before)
++
++        _deadline(deadline)
++        os.mkdir("plugins", 0o700, dir_fd=stage_fd)
++        plugins_fd = open_dir_at(stage_fd, "plugins")
++        stack.callback(os.close, plugins_fd)
++        _deadline(deadline)
++        os.mkdir("friday_rework", 0o700, dir_fd=plugins_fd)
++        plugin_dst = open_dir_at(plugins_fd, "friday_rework")
++        stack.callback(os.close, plugin_dst)
++        _require(copy_tree(plugin_fd, plugin_dst, deadline=deadline) == plugin_rows,
++                 "payload_input_changed")
++        _deadline(deadline)
++        os.fchmod(plugin_dst, plugin_mode)
++        os.fsync(plugin_dst)
++        os.fsync(plugins_fd)
++        _same_named(plugin_parent, plugin_path.name, plugin_fd, plugin_before)
++
++        _deadline(deadline)
++        os.mkdir("metadata", 0o700, dir_fd=stage_fd)
++        metadata_fd = open_dir_at(stage_fd, "metadata")
++        stack.callback(os.close, metadata_fd)
++        for role, path in output_files.items():
++            if path.startswith("metadata/"):
++                parent, name = metadata_fd, path.split("/", 1)[1]
++            else:
++                parent, name = stage_fd, path
++            write_once(parent, name, raws[role], mode=pins[role]["mode"], deadline=deadline)
++        os.fsync(stage_fd)
++        payload_rows = inventory(stage_fd, deadline=deadline)
++        _require(payload_rows == expected, "payload_roster")
++        payload_entries = _payload_entries(payload_rows)
++        payload_sha = _payload_inventory_sha256(payload_rows, _PAYLOAD_TREE_DOMAIN)
++
++        provenance = {
++            "source_commit": source["commit"], "source_tree": source["tree"],
++            "variant": source["variant"],
++            "native_receipt_sha256": pins["native_receipt"]["sha256"],
++            "project_sha256": pins["project"]["sha256"],
++            "runtime_lock_sha256": pins["runtime_lock"]["sha256"],
++            "stamp_sha256": pins["stamp"]["sha256"],
++            "source_receipt_sha256": pins["source_receipt"]["sha256"],
++            "declaration_sha256": pins["data_format"]["sha256"],
++            "compatibility_sha256": None,
++        }
++        manifest = {
++            "kind": MANIFEST_KIND, "product": PRODUCT, "release_id": release_id,
++            "allocation_sha256": sha(encoded(allocation)), "provenance": provenance,
++            "managed_plugins": ["friday_rework"], "entries": payload_entries,
++        }
++        _manifest_rows(manifest)
++        manifest_raw = encoded(manifest)
++        manifest_sha = sha(manifest_raw)
++        admission = {
++            "kind": ADMISSION_KIND, "product": PRODUCT, "release_id": release_id,
++            "manifest_sha256": manifest_sha, "allocation": allocation,
++            "provenance_sha256": sha(encoded(provenance)),
++        }
++        admission_raw = encoded(admission)
++        admission_sha = sha(admission_raw)
++        write_once(stage_fd, MANIFEST_FILE, manifest_raw, deadline=deadline)
++        write_once(stage_fd, ADMISSION_FILE, admission_raw, deadline=deadline)
++        full_expected = dict(payload_rows)
++        full_expected[MANIFEST_FILE] = {"kind": "file", "mode": 0o600,
++                                       "size": len(manifest_raw), "sha256": manifest_sha}
++        full_expected[ADMISSION_FILE] = {"kind": "file", "mode": 0o600,
++                                        "size": len(admission_raw), "sha256": admission_sha}
++        _require(inventory(stage_fd, deadline=deadline) == full_expected, "payload_roster")
++        _require(_verify_fd(stage_fd, release_id, manifest_sha, admission_sha,
++                            deadline=deadline) == manifest, "payload_readback")
++        _require(inventory(stage_fd, deadline=deadline) == full_expected,
++                 "payload_late_write")
++
++        final_path = str(output_path / release_id)
++        receipt_name = release_id + ".build-payload-receipt.json"
++        receipt = {
++            "schema": _PAYLOAD_RECEIPT_SCHEMA,
++            "status": "ASSEMBLED_UNREVIEWED",
++            "input": spec,
++            "input_sha256": sha(encoded(spec)),
++            "assembler": {
++                "path": assembler_path,
++                "current_path_sha256": assembler_sha,
++                "identity_scope": "CURRENT_PATH_OBSERVATION_NOT_EXACT_LOADED_BYTES",
++            },
++            "runtime": {"python_version": sys.version},
++            "stages": ["inputs_verified", "native_copied", "plugin_copied",
++                       "members_written", "payload_digest_computed", "envelopes_written",
++                       "staging_verified", "payload_published", "published_payload_verified"],
++            "release_payload_tree_sha256": payload_sha,
++            "manifest_sha256": manifest_sha,
++            "admission_sha256": admission_sha,
++            "output": {
++                "path": final_path,
++                "inventory_sha256": _payload_inventory_sha256(full_expected, _PAYLOAD_OUTPUT_TREE_DOMAIN),
++                "entries": _payload_entries(full_expected),
++            },
++            "readback": {"manifest": True, "admission": True,
++                         "staging_payload": True, "published_payload": True},
++            "success": True,
++            "candidate_only": True,
++            "independent_review_required": True,
++        }
++        receipt_raw = encoded(receipt)
++        _require(0 < len(receipt_raw) <= MAX_JSON, "payload_receipt_size")
++
++        _deadline(deadline)
++        _pin_directory(output_path, output_fd)
++        _pin_directory(staging_path, staging_fd)
++        _require(not _children(output_fd, 2), "output_not_empty")
++        _require(_children(staging_fd, 2) == [stage_name], "payload_publish_preimage")
++        stage_before = os.fstat(stage_fd)
++        _same_named(staging_fd, stage_name, stage_fd, stage_before)
++        _deadline(deadline)
++        rename_new(staging_fd, stage_name, output_fd, release_id)
++        _deadline(deadline)
++        os.fsync(staging_fd)
++        os.fsync(output_fd)
++        os.fsync(stage_fd)
++        _require(_identity(_named(output_fd, release_id)) == _identity(stage_before),
++                 "payload_publish_readback")
++        _require(_verify_fd(stage_fd, release_id, manifest_sha, admission_sha,
++                            deadline=deadline) == manifest, "payload_publish_readback")
++        final_rows = inventory(stage_fd, deadline=deadline)
++        _require(final_rows == full_expected and not _children(staging_fd, 1)
++                 and _children(output_fd, 1) == [release_id], "payload_publish_readback")
++
++        write_once(output_fd, receipt_name, receipt_raw, deadline=deadline)
++        _deadline(deadline)
++        receipt_fd = open_file_at(output_fd, receipt_name)
++        stack.callback(os.close, receipt_fd)
++        receipt_before = os.fstat(receipt_fd)
++        _, receipt_readback = _stream(receipt_fd, limit=MAX_JSON, collect=True, deadline=deadline)
++        _same_named(output_fd, receipt_name, receipt_fd, receipt_before)
++        _require(receipt_readback == receipt_raw, "payload_receipt_readback")
++
++        named_output_fd = dirfd(output_path)
++        stack.callback(os.close, named_output_fd)
++        named_staging_fd = dirfd(staging_path)
++        stack.callback(os.close, named_staging_fd)
++        _require(_identity(os.fstat(named_output_fd)) == _identity(os.fstat(output_fd))
++                 and _identity(os.fstat(named_staging_fd)) == _identity(os.fstat(staging_fd)),
++                 "payload_final_identity")
++        _same_mount(named_output_fd, output_fd)
++        _same_mount(named_staging_fd, staging_fd)
++
++        named_payload_fd = open_dir_at(named_output_fd, release_id)
++        stack.callback(os.close, named_payload_fd)
++        _require(_identity(os.fstat(named_payload_fd)) == _identity(os.fstat(stage_fd)),
++                 "payload_final_identity")
++        _same_mount(named_payload_fd, stage_fd)
++        named_payload_before = os.fstat(named_payload_fd)
++        _require(_verify_fd(named_payload_fd, release_id, manifest_sha, admission_sha,
++                            deadline=deadline) == manifest, "payload_final_readback")
++        _same_named(named_output_fd, release_id, named_payload_fd, named_payload_before)
++
++        named_receipt_fd = open_file_at(named_output_fd, receipt_name)
++        stack.callback(os.close, named_receipt_fd)
++        _require(_identity(os.fstat(named_receipt_fd)) == _identity(os.fstat(receipt_fd)),
++                 "payload_final_identity")
++        _same_mount(named_receipt_fd, receipt_fd)
++        named_receipt_before = os.fstat(named_receipt_fd)
++        _, named_receipt_readback = _stream(named_receipt_fd, limit=MAX_JSON,
++                                            collect=True, deadline=deadline)
++        _same_named(named_output_fd, receipt_name, named_receipt_fd, named_receipt_before)
++        _require(named_receipt_readback == receipt_raw, "payload_final_readback")
++
++        _pin_directory(output_path, named_output_fd)
++        _pin_directory(staging_path, named_staging_fd)
++        _pin_directory(_payload_path(final_path), named_payload_fd)
++        expected_output = sorted([release_id, receipt_name])
++        _require(_children(named_output_fd, 3) == expected_output
++                 and not _children(named_staging_fd, 1), "payload_final_roster")
++        _deadline(deadline)
++        return {
++            "release_id": release_id,
++            "manifest_sha256": manifest_sha,
++            "admission_sha256": admission_sha,
++            "release_payload_tree_sha256": payload_sha,
++            "payload_path": final_path,
++            "receipt_path": str(output_path / receipt_name),
++            "receipt_sha256": sha(named_receipt_readback),
++        }
++
++
+ def add_artifact(input_parent_fd, name, store_fd, release_id, manifest_sha, admission_sha,
+                  auth, *, deadline=None):
+     """Synthetic custody only. An unrecognized stage is held, never replayed."""
+--- a/tests/test_friday_release.py
++++ b/tests/test_friday_release.py
+@@ -1540,3 +1540,554 @@
+     monkeypatch.setattr(release, '_J_AGG_LIMIT', per_record)
+     assert release.status_paths(home, store, journal, op)['state'] == 'HOLD_UNKNOWN'
+     assert _tree(home.parent.parent) == before
++
++
++def _payload_file_pin(path):
++    raw = path.read_bytes()
++    return {'path': str(path), 'sha256': _sha(raw), 'mode': stat.S_IMODE(path.stat().st_mode),
++            'size': len(raw)}
++
++
++def _payload_tree_pin(path):
++    entries = []
++    for member in sorted(path.rglob('*')):
++        mode = stat.S_IMODE(member.stat().st_mode)
++        row = {'path': member.relative_to(path).as_posix(), 'mode': mode}
++        if member.is_dir():
++            row['kind'] = 'dir'
++        else:
++            raw = member.read_bytes()
++            row.update(kind='file', size=len(raw), sha256=_sha(raw))
++        entries.append(row)
++    entries.sort(key=lambda row: row['path'])
++    wire = json.dumps({'domain': 'friday.product.payload-input-tree.v1', 'entries': entries},
++                      sort_keys=True, ensure_ascii=True, separators=(',', ':'), allow_nan=False).encode('ascii')
++    return {'path': str(path), 'mode': stat.S_IMODE(path.stat().st_mode),
++            'inventory_sha256': _sha(wire)}
++
++
++def test_payload_assembly_input_tree_fixed_wire_vector():
++    rows = {
++        'empty': {'kind': 'dir', 'mode': 0o700},
++        'z.txt': {'kind': 'file', 'mode': 0o600, 'size': 3, 'sha256': _sha(b'abc')},
++    }
++    wire = (b'{"domain":"friday.product.payload-input-tree.v1","entries":['
++            b'{"kind":"dir","mode":448,"path":"empty"},'
++            b'{"kind":"file","mode":384,"path":"z.txt",'
++            b'"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":3}]}')
++    assert len(wire) == 229
++    assert _sha(wire) == '2414cb40ed5609874ce3c9b46be90178449d17669230d5160b4d7f079d07f268'
++    assert release.encoded({'domain': 'friday.product.payload-input-tree.v1',
++                            'entries': release._payload_entries(rows)}) == wire
++    assert release._payload_inventory_sha256(rows, release._PAYLOAD_INPUT_TREE_DOMAIN) == _sha(wire)
++
++
++@pytest.fixture
++def payload_inputs(tmp_path):
++    root = _mkdir(tmp_path / 'payload-fixture')
++    inputs = _mkdir(root / 'inputs')
++    native = _mkdir(inputs / 'native')
++    _mkdir(native / 'empty-fixture-dir')
++    _write(native / 'native.txt', b'fixture native bytes')
++    _write_json(native / 'install-stamp.json', {
++        'fixture': 'actual-build-time-stamp', 'identity': 'fixture-native-candidate'})
++    plugin = _mkdir(inputs / 'plugin')
++    _write(plugin / 'plugin.txt', b'fixture plugin bytes')
++    _write_json(plugin / 'plugin.json', {'fixture': 'accepted-plugin-input'})
++    parent_receipt = _write_json(inputs / 'native-parent.json', {
++        'fixture': 'native-parent-receipt', 'identity': 'fixture-native-parent'})
++    candidate_receipt = _write_json(inputs / 'native-candidate.json', {
++        'fixture': 'native-candidate-receipt', 'identity': 'fixture-native-candidate'})
++    project = _write_json(inputs / 'project.json', {
++        'fixture': 'accepted-project-map', 'plugin.txt': _sha(b'fixture plugin bytes')})
++    runtime_lock = _write_json(inputs / 'runtime-lock.json', {
++        'fixture': 'issued-runtime-lock', 'runtime': 'fixture-runtime'})
++    source_receipt = _write_json(inputs / 'source.json', {
++        'fixture': 'issued-source-receipt', 'status': 'SOURCE_COMPOSED_NOT_RUNTIME_ACCEPTED'})
++    data_format = _write_json(inputs / 'data-format.json', {
++        'fixture': 'issued-data-format', 'generation': 'fixture-generation'})
++    release_id = 'fixture-payload-r01'
++    descriptor = {
++        'schema': 'friday.product.payload-assembly-input.v1',
++        'release': {
++            'release_id': release_id,
++            'allocation': {
++                'kind': 'friday.product.release-allocation.v1', 'product': 'friday',
++                'release_id': release_id, 'allocator': 'pytest-fixture-allocator'},
++        },
++        'source': {
++            'commit': hashlib.sha1(b'fixture payload source commit').hexdigest(),
++            'tree': hashlib.sha1(b'fixture payload source tree').hexdigest(),
++            'variant': 'fixture-source424-input',
++        },
++        'native': {
++            'tree': _payload_tree_pin(native),
++            'parent_receipt': _payload_file_pin(parent_receipt),
++            'candidate_receipt': _payload_file_pin(candidate_receipt),
++        },
++        'plugin': _payload_tree_pin(plugin),
++        'members': {
++            'project': _payload_file_pin(project),
++            'runtime_lock': _payload_file_pin(runtime_lock),
++            'stamp': _payload_file_pin(native / 'install-stamp.json'),
++            'source_receipt': _payload_file_pin(source_receipt),
++            'data_format': _payload_file_pin(data_format),
++        },
++    }
++    return descriptor, _mkdir(root / 'output'), _mkdir(root / 'staging')
++
++
++def _payload_full_inventory(payload):
++    entries = _inventory(payload)
++    for name in ('MANIFEST.json', 'ADMISSION.json'):
++        raw = (payload / name).read_bytes()
++        entries.append({'path': name, 'kind': 'file', 'mode': stat.S_IMODE((payload / name).stat().st_mode),
++                        'size': len(raw), 'sha256': _sha(raw)})
++    return sorted(entries, key=lambda row: row['path'])
++
++
++def test_payload_assembly_exact_output_manifest_receipt_and_no_authority(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    result = release.assemble_payload(descriptor, output, staging)
++    payload = Path(result['payload_path'])
++    release_id = descriptor['release']['release_id']
++    assert payload == output / release_id
++    assert Path(result['receipt_path']) == output / f'{release_id}.build-payload-receipt.json'
++    assert Path(result['receipt_path']).parent == output and payload not in Path(result['receipt_path']).parents
++    assert list(staging.iterdir()) == []
++    assert not (payload / 'metadata/compatibility.json').exists()
++    assert not (payload / 'project.json').exists()
++    assert not (payload / 'runtime-lock.json').exists()
++    assert not (payload / 'data-format.json').exists()
++
++    expected_paths = {
++        'hermes-agent', 'hermes-agent/empty-fixture-dir', 'hermes-agent/native.txt',
++        'hermes-agent/install-stamp.json', 'hermes-agent.source.json',
++        'plugins', 'plugins/friday_rework', 'plugins/friday_rework/plugin.txt',
++        'plugins/friday_rework/plugin.json', 'metadata', 'metadata/native-receipt.json',
++        'metadata/project.json', 'metadata/runtime-lock.json', 'metadata/data-format.json',
++    }
++    assert {row['path'] for row in _inventory(payload)} == expected_paths
++    native = Path(descriptor['native']['tree']['path'])
++    plugin = Path(descriptor['plugin']['path'])
++    for source, prefix in ((native, 'hermes-agent'), (plugin, 'plugins/friday_rework')):
++        for member in source.rglob('*'):
++            target = payload / prefix / member.relative_to(source)
++            assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(member.stat().st_mode)
++            if member.is_file():
++                assert target.read_bytes() == member.read_bytes()
++    for role, relative in (('project', 'metadata/project.json'),
++                           ('runtime_lock', 'metadata/runtime-lock.json'),
++                           ('data_format', 'metadata/data-format.json'),
++                           ('source_receipt', 'hermes-agent.source.json')):
++        output_member = payload / relative
++        assert output_member.read_bytes() == Path(descriptor['members'][role]['path']).read_bytes()
++        assert stat.S_IMODE(output_member.stat().st_mode) == descriptor['members'][role]['mode']
++    native_receipt = payload / 'metadata/native-receipt.json'
++    assert native_receipt.read_bytes() == Path(descriptor['native']['candidate_receipt']['path']).read_bytes()
++    assert stat.S_IMODE(native_receipt.stat().st_mode) == descriptor['native']['candidate_receipt']['mode']
++
++    manifest_raw = (payload / 'MANIFEST.json').read_bytes()
++    admission_raw = (payload / 'ADMISSION.json').read_bytes()
++    manifest = json.loads(manifest_raw)
++    assert result['manifest_sha256'] == _sha(manifest_raw)
++    assert result['admission_sha256'] == _sha(admission_raw)
++    assert manifest['managed_plugins'] == ['friday_rework']
++    assert manifest['provenance']['compatibility_sha256'] is None
++    assert manifest['provenance']['declaration_sha256'] == descriptor['members']['data_format']['sha256']
++    assert manifest['entries'] == _inventory(payload)
++    output_fd = release.dirfd(output)
++    try:
++        assert release.verify_artifact(output_fd, release_id, release_id, result['manifest_sha256'],
++                                       result['admission_sha256']) == manifest
++    finally:
++        os.close(output_fd)
++
++    payload_domain = {'domain': 'friday.product.release-payload-tree.v1', 'entries': _inventory(payload)}
++    payload_wire = json.dumps(payload_domain, sort_keys=True, ensure_ascii=True,
++                              separators=(',', ':'), allow_nan=False).encode('ascii')
++    assert result['release_payload_tree_sha256'] == _sha(payload_wire)
++    assert result['release_payload_tree_sha256'] not in (result['manifest_sha256'], result['admission_sha256'])
++    receipt_raw = Path(result['receipt_path']).read_bytes()
++    receipt = json.loads(receipt_raw)
++    assert result['receipt_sha256'] == _sha(receipt_raw)
++    assert set(receipt) == {
++        'schema', 'status', 'input', 'input_sha256', 'assembler', 'runtime', 'stages',
++        'release_payload_tree_sha256', 'manifest_sha256', 'admission_sha256', 'output',
++        'readback', 'success', 'candidate_only', 'independent_review_required'}
++    assert receipt['schema'] == 'friday.product.build-payload-receipt.v1'
++    assert receipt['status'] == 'ASSEMBLED_UNREVIEWED'
++    assert receipt['input'] == descriptor
++    assert receipt['input_sha256'] == _sha(release.encoded(descriptor))
++    assert receipt['assembler'] == {
++        'path': str(Path(release.__file__)),
++        'current_path_sha256': _sha(Path(release.__file__).read_bytes()),
++        'identity_scope': 'CURRENT_PATH_OBSERVATION_NOT_EXACT_LOADED_BYTES'}
++    assert receipt['runtime'] == {'python_version': sys.version}
++    assert receipt['stages'] == [
++        'inputs_verified', 'native_copied', 'plugin_copied', 'members_written',
++        'payload_digest_computed', 'envelopes_written', 'staging_verified',
++        'payload_published', 'published_payload_verified']
++    assert receipt['release_payload_tree_sha256'] == result['release_payload_tree_sha256']
++    assert receipt['manifest_sha256'] == result['manifest_sha256']
++    assert receipt['admission_sha256'] == result['admission_sha256']
++    full_entries = _payload_full_inventory(payload)
++    assert receipt['output'] == {
++        'path': str(payload), 'entries': full_entries,
++        'inventory_sha256': _sha(release.encoded({
++            'domain': 'friday.product.payload-output-tree.v1', 'entries': full_entries}))}
++    assert receipt['readback'] == {'manifest': True, 'admission': True,
++                                   'staging_payload': True, 'published_payload': True}
++    assert receipt['success'] is True and receipt['candidate_only'] is True
++    assert receipt['independent_review_required'] is True
++    assert not {'grant', 'grants', 'authority', 'installed', 'launcher_ready', 'pm_ready'} & receipt.keys()
++
++
++def test_payload_assembly_is_deterministic_with_distinct_envelopes_and_never_replaces_roots(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    first = release.assemble_payload(descriptor, output, staging)
++    second_descriptor = copy.deepcopy(descriptor)
++    second_descriptor['release']['release_id'] = 'fixture-payload-r02'
++    second_descriptor['release']['allocation'].update(
++        release_id='fixture-payload-r02', allocator='pytest-fixture-allocator-two')
++    second_output = _mkdir(output.parent / 'second-output')
++    second_staging = _mkdir(output.parent / 'second-staging')
++    second = release.assemble_payload(second_descriptor, second_output, second_staging)
++    assert first['release_id'] != second['release_id']
++    assert first['release_payload_tree_sha256'] == second['release_payload_tree_sha256']
++    assert first['manifest_sha256'] != second['manifest_sha256']
++    assert first['admission_sha256'] != second['admission_sha256']
++    first_payload = Path(first['payload_path'])
++    second_payload = Path(second['payload_path'])
++    assert _inventory(first_payload) == _inventory(second_payload)
++    assert (first_payload / 'MANIFEST.json').read_bytes() != (second_payload / 'MANIFEST.json').read_bytes()
++    assert (first_payload / 'ADMISSION.json').read_bytes() != (second_payload / 'ADMISSION.json').read_bytes()
++    before = (_tree(second_output), _tree(second_staging))
++    with pytest.raises(release.ReleaseError, match='output_not_empty'):
++        release.assemble_payload(second_descriptor, second_output, second_staging)
++    assert (_tree(second_output), _tree(second_staging)) == before
++
++
++@pytest.mark.parametrize('role', ('native', 'plugin', 'native_parent', 'native_candidate',
++                                  'project', 'runtime_lock', 'stamp', 'source_receipt', 'data_format'))
++def test_payload_assembly_rejects_source_and_input_mismatch(payload_inputs, role):
++    descriptor, output, staging = payload_inputs
++    if role == 'native':
++        victim = Path(descriptor['native']['tree']['path']) / 'native.txt'
++    elif role == 'plugin':
++        victim = Path(descriptor['plugin']['path']) / 'plugin.txt'
++    elif role == 'native_parent':
++        victim = Path(descriptor['native']['parent_receipt']['path'])
++    elif role == 'native_candidate':
++        victim = Path(descriptor['native']['candidate_receipt']['path'])
++    else:
++        victim = Path(descriptor['members'][role]['path'])
++    raw = victim.read_bytes()
++    _write(victim, bytes([raw[0] ^ 1]) + raw[1:])
++    with pytest.raises(release.ReleaseError, match='payload_input_mismatch'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('mutation', ('extra_root', 'missing_member', 'extra_member',
++                                      'missing_candidate', 'allocation_mismatch'))
++def test_payload_assembly_rejects_extra_missing_roles_and_unbound_identity(payload_inputs, mutation):
++    descriptor, output, staging = copy.deepcopy(payload_inputs[0]), payload_inputs[1], payload_inputs[2]
++    if mutation == 'extra_root':
++        descriptor['grant'] = 'fixture-forbidden-grant'
++    elif mutation == 'missing_member':
++        del descriptor['members']['runtime_lock']
++    elif mutation == 'extra_member':
++        descriptor['members']['compatibility'] = copy.deepcopy(descriptor['members']['project'])
++    elif mutation == 'missing_candidate':
++        del descriptor['native']['candidate_receipt']
++    else:
++        descriptor['release']['allocation']['release_id'] = 'fixture-other-release'
++    with pytest.raises(release.ReleaseError):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++def test_payload_assembly_requires_the_actual_native_build_stamp(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    native = Path(descriptor['native']['tree']['path'])
++    (native / 'install-stamp.json').unlink()
++    descriptor['native']['tree'] = _payload_tree_pin(native)
++    with pytest.raises(release.ReleaseError, match='payload_missing_stamp'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize(('role', 'kind'), (('native', 'symlink'), ('native', 'hardlink'),
++                                            ('project', 'symlink'), ('project', 'hardlink')))
++def test_payload_assembly_rejects_symlinks_and_hardlinks(payload_inputs, role, kind):
++    descriptor, output, staging = payload_inputs
++    if role == 'native':
++        victim = Path(descriptor['native']['tree']['path']) / 'native.txt'
++    else:
++        victim = Path(descriptor['members']['project']['path'])
++    outside_trees = Path(descriptor['members']['project']['path']).parent
++    external = _write(outside_trees / f'external-{role}-{kind}.txt', victim.read_bytes())
++    victim.unlink()
++    if kind == 'symlink':
++        victim.symlink_to(external)
++    else:
++        try:
++            os.link(external, victim)
++        except OSError as exc:
++            pytest.skip(f'hardlinks unavailable on this fixture filesystem: {exc.errno}')
++    with pytest.raises(release.ReleaseError, match='unsafe_regular_file'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('role', ('file', 'tree', 'native_member'))
++def test_payload_assembly_rejects_wrong_modes(payload_inputs, role):
++    descriptor, output, staging = payload_inputs
++    if role == 'file':
++        Path(descriptor['members']['project']['path']).chmod(0o640)
++    elif role == 'tree':
++        Path(descriptor['native']['tree']['path']).chmod(0o750)
++    else:
++        (Path(descriptor['native']['tree']['path']) / 'native.txt').chmod(0o640)
++    with pytest.raises(release.ReleaseError, match='payload_input_mismatch'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('overlap', ('same_root', 'native_output'))
++def test_payload_assembly_rejects_overlapping_roots(payload_inputs, overlap):
++    descriptor, output, staging = payload_inputs
++    if overlap == 'same_root':
++        staging = output
++    else:
++        native = Path(descriptor['native']['tree']['path'])
++        output = _mkdir(native / 'payload-output')
++        descriptor['native']['tree'] = _payload_tree_pin(native)
++    with pytest.raises(release.ReleaseError, match='overlapping_roots'):
++        release.assemble_payload(descriptor, output, staging)
++    assert list(output.iterdir()) == []
++
++
++def test_payload_assembly_refuses_late_write_without_cleanup_or_replay(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    original = release._verify_fd
++    injected = []
++
++    def verify_then_inject(*args, **kwargs):
++        verified = original(*args, **kwargs)
++        if not injected:
++            stage = staging / ('.payload-' + descriptor['release']['release_id'])
++            injected.append(_write(stage / 'late-foreign.json', b'late fixture write'))
++        return verified
++
++    monkeypatch.setattr(release, '_verify_fd', verify_then_inject)
++    with pytest.raises(release.ReleaseError, match='payload_late_write'):
++        release.assemble_payload(descriptor, output, staging)
++    assert len(injected) == 1 and injected[0].read_bytes() == b'late fixture write'
++    assert list(output.iterdir()) == []
++    unresolved = _tree(staging)
++    with pytest.raises(release.ReleaseError, match='stage_not_empty'):
++        release.assemble_payload(descriptor, output, staging)
++    assert _tree(staging) == unresolved and list(output.iterdir()) == []
++
++
++def test_payload_assembly_honors_deadline_before_any_write(payload_inputs):
++    descriptor, output, staging = payload_inputs
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=0)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++@pytest.mark.parametrize('root_name', ('output', 'staging'))
++def test_payload_assembly_rechecks_root_rosters_before_publication(payload_inputs, monkeypatch, root_name):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    target = output if root_name == 'output' else staging
++    original = release._pin_directory
++    injected = []
++
++    def pin_then_inject(path, fd):
++        original(path, fd)
++        if Path(path) == target and not injected:
++            injected.append(_write(target / 'foreign-root-drift.json', b'fixture root drift'))
++
++    monkeypatch.setattr(release, '_pin_directory', pin_then_inject)
++    reason = 'output_not_empty' if root_name == 'output' else 'payload_publish_preimage'
++    with pytest.raises(release.ReleaseError, match=reason):
++        release.assemble_payload(descriptor, output, staging)
++    assert len(injected) == 1 and injected[0].read_bytes() == b'fixture root drift'
++    assert not (output / release_id).exists()
++    assert (staging / ('.payload-' + release_id)).is_dir()
++
++
++@pytest.mark.parametrize('target', ('payload', 'receipt'))
++def test_payload_assembly_final_named_identity_must_match_held_objects(payload_inputs, monkeypatch, target):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    receipt_name = release_id + '.build-payload-receipt.json'
++    if target == 'payload':
++        original = release.open_dir_at
++        replaced = []
++
++        def replace_named_payload(parent, name):
++            if name == release_id and not replaced:
++                os.rename(output / release_id, output / 'moved-original-payload')
++                _mkdir(output / release_id)
++                replaced.append(True)
++            return original(parent, name)
++
++        monkeypatch.setattr(release, 'open_dir_at', replace_named_payload)
++    else:
++        original = release.open_file_at
++        opens = []
++
++        def replace_named_receipt(parent, name):
++            if name == receipt_name:
++                opens.append(name)
++                if len(opens) == 3:
++                    replacement = _write(output / 'same-bytes-replacement', (output / receipt_name).read_bytes())
++                    os.replace(replacement, output / receipt_name)
++            return original(parent, name)
++
++        monkeypatch.setattr(release, 'open_file_at', replace_named_receipt)
++    with pytest.raises(release.ReleaseError, match='payload_final_identity'):
++        release.assemble_payload(descriptor, output, staging)
++    assert (output / release_id).exists() and (output / receipt_name).is_file()
++    assert list(staging.iterdir()) == []
++
++
++def test_payload_assembly_final_joint_roster_covers_receipt_readback(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    release_id = descriptor['release']['release_id']
++    receipt = output / (release_id + '.build-payload-receipt.json')
++    original = release._stream
++    injected = []
++
++    def stream_then_inject(fd, *args, **kwargs):
++        result = original(fd, *args, **kwargs)
++        if not injected and receipt.exists() and os.fstat(fd).st_ino == receipt.stat().st_ino:
++            injected.append(_write(output / 'late-output-foreign.json', b'late output root drift'))
++        return result
++
++    monkeypatch.setattr(release, '_stream', stream_then_inject)
++    with pytest.raises(release.ReleaseError, match='payload_final_roster'):
++        release.assemble_payload(descriptor, output, staging)
++    assert len(injected) == 1 and injected[0].read_bytes() == b'late output root drift'
++    assert (output / release_id).is_dir() and receipt.is_file()
++    assert list(staging.iterdir()) == []
++
++
++def test_payload_assembly_validates_complete_receipt_size_before_placement(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    original = release.encoded
++    original_rename = release.rename_new
++    renames = []
++
++    def oversized_receipt(value):
++        if type(value) is dict and value.get('schema') == release._PAYLOAD_RECEIPT_SCHEMA:
++            return b'x' * (release.MAX_JSON + 1)
++        return original(value)
++
++    def track_publication(src_fd, src, dst_fd, dst):
++        if src == '.payload-' + descriptor['release']['release_id'] and dst == descriptor['release']['release_id']:
++            renames.append((src, dst))
++        return original_rename(src_fd, src, dst_fd, dst)
++
++    monkeypatch.setattr(release, 'encoded', oversized_receipt)
++    monkeypatch.setattr(release, 'rename_new', track_publication)
++    with pytest.raises(release.ReleaseError, match='payload_receipt_size'):
++        release.assemble_payload(descriptor, output, staging)
++    assert not renames and list(output.iterdir()) == []
++    assert (staging / ('.payload-' + descriptor['release']['release_id'])).is_dir()
++
++
++def test_payload_assembly_deadline_precedes_first_staging_mutation(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    original = release._payload_assembler_path_observation
++
++    def expire_after_source_observation(deadline):
++        result = original(deadline)
++        clock[0] = 106.0
++        return result
++
++    monkeypatch.setattr(release, '_payload_assembler_path_observation', expire_after_source_observation)
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert list(output.iterdir()) == [] and list(staging.iterdir()) == []
++
++
++def test_payload_assembly_deadline_precedes_publication(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    original = release._pin_directory
++
++    def expire_after_staging_pin(path, fd):
++        original(path, fd)
++        if Path(path) == staging:
++            clock[0] = 106.0
++
++    monkeypatch.setattr(release, '_pin_directory', expire_after_staging_pin)
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert list(output.iterdir()) == []
++    assert (staging / ('.payload-' + descriptor['release']['release_id'])).is_dir()
++
++
++def test_payload_assembly_deadline_after_publication_preserves_partial_effect(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    original = release.rename_new
++
++    def expire_after_rename(src_fd, src, dst_fd, dst):
++        result = original(src_fd, src, dst_fd, dst)
++        if src == '.payload-' + descriptor['release']['release_id'] and dst == descriptor['release']['release_id']:
++            clock[0] = 106.0
++        return result
++
++    monkeypatch.setattr(release, 'rename_new', expire_after_rename)
++    release_id = descriptor['release']['release_id']
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert (output / release_id).is_dir() and list(staging.iterdir()) == []
++    assert not (output / (release_id + '.build-payload-receipt.json')).exists()
++    partial = (_tree(output), _tree(staging))
++    clock[0] = 100.0
++    with pytest.raises(release.ReleaseError, match='output_not_empty'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert (_tree(output), _tree(staging)) == partial
++
++
++def test_payload_assembly_deadline_after_final_readback_prevents_success(payload_inputs, monkeypatch):
++    descriptor, output, staging = payload_inputs
++    clock = [100.0]
++    monkeypatch.setattr(release, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
++    release_id = descriptor['release']['release_id']
++    receipt_name = release_id + '.build-payload-receipt.json'
++    receipt = output / receipt_name
++    original = release._stream
++    receipt_reads = []
++
++    def expire_after_final_named_receipt_readback(fd, *args, **kwargs):
++        result = original(fd, *args, **kwargs)
++        if receipt.exists() and os.fstat(fd).st_ino == receipt.stat().st_ino:
++            receipt_reads.append(fd)
++            if len(receipt_reads) == 3:
++                clock[0] = 106.0
++        return result
++
++    monkeypatch.setattr(release, '_stream', expire_after_final_named_receipt_readback)
++    with pytest.raises(release.ReleaseError, match='file_deadline'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert len(receipt_reads) == 3
++    assert (output / release_id).is_dir() and (output / receipt_name).is_file()
++    assert list(staging.iterdir()) == []
++    completed_effects = (_tree(output), _tree(staging))
++    clock[0] = 100.0
++    with pytest.raises(release.ReleaseError, match='output_not_empty'):
++        release.assemble_payload(descriptor, output, staging, deadline=105.0)
++    assert (_tree(output), _tree(staging)) == completed_effects
