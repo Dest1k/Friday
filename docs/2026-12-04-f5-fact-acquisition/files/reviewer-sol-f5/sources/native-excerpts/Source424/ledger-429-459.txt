@@ -1,0 +1,31 @@
+def mark_delivered(obligation_id: str, *, managed_ack: Optional[dict] = None) -> None:
+    """Commit observed final delivery and its optional native receipt under the same owner fence."""
+    receipt = json.dumps(managed_ack, separators=(",", ":")) if managed_ack is not None else None
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """UPDATE delivery_obligations
+               SET state='delivered', updated_at=?, last_error=NULL,
+                   managed_completion_ack=CASE WHEN platform='telegram' AND owner_started_at IS NOT NULL
+                       THEN COALESCE(managed_completion_ack, ?) ELSE managed_completion_ack END
+               WHERE obligation_id=? AND (platform!='telegram' OR
+                 (state IN ('attempting', 'attempting_turn_owned') AND owner_pid IS ? AND owner_started_at IS ?))""",
+            (time.time(), receipt, obligation_id, *_owner_stamp()))
+
+
+def mark_failed(obligation_id: str, error: str = "", *, no_effect: bool = False) -> None:
+    # Only the actual producer's whole-payload no-effect flag permits a retry.
+    # Exception text (including send_path_degraded) is never that proof.
+    pid, started = _owner_stamp()
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """UPDATE delivery_obligations SET state=CASE
+                   WHEN platform='telegram' AND state='attempting_turn_owned' THEN 'uncertain_turn_owned'
+                   WHEN platform='trueconf' THEN 'uncertain_turn_owned'
+                   WHEN platform='telegram' AND ? THEN 'failed_unsent'
+                   WHEN platform='telegram' AND NOT ? THEN 'uncertain' ELSE 'failed' END,
+                   updated_at=?, last_error=?
+               WHERE obligation_id=? AND (platform NOT IN ('telegram', 'trueconf') OR
+                 (state IN ('attempting', 'attempting_turn_owned') AND owner_pid IS ? AND owner_started_at IS ?))""",
+            (bool(no_effect),
+             bool(no_effect or classify_dead_error(error)),
+             time.time(), error[:500] if error else None, obligation_id, pid, started))

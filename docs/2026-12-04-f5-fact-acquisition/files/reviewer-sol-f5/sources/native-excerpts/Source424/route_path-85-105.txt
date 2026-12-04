@@ -1,0 +1,21 @@
+    def _routing_db(self):
+        """The one store that owns the routing index, whatever scope is active. ``_entries`` is one
+        flat dict holding every profile's keys, so it must persist to ONE file (``_routing_home``),
+        not whichever profile is scoped — otherwise a mid-turn rewrite and the unscoped startup
+        load see different copies and crash markers under a secondary profile go unrecovered. A
+        pinned handle still wins; bare test instances lacking the handle cache report no DB.
+
+        Reading it through ``_db`` made that file whichever profile happened to be scoped at the time: a
+        whole-index rewrite during one profile's turn copied every other profile's routing rows into that
+        profile's store, and startup — which runs unscoped — then loaded a different copy than the one the
+        last writer produced. See #66887.
+        """
+        pinned = self._pinned_db()
+        if pinned is not _DB_UNPINNED:
+            return pinned
+        home = getattr(self, "_routing_home", None)
+        try:
+            if home is None:
+                return self._db
+            return self._open_session_db_for_active_scope(db_path=home / "state.db")
+        except Exception:

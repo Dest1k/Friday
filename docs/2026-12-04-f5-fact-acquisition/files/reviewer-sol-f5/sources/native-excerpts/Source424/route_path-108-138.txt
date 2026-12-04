@@ -1,0 +1,31 @@
+    def _named_profile_for_key(self, session_key: Optional[str]) -> Optional[str]:
+        """The non-default profile that owns *session_key*, or None (ambient store is authoritative:
+        multiplexing off, or legacy ``agent:main``). Deliberately does NOT cover "that profile has
+        no directory" — ownership and resolvability are separate questions for ``_db_for_key``."""
+        if not getattr(self.config, "multiplex_profiles", False):
+            return None
+        profile = self._profile_from_session_key(session_key)
+        return None if not profile or profile == "default" else profile
+
+    def _profile_home_for_key(self, session_key: Optional[str]) -> Optional[Path]:
+        """HERMES_HOME of the profile owning *session_key*, or None (no named owner or
+        unresolvable)."""
+        profile = self._named_profile_for_key(session_key)
+        if profile is None:
+            return None
+        cache = self._profile_home_cache
+        if profile in cache:
+            return cache[profile]
+        home: Optional[Path] = None
+        try:
+            from hermes_cli.profiles import get_profile_dir, profile_exists
+            if profile_exists(profile):
+                home = Path(get_profile_dir(profile))
+        except Exception as exc:
+            logger.debug("Could not resolve profile home for %r: %s", session_key, exc)
+            home = None
+        # Only hits are memoized: a profile directory can be provisioned *after* startup (enrollment
+        # bridge), and a cached miss would pin that profile's rows to the ambient store for life.
+        if home is not None:
+            cache[profile] = home
+        return home

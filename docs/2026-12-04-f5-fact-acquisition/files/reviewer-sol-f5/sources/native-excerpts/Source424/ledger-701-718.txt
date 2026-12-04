@@ -1,0 +1,18 @@
+def _prune_unlocked(conn, now: float) -> None:
+    """Retention DELETEs on the caller's open connection — must run inside the caller's transaction."""
+    conn.execute(
+        """DELETE FROM delivery_obligations
+           WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
+    # Unresolved Telegram evidence is a fence, not an evictable cache entry.
+    evictable = "NOT (platform='telegram' AND state NOT IN ('delivered', 'abandoned'))"
+    total = conn.execute("SELECT COUNT(*) FROM delivery_obligations WHERE " + evictable).fetchone()[0]
+    if total > _MAX_ROWS:
+        conn.execute(
+            """DELETE FROM delivery_obligations WHERE obligation_id IN (
+                 SELECT obligation_id FROM delivery_obligations WHERE """ + evictable + """
+                 ORDER BY CASE state
+                            WHEN 'delivered' THEN 0
+                            WHEN 'abandoned' THEN 1
+                            ELSE 2
+                          END, updated_at ASC
+                 LIMIT ?)""", (total - _MAX_ROWS,))

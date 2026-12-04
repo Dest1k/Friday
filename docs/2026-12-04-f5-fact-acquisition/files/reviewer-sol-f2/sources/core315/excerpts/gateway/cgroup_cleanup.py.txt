@@ -1,0 +1,26 @@
+    killed = 0
+    # Kill from a fresh read: the guard above can take seconds (status import,
+    # per-PID cmdline/ps fallback), so `others` may hold exited/reused PIDs and
+    # miss orphans spawned meanwhile.
+    for pid in _read_cgroup_pids(cgroup_path):
+        if pid == me:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only (reads /proc, /sys/fs/cgroup; runs from a systemd unit)
+            killed += 1
+        except (ProcessLookupError, PermissionError):
+            continue
+    return killed
+
+
+def main() -> int:
+    if not _parent_is_systemd():
+        print(
+            "cgroup_cleanup: refusing — not spawned by systemd. Running this "
+            "inside a live process's cgroup would SIGKILL that process. "
+            "Run it via the systemd unit's ExecStopPost, or call "
+            "reap_cgroup(cgroup_path) with an explicit stopped-service path.",
+            file=sys.stderr,
+        )
+        return 1
+    return 1 if reap_cgroup() is None else 0

@@ -1,0 +1,26 @@
+class ResponseStore:
+    """SQLite-backed LRU store for Responses API state (full conversation history per response
+    for ``previous_response_id`` chaining). Persists across restarts; in-memory fallback."""
+
+    def __init__(self, max_size: int = MAX_STORED_RESPONSES, db_path: str = None):
+        self._max_size = max_size
+        if db_path is None:
+            db_path = ":memory:"
+            with suppress(Exception):
+                from hermes_cli.config import get_hermes_home
+                db_path = str(get_hermes_home() / "response_store.db")
+        self._db_path: Optional[str] = db_path if db_path != ":memory:" else None
+        try:
+            self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        except Exception:
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._db_path = None
+        # Shared WAL-fallback so response_store.db degrades gracefully on NFS/SMB/FUSE homes.
+        from hermes_state_wal import apply_wal_with_fallback
+        apply_wal_with_fallback(self._conn, db_label="response_store.db")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS responses ("
+            "response_id TEXT PRIMARY KEY, data TEXT NOT NULL, accessed_at REAL NOT NULL)")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversations (name TEXT PRIMARY KEY, response_id TEXT NOT NULL)")
+        self._conn.commit()
